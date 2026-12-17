@@ -1,0 +1,241 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type {
+  AppServices,
+  ApplyMetadataImportInput,
+  CreateTagInput,
+  CreateWorkInput,
+  DashboardRangeRequest,
+  DashboardRangeResponse,
+  DashboardSnapshot,
+  LibrarySnapshot,
+  LibrarySnapshotRequest,
+  LiveStatsSnapshot,
+  ManualSessionInput,
+  SessionSummary,
+  Tag,
+  TelemetryConfig,
+  TelemetryConfigResponse,
+  Unit,
+  UpdateWorkInput,
+  UpsertUnitInput,
+  WorkDetail,
+  WorkTelemetrySummary,
+} from "./types";
+import { formatWindowTitle } from "./windowTitle";
+
+const MAX_COVER_CACHE_ENTRIES = 256;
+const coverObjectUrlCache = new Map<string, string>();
+const inFlightCoverLoads = new Map<string, Promise<string | null>>();
+
+function dataUrlToObjectUrl(dataUrl: string): string | null {
+  const commaIdx = dataUrl.indexOf(",");
+  if (commaIdx < 0) return null;
+  const header = dataUrl.slice(0, commaIdx);
+  const b64 = dataUrl.slice(commaIdx + 1);
+  const mimeMatch = /^data:([^;]+);base64$/i.exec(header);
+  if (!mimeMatch) return null;
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeMatch[1] });
+  return URL.createObjectURL(blob);
+}
+
+export function clearDesktopCoverCache(): void {
+  for (const url of coverObjectUrlCache.values()) {
+    URL.revokeObjectURL(url);
+  }
+  coverObjectUrlCache.clear();
+  inFlightCoverLoads.clear();
+}
+
+export function createDesktopServices(): AppServices {
+  return {
+    getLibrarySnapshot(req?: LibrarySnapshotRequest): Promise<LibrarySnapshot> {
+      return invoke<LibrarySnapshot>("get_library_snapshot", { req: req ?? {} });
+    },
+    getWorkDetail(workUid: string): Promise<WorkDetail> {
+      return invoke<WorkDetail>("get_work_detail", { workUid });
+    },
+    createWork(input: CreateWorkInput): Promise<WorkDetail> {
+      return invoke<WorkDetail>("create_work", { input });
+    },
+    updateWork(input: UpdateWorkInput): Promise<WorkDetail> {
+      return invoke<WorkDetail>("update_work", { input });
+    },
+    applyMetadataImport(input: ApplyMetadataImportInput): Promise<WorkDetail> {
+      return invoke<WorkDetail>("apply_metadata_import", { input });
+    },
+    deleteWork(workUid: string): Promise<void> {
+      return invoke<void>("delete_work", { workUid });
+    },
+    upsertUnit(input: UpsertUnitInput): Promise<Unit> {
+      return invoke<Unit>("upsert_unit", { input });
+    },
+    deleteUnit(unitUid: string): Promise<void> {
+      return invoke<void>("delete_unit", { unitUid });
+    },
+    listTags(): Promise<Tag[]> {
+      return invoke<Tag[]>("list_tags");
+    },
+    createTag(input: CreateTagInput): Promise<Tag> {
+      return invoke<Tag>("create_tag", { input });
+    },
+    deleteTag(tagUid: string): Promise<void> {
+      return invoke<void>("delete_tag", { tagUid });
+    },
+    setWorkTags(workUid: string, tagUids: string[]): Promise<void> {
+      return invoke<void>("set_work_tags", { workUid, tagUids });
+    },
+    getDashboardSnapshot(filter): Promise<DashboardSnapshot> {
+      return invoke<DashboardSnapshot>("get_dashboard_snapshot_cmd", {
+        filter: filter ?? null,
+      });
+    },
+    getDashboardRange(req: DashboardRangeRequest): Promise<DashboardRangeResponse> {
+      return invoke<DashboardRangeResponse>("get_dashboard_range_cmd", { req });
+    },
+    getWorkTelemetry(workUid: string): Promise<WorkTelemetrySummary> {
+      return invoke<WorkTelemetrySummary>("get_work_telemetry_cmd", { workUid });
+    },
+    getLiveStats(): Promise<LiveStatsSnapshot> {
+      return invoke<LiveStatsSnapshot>("get_live_stats_cmd");
+    },
+    async subscribeLiveStats(
+      cb: (snap: LiveStatsSnapshot) => void,
+    ): Promise<() => void> {
+      return listen<LiveStatsSnapshot>("kyaru://live-stats", (event) => {
+        cb(event.payload);
+      });
+    },
+    logManualSession(input: ManualSessionInput): Promise<SessionSummary> {
+      return invoke<SessionSummary>("log_manual_session_cmd", { input });
+    },
+    deleteSession(sessionUid: string): Promise<void> {
+      return invoke<void>("delete_session_cmd", { sessionUid });
+    },
+    getTelemetryConfig(): Promise<TelemetryConfigResponse> {
+      return invoke<TelemetryConfigResponse>("get_telemetry_config_cmd");
+    },
+    updateTelemetryConfig(
+      input: TelemetryConfig,
+    ): Promise<TelemetryConfigResponse> {
+      return invoke<TelemetryConfigResponse>("update_telemetry_config_cmd", {
+        input,
+      });
+    },
+    fetchExternalText(
+      url: string,
+      method: "GET" | "POST",
+      body?: string,
+      headers?: Record<string, string>,
+    ): Promise<string> {
+      return invoke<string>("fetch_external_text", {
+        url,
+        method,
+        body: body ?? null,
+        headers: headers ?? null,
+      });
+    },
+    downloadAndStoreCover(
+      url: string,
+      headers?: Record<string, string>,
+    ): Promise<string> {
+      return invoke<string>("download_and_store_cover", {
+        url,
+        headers: headers ?? null,
+      });
+    },
+    previewCover(
+      url: string,
+      headers?: Record<string, string>,
+    ): Promise<string> {
+      return invoke<string>("preview_cover", {
+        url,
+        headers: headers ?? null,
+      });
+    },
+    async loadCoverUrl(sha256: string): Promise<string | null> {
+      const cached = coverObjectUrlCache.get(sha256);
+      if (cached) {
+        coverObjectUrlCache.delete(sha256);
+        coverObjectUrlCache.set(sha256, cached);
+        return cached;
+      }
+
+      const existingLoad = inFlightCoverLoads.get(sha256);
+      if (existingLoad) {
+        return existingLoad;
+      }
+
+      const promise = (async () => {
+        try {
+          const dataUrl = await invoke<string | null>("load_cover_url", { sha256 });
+          if (!dataUrl) return null;
+          const objectUrl = dataUrlToObjectUrl(dataUrl) ?? dataUrl;
+          if (coverObjectUrlCache.size >= MAX_COVER_CACHE_ENTRIES) {
+            const oldestKey = coverObjectUrlCache.keys().next().value;
+            if (oldestKey !== undefined) {
+              const evicted = coverObjectUrlCache.get(oldestKey);
+              coverObjectUrlCache.delete(oldestKey);
+              if (evicted?.startsWith("blob:")) {
+                URL.revokeObjectURL(evicted);
+              }
+            }
+          }
+          coverObjectUrlCache.set(sha256, objectUrl);
+          return objectUrl;
+        } finally {
+          inFlightCoverLoads.delete(sha256);
+        }
+      })();
+
+      inFlightCoverLoads.set(sha256, promise);
+      return promise;
+    },
+    async setWindowTitle(viewLabel?: string): Promise<void> {
+      const formatted = formatWindowTitle(viewLabel);
+      await getCurrentWindow().setTitle(formatted);
+    },
+    getLinguisticsSnapshot(req) {
+      return invoke("get_linguistics_snapshot_cmd", { req: req ?? {} });
+    },
+    getKanjiDetail(character, workUid) {
+      return invoke("get_kanji_detail_cmd", {
+        character,
+        workUid: workUid ?? null,
+      });
+    },
+    runNlpBackfill() {
+      return invoke("run_nlp_backfill_cmd", {});
+    },
+    getAnkiConfig() {
+      return invoke("get_anki_config_cmd");
+    },
+    updateAnkiConfig(input) {
+      return invoke("update_anki_config_cmd", { input });
+    },
+    syncAnkiMirror() {
+      return invoke("sync_anki_mirror_cmd");
+    },
+    listGoals() {
+      return invoke("list_goals_cmd");
+    },
+    createGoal(input) {
+      return invoke("create_goal_cmd", { input });
+    },
+    updateGoal(uid, input) {
+      return invoke("update_goal_cmd", { uid, input });
+    },
+    deleteGoal(uid) {
+      return invoke("delete_goal_cmd", { uid });
+    },
+    getSystemThemePalette() {
+      return invoke("get_system_theme_palette_cmd");
+    },
+  };
+}

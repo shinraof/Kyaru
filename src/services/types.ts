@@ -1,0 +1,667 @@
+export type MediaCategory = "Watching" | "Listening" | "Reading" | "Playing";
+export type WorkStatus = "Active" | "Archived";
+export type TrackingStatus =
+  | "Ongoing"
+  | "Complete"
+  | "Paused"
+  | "Dropped"
+  | "Not Started"
+  | "Untracked";
+export type UnitKind = "volume" | "chapter" | "episode" | "route" | "part";
+export type TagNamespace = "genre" | "tag" | "custom";
+
+export interface Work {
+  uid: string;
+  title: string;
+  variant: string;
+  category: MediaCategory;
+  subcategory: string;
+  status: WorkStatus;
+  trackingStatus: TrackingStatus;
+  language: string;
+  description: string;
+  coverBlobSha256: string | null;
+  characterCountTarget: number;
+  unitCountTarget: number;
+  extraData: Record<string, string>;
+  createdAt: number;
+  updatedAt: number;
+  updatedByDeviceId: string;
+}
+
+export interface WorkSummary extends Omit<Work, "description"> {
+  tagUids: string[];
+  unitCount: number;
+  completedUnitCount: number;
+  totalUnitChars: number;
+}
+
+export interface CreateWorkInput {
+  title: string;
+  variant: string;
+  category: MediaCategory;
+  subcategory: string;
+  status: WorkStatus;
+  trackingStatus: TrackingStatus;
+  language: string;
+  description: string;
+  coverBlobSha256?: string | null;
+  characterCountTarget: number;
+  unitCountTarget: number;
+  extraData: Record<string, string>;
+  tagUids: string[];
+}
+
+export interface UpdateWorkInput {
+  uid: string;
+  title: string;
+  variant: string;
+  category: MediaCategory;
+  subcategory: string;
+  status: WorkStatus;
+  trackingStatus: TrackingStatus;
+  language: string;
+  description: string;
+  coverBlobSha256?: string | null;
+  characterCountTarget: number;
+  unitCountTarget: number;
+  extraData: Record<string, string>;
+  tagUids?: string[];
+  expectedUpdatedAt?: number;
+}
+
+export interface Unit {
+  uid: string;
+  workUid: string;
+  unitKind: UnitKind;
+  sortIndex: number;
+  numberLabel: string;
+  title: string;
+  characterCount: number;
+  pageCount: number;
+  durationSeconds: number;
+  coverBlobSha256: string | null;
+  trackingStatus: TrackingStatus;
+  mediaAssetUri: string | null;
+  mediaAssetSha256: string | null;
+  readerProgressJson: string;
+  createdAt: number;
+  updatedAt: number;
+  updatedByDeviceId: string;
+}
+
+export interface UpsertUnitInput {
+  uid?: string | null;
+  workUid: string;
+  unitKind: UnitKind;
+  sortIndex: number;
+  numberLabel: string;
+  title: string;
+  characterCount: number;
+  pageCount: number;
+  durationSeconds: number;
+  coverBlobSha256?: string | null;
+  trackingStatus: TrackingStatus;
+}
+
+export interface ScaffoldUnitInput {
+  unitKind: UnitKind;
+  sortIndex: number;
+  numberLabel: string;
+  title: string;
+  characterCount: number;
+  pageCount: number;
+  durationSeconds: number;
+  coverBlobSha256?: string | null;
+}
+
+export interface ApplyMetadataImportInput {
+  workUid?: string | null;
+  expectedUpdatedAt?: number;
+  title?: string;
+  variant?: string;
+  category?: MediaCategory;
+  subcategory?: string;
+  language?: string;
+  description?: string;
+  coverBlobSha256?: string | null;
+  characterCountTarget?: number;
+  unitCountTarget?: number;
+  extraDataPatch: Record<string, string>;
+  addTags: CreateTagInput[];
+  scaffoldUnits: ScaffoldUnitInput[];
+}
+
+export interface Tag {
+  uid: string;
+  namespace: TagNamespace;
+  name: string;
+  color: string;
+  updatedAt: number;
+  updatedByDeviceId: string;
+}
+
+export interface CreateTagInput {
+  namespace: TagNamespace;
+  name: string;
+  color: string;
+}
+
+export interface LibrarySnapshotRequest {
+  includeArchived?: boolean;
+}
+
+export interface LibrarySnapshot {
+  works: WorkSummary[];
+  tags: Tag[];
+}
+
+export interface WorkDetail {
+  work: Work;
+  tags: Tag[];
+  units: Unit[];
+}
+
+export type DatePrecision = "day" | "month" | "year";
+export type RangeBucket = "day" | "week" | "month" | "year";
+export type RangeGroupBy = "category" | "subcategory" | "tag" | "work";
+
+export interface DashboardFilterRequest {
+  category?: MediaCategory | null;
+  subcategory?: string | null;
+}
+
+export interface TelemetryConfig {
+  dayRolloverHour: number;
+  timezoneId: string;
+  sessionGapSeconds: number;
+  adaptiveTolerance: number;
+  maxLookupCreditSeconds: number;
+  clampRepetitions: boolean;
+  extraPunctuationRegex: string;
+  httpApiEnabled: boolean;
+  httpApiPort: number;
+  httpApiAllowLan: boolean;
+  httpApiScope: "automation" | "full" | string;
+}
+
+export interface HttpServerStatus {
+  running: boolean;
+  bindAddr: string | null;
+  scope: string;
+  lastError: string | null;
+}
+
+export interface TelemetryConfigResponse {
+  config: TelemetryConfig;
+  httpServerStatus: HttpServerStatus;
+}
+
+export interface ManualSessionInput {
+  workUid: string;
+  unitUid?: string | null;
+  category?: MediaCategory | null;
+  date: string;
+  datePrecision: DatePrecision;
+  durationMinutes: number;
+  charactersRead: number;
+  pagesRead: number;
+  cardsMined: number;
+  notes: string;
+}
+
+export interface SessionSummary {
+  uid: string;
+  workUid: string;
+  workTitle: string;
+  workVariant: string;
+  unitUid: string | null;
+  unitLabel: string | null;
+  source: string;
+  category: MediaCategory;
+  workCategory: MediaCategory;
+  subcategory: string;
+  anchorDate: string;
+  datePrecision: DatePrecision;
+  activeReadingSeconds: number;
+  lookupSeconds: number;
+  mediaDurationSeconds: number;
+  charactersRead: number;
+  pagesRead: number;
+  lookupsCount: number;
+  cardsMined: number;
+  notes: string;
+  isEventBacked: boolean;
+  updatedAt: number;
+}
+
+export interface TodaySummary {
+  logicalDate: string;
+  watchingImmersionSeconds: number;
+  watchingActiveSeconds: number;
+  watchingMediaSeconds: number;
+  watchingChars: number;
+  watchingStudyRatio: number;
+  listeningImmersionSeconds: number;
+  listeningActiveSeconds: number;
+  listeningMediaSeconds: number;
+  listeningChars: number;
+  listeningStudyRatio: number;
+  readingImmersionSeconds: number;
+  readingProseChars: number;
+  readingProseActiveSeconds: number;
+  readingProseCph: number;
+  readingMangaChars: number;
+  readingMangaPages: number;
+  readingMangaActiveSeconds: number;
+  readingMangaPph: number;
+  readingMangaCph: number;
+  playingImmersionSeconds: number;
+  playingVnChars: number;
+  playingVnActiveSeconds: number;
+  playingVnCph: number;
+  playingGameImmersionSeconds: number;
+  activeReadingSeconds: number;
+  lookupSeconds: number;
+  totalImmersionSeconds: number;
+  totalCharacters: number;
+  totalPages: number;
+  lookupsCount: number;
+  cardsMined: number;
+  sessionsCount: number;
+}
+
+export interface StreakSummary {
+  currentStreakDays: number;
+  longestStreakDays: number;
+  activeDaysTotal: number;
+}
+
+export interface HeatmapCell {
+  logicalDate: string;
+  immersionSeconds: number;
+  characters: number;
+  cardsMined: number;
+  lookupsCount: number;
+}
+
+export interface HourlyRhythmBin {
+  hour: number;
+  immersionSeconds: number;
+  weightedCph: number;
+}
+
+export interface WeekdayRhythmBin {
+  weekdayIndex: number;
+  label: string;
+  immersionSeconds: number;
+  characters: number;
+  activeDays: number;
+}
+
+export interface DashboardSnapshot {
+  today: TodaySummary;
+  allTimeImmersionSeconds: number;
+  allTimeCharacters: number;
+  allTimeCardsMined: number;
+  streaks: StreakSummary;
+  heatmap: HeatmapCell[];
+  hourlyRhythm: HourlyRhythmBin[];
+  weekdayRhythm: WeekdayRhythmBin[];
+  recentSessions: SessionSummary[];
+}
+
+export interface DashboardRangeRequest {
+  startDate: string;
+  endDate: string;
+  bucket: RangeBucket;
+  groupBy: RangeGroupBy;
+  category?: MediaCategory | null;
+  subcategory?: string | null;
+}
+
+export interface RangeBucketSeriesPoint {
+  key: string;
+  label: string;
+  immersionSeconds: number;
+  characters: number;
+}
+
+export interface DashboardRangeBucket {
+  bucketKey: string;
+  label: string;
+  totalImmersionSeconds: number;
+  totalCharacters: number;
+  series: RangeBucketSeriesPoint[];
+}
+
+export interface DashboardRangeResponse {
+  buckets: DashboardRangeBucket[];
+  seriesKeys: string[];
+}
+
+export interface UnitTelemetryRow {
+  unitUid: string;
+  charsRead: number;
+  pagesRead: number;
+  activeSeconds: number;
+  lookupSeconds: number;
+  mediaDurationSeconds: number;
+  lookupsCount: number;
+  cardsMined: number;
+  cph: number;
+  lookupsPer1kChars: number;
+  lookupsPerActiveHour: number;
+}
+
+export interface WorkTelemetrySummary {
+  workUid: string;
+  category: MediaCategory;
+  subcategory: string;
+  totalCharsRead: number;
+  totalPagesRead: number;
+  totalActiveSeconds: number;
+  totalLookupSeconds: number;
+  totalMediaDurationSeconds: number;
+  totalLookups: number;
+  totalCardsMined: number;
+  effectiveSpeedCph: number;
+  effectiveSpeedPph: number;
+  studyToRuntimeRatio: number;
+  effectiveCharacterTarget: number;
+  estimatedHoursRemaining: number | null;
+  perUnit: UnitTelemetryRow[];
+}
+
+export interface LiveStatsSnapshot {
+  logicalDate: string;
+  activeSessionUid: string | null;
+  activeWorkUid: string | null;
+  activeWorkTitle: string | null;
+  activeUnitUid: string | null;
+  activeUnitLabel: string | null;
+  activeCategory: MediaCategory | null;
+  activeWorkCategory: MediaCategory | null;
+  activeSubcategory: string | null;
+  activeReadingSeconds: number;
+  lookupSeconds: number;
+  mediaDurationSeconds: number;
+  charactersRead: number;
+  pagesRead: number;
+  lookupsCount: number;
+  cardsMined: number;
+  liveCph: number;
+  livePph: number;
+  todayTotalImmersionSeconds: number;
+  todayTotalCharacters: number;
+  todayCardsMined: number;
+  todayLookupsCount: number;
+  updatedAtMs: number;
+}
+
+export interface AppServices {
+  getLibrarySnapshot(req?: LibrarySnapshotRequest): Promise<LibrarySnapshot>;
+  getWorkDetail(workUid: string): Promise<WorkDetail>;
+  createWork(input: CreateWorkInput): Promise<WorkDetail>;
+  updateWork(input: UpdateWorkInput): Promise<WorkDetail>;
+  applyMetadataImport(input: ApplyMetadataImportInput): Promise<WorkDetail>;
+  deleteWork(workUid: string): Promise<void>;
+  upsertUnit(input: UpsertUnitInput): Promise<Unit>;
+  deleteUnit(unitUid: string): Promise<void>;
+  listTags(): Promise<Tag[]>;
+  createTag(input: CreateTagInput): Promise<Tag>;
+  deleteTag(tagUid: string): Promise<void>;
+  setWorkTags(workUid: string, tagUids: string[]): Promise<void>;
+  getDashboardSnapshot(filter?: DashboardFilterRequest): Promise<DashboardSnapshot>;
+  getDashboardRange(req: DashboardRangeRequest): Promise<DashboardRangeResponse>;
+  getWorkTelemetry(workUid: string): Promise<WorkTelemetrySummary>;
+  getLiveStats(): Promise<LiveStatsSnapshot>;
+  subscribeLiveStats(cb: (snap: LiveStatsSnapshot) => void): Promise<() => void>;
+  logManualSession(input: ManualSessionInput): Promise<SessionSummary>;
+  deleteSession(sessionUid: string): Promise<void>;
+  getTelemetryConfig(): Promise<TelemetryConfigResponse>;
+  updateTelemetryConfig(input: TelemetryConfig): Promise<TelemetryConfigResponse>;
+  fetchExternalText(
+    url: string,
+    method: "GET" | "POST",
+    body?: string,
+    headers?: Record<string, string>,
+  ): Promise<string>;
+  downloadAndStoreCover(
+    url: string,
+    headers?: Record<string, string>,
+  ): Promise<string>;
+  previewCover(
+    url: string,
+    headers?: Record<string, string>,
+  ): Promise<string>;
+  loadCoverUrl(sha256: string): Promise<string | null>;
+  setWindowTitle(viewLabel?: string): Promise<void>;
+
+  // Milestone 4 — NLP, Lookups, Anki & Goals
+  getLinguisticsSnapshot(req?: LinguisticsQueryRequest): Promise<LinguisticsSnapshot>;
+  getKanjiDetail(character: string, workUid?: string | null): Promise<KanjiDetailResponse>;
+  runNlpBackfill(): Promise<NlpBackfillResult>;
+  getAnkiConfig(): Promise<AnkiSyncConfig>;
+  updateAnkiConfig(input: AnkiSyncConfig): Promise<AnkiSyncConfig>;
+  syncAnkiMirror(): Promise<AnkiSyncResult>;
+  listGoals(): Promise<GoalWithProgress[]>;
+  createGoal(input: GoalInput): Promise<GoalWithProgress[]>;
+  updateGoal(uid: string, input: GoalInput): Promise<GoalWithProgress[]>;
+  deleteGoal(uid: string): Promise<void>;
+  getSystemThemePalette(): Promise<SystemThemePalette>;
+}
+
+export interface SystemThemePalette {
+  source: string;
+  mode: "dark" | "light" | string;
+  primary: string;
+  secondary: string | null;
+  surface: string | null;
+  onSurface: string | null;
+  error: string | null;
+}
+
+export type KanjiSortPreset =
+  | "frequency"
+  | "jlpt"
+  | "joyo"
+  | "anki_maturity"
+  | "codepoint";
+
+export interface LinguisticsQueryRequest {
+  workUid?: string | null;
+  minLookups?: number;
+  kanjiSort?: KanjiSortPreset;
+  noveltyBucketChars?: 10000 | 25000 | 50000 | 100000;
+}
+
+export interface MiningCandidateRow {
+  headword: string;
+  reading: string;
+  pos: string;
+  lookupCount: number;
+  occurrenceCount: number;
+  activeGlobalRank: number | null;
+  compositeScore: number;
+  contextSentence: string;
+  latestWorkTitle: string;
+  latestLookupMs: number;
+}
+
+export interface AnkiRelookupLeech {
+  headword: string;
+  reading: string;
+  relookupCount: number;
+  totalLookups: number;
+  maxIntervalDays: number;
+  totalLapses: number;
+  contextSentence: string;
+}
+
+export interface KanjiGridCell {
+  character: string;
+  frequency: number;
+  zipfIntensity: number;
+  ankiMaturity: "none" | "learning" | "mature";
+  linkedWordsCount: number;
+  jlptLevel: number | null;
+  joyoGrade: number | null;
+}
+
+export interface NoveltyBucketPoint {
+  bucketIndex: number;
+  charStart: number;
+  charEnd: number;
+  label: string;
+  newWordsCount: number;
+  newWordsPer10kChars: number;
+}
+
+export interface DailyLookupDensityPoint {
+  date: string;
+  lookupsCount: number;
+  textLookupsCount: number;
+  avLookupsCount: number;
+  charsRead: number;
+  avActiveSeconds: number;
+  lookupsPer1kChars: number;
+  lookupsPerActiveHour: number;
+}
+
+export interface AnkiWorkRetention {
+  workUid: string;
+  workTitle: string;
+  cardsCount: number;
+  matureCardsCount: number;
+  reviewsCount: number;
+  passedReviewsCount: number;
+  retentionPct: number;
+  avgIntervalDays: number;
+  postMiningRelookups: number;
+}
+
+export interface AnkiTagRetention {
+  tagUid: string;
+  tagLabel: string;
+  cardsCount: number;
+  matureCardsCount: number;
+  reviewsCount: number;
+  passedReviewsCount: number;
+  retentionPct: number;
+  avgIntervalDays: number;
+  postMiningRelookups: number;
+}
+
+export interface LinguisticsSnapshot {
+  totalUniqueWords: number;
+  totalUniqueKanji: number;
+  wordsInAnki: number;
+  totalLookups: number;
+  totalMined: number;
+  lookupToMinedConversionPct: number;
+  postMiningRelookupRatePct: number;
+  untokenizedEventsCount: number;
+  ankiSyncedNotesCount: number;
+  ankiLastSyncedAtMs: number | null;
+  miningCandidates: MiningCandidateRow[];
+  relookupLeeches: AnkiRelookupLeech[];
+  kanjiGrid: KanjiGridCell[];
+  noveltyCurve: NoveltyBucketPoint[];
+  lookupDensity: DailyLookupDensityPoint[];
+  ankiRetentionByWork: AnkiWorkRetention[];
+  ankiRetentionByTag: AnkiTagRetention[];
+}
+
+export interface KanjiWordMatch {
+  headword: string;
+  reading: string;
+  pos: string;
+  occurrenceCount: number;
+  lookupCount: number;
+  inAnki: boolean;
+}
+
+export interface SourceSentenceSample {
+  workUid: string;
+  workTitle: string;
+  logicalDate: string;
+  sentence: string;
+}
+
+export interface KanjiDetailResponse {
+  character: string;
+  totalFrequency: number;
+  jlptLevel: number | null;
+  joyoGrade: number | null;
+  words: KanjiWordMatch[];
+  samples: SourceSentenceSample[];
+}
+
+export interface NlpBackfillResult {
+  processedEvents: number;
+  remainingUntokenized: number;
+}
+
+export interface AnkiSyncConfig {
+  enabled: boolean;
+  endpoint: string;
+  deckFilter: string;
+  wordFields: string[];
+  sentenceFields: string[];
+  lastSyncedAtMs?: number | null;
+}
+
+export interface AnkiSyncResult {
+  notesSynced: number;
+  cardsSynced: number;
+  reviewsSynced: number;
+  wordsLinked: number;
+  syncedAtMs: number;
+}
+
+export type GoalMetricType =
+  | "immersion_hours"
+  | "characters"
+  | "cards_mined"
+  | "works_completed"
+  | "units_completed"
+  | "custom";
+
+export interface EasyDays {
+  mon: number;
+  tue: number;
+  wed: number;
+  thu: number;
+  fri: number;
+  sat: number;
+  sun: number;
+}
+
+export interface GoalInput {
+  name: string;
+  metricType: GoalMetricType;
+  targetValue: number;
+  startDate: string;
+  endDate: string | null;
+  easyDays: EasyDays;
+}
+
+export interface GoalWithProgress {
+  uid: string;
+  name: string;
+  metricType: GoalMetricType;
+  targetValue: number;
+  startDate: string;
+  endDate: string | null;
+  easyDays: EasyDays;
+  achievedTotal: number;
+  achievedToday: number;
+  remaining: number;
+  percentComplete: number;
+  requiredToday: number;
+  pace30dPerDay: number;
+  projectedCompletionDate: string | null;
+  daysAheadOrBehind: number | null;
+  updatedAt: number;
+}

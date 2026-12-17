@@ -1,0 +1,435 @@
+use std::collections::HashMap;
+
+use serde::Serialize;
+use tauri::State;
+
+use crate::covers::CoverStore;
+use crate::db::library;
+use crate::db::models::{
+    ApplyMetadataImportInput, CreateTagInput, CreateWorkInput, LibrarySnapshot,
+    LibrarySnapshotRequest, Tag, Unit, UpdateWorkInput, UpsertUnitInput, WorkDetail,
+};
+use crate::db::{DbError, DbHandle, DbPriority};
+use crate::http_server::{HttpServerController, HttpServerStatus};
+use crate::remote_fetch::{self, FetchError, FetchMethod, MAX_BINARY_BYTES};
+use crate::telemetry::config::{load_telemetry_config, save_telemetry_config, TelemetryConfig};
+use crate::telemetry::queries::{
+    delete_session, get_dashboard_range, get_dashboard_snapshot, get_work_telemetry,
+    log_manual_session, DashboardFilterRequest, DashboardRangeRequest, DashboardRangeResponse,
+    DashboardSnapshot, ManualSessionInput, SessionSummary, WorkTelemetrySummary,
+};
+use crate::telemetry::rollups::rebuild_stale_rollups;
+use crate::telemetry::runtime::{LiveStatsSnapshot, TelemetryRuntime};
+
+#[tauri::command]
+pub async fn get_library_snapshot(
+    db: State<'_, DbHandle>,
+    req: Option<LibrarySnapshotRequest>,
+) -> Result<LibrarySnapshot, DbError> {
+    let req = req.unwrap_or_default();
+    db.read(move |conn| library::get_library_snapshot(conn, &req))
+        .await
+}
+
+#[tauri::command]
+pub async fn get_work_detail(
+    db: State<'_, DbHandle>,
+    work_uid: String,
+) -> Result<WorkDetail, DbError> {
+    db.read(move |conn| library::get_work_detail(conn, &work_uid))
+        .await
+}
+
+#[tauri::command]
+pub async fn create_work(
+    db: State<'_, DbHandle>,
+    input: CreateWorkInput,
+) -> Result<WorkDetail, DbError> {
+    let device_id = db.device_id().to_string();
+    db.write(DbPriority::High, move |conn| {
+        library::create_work(conn, &device_id, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn update_work(
+    db: State<'_, DbHandle>,
+    input: UpdateWorkInput,
+) -> Result<WorkDetail, DbError> {
+    let device_id = db.device_id().to_string();
+    db.write(DbPriority::High, move |conn| {
+        library::update_work(conn, &device_id, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn apply_metadata_import(
+    db: State<'_, DbHandle>,
+    input: ApplyMetadataImportInput,
+) -> Result<WorkDetail, DbError> {
+    let device_id = db.device_id().to_string();
+    db.write(DbPriority::Normal, move |conn| {
+        library::apply_metadata_import(conn, &device_id, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_work(
+    db: State<'_, DbHandle>,
+    telemetry: State<'_, TelemetryRuntime>,
+    work_uid: String,
+) -> Result<(), DbError> {
+    let uid_for_db = work_uid.clone();
+    db.write(DbPriority::High, move |conn| {
+        library::delete_work(conn, &uid_for_db)
+    })
+    .await?;
+    telemetry.notify_work_deleted(&work_uid);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn upsert_unit(
+    db: State<'_, DbHandle>,
+    input: UpsertUnitInput,
+) -> Result<Unit, DbError> {
+    let device_id = db.device_id().to_string();
+    db.write(DbPriority::High, move |conn| {
+        library::upsert_unit(conn, &device_id, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_unit(db: State<'_, DbHandle>, unit_uid: String) -> Result<(), DbError> {
+    db.write(DbPriority::High, move |conn| {
+        library::delete_unit(conn, &unit_uid)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_tags(db: State<'_, DbHandle>) -> Result<Vec<Tag>, DbError> {
+    db.read(library::list_tags).await
+}
+
+#[tauri::command]
+pub async fn create_tag(db: State<'_, DbHandle>, input: CreateTagInput) -> Result<Tag, DbError> {
+    let device_id = db.device_id().to_string();
+    db.write(DbPriority::High, move |conn| {
+        library::create_tag(conn, &device_id, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_tag(db: State<'_, DbHandle>, tag_uid: String) -> Result<(), DbError> {
+    db.write(DbPriority::High, move |conn| {
+        library::delete_tag(conn, &tag_uid)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_work_tags(
+    db: State<'_, DbHandle>,
+    work_uid: String,
+    tag_uids: Vec<String>,
+) -> Result<(), DbError> {
+    let device_id = db.device_id().to_string();
+    db.write(DbPriority::High, move |conn| {
+        library::set_work_tags(conn, &device_id, &work_uid, &tag_uids)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn fetch_external_text(
+    url: String,
+    method: FetchMethod,
+    body: Option<String>,
+    headers: Option<HashMap<String, String>>,
+) -> Result<String, FetchError> {
+    remote_fetch::fetch_public_text(&url, method, body, headers).await
+}
+
+#[tauri::command]
+pub async fn download_and_store_cover(
+    covers: State<'_, CoverStore>,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+) -> Result<String, FetchError> {
+    let bytes =
+        remote_fetch::fetch_public_bytes(&url, FetchMethod::Get, None, headers, MAX_BINARY_BYTES)
+            .await?;
+    let store = covers.inner().clone();
+    tokio::task::spawn_blocking(move || store.store_bytes(&bytes))
+        .await
+        .map_err(|e| FetchError::Network(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn preview_cover(
+    url: String,
+    headers: Option<HashMap<String, String>>,
+) -> Result<String, FetchError> {
+    let bytes =
+        remote_fetch::fetch_public_bytes(&url, FetchMethod::Get, None, headers, MAX_BINARY_BYTES)
+            .await?;
+    tokio::task::spawn_blocking(move || CoverStore::bytes_to_preview_data_url(&bytes))
+        .await
+        .map_err(|e| FetchError::Network(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn load_cover_url(
+    covers: State<'_, CoverStore>,
+    sha256: String,
+) -> Result<Option<String>, FetchError> {
+    let store = covers.inner().clone();
+    tokio::task::spawn_blocking(move || store.read_cover_data_url(&sha256))
+        .await
+        .map_err(|e| FetchError::Network(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn get_dashboard_snapshot_cmd(
+    db: State<'_, DbHandle>,
+    filter: Option<DashboardFilterRequest>,
+) -> Result<DashboardSnapshot, DbError> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let f = filter.unwrap_or_default();
+    db.read(move |conn| get_dashboard_snapshot(conn, now, &f)).await
+}
+
+#[tauri::command]
+pub async fn get_dashboard_range_cmd(
+    db: State<'_, DbHandle>,
+    req: DashboardRangeRequest,
+) -> Result<DashboardRangeResponse, DbError> {
+    db.read(move |conn| get_dashboard_range(conn, &req)).await
+}
+
+#[tauri::command]
+pub async fn get_work_telemetry_cmd(
+    db: State<'_, DbHandle>,
+    work_uid: String,
+) -> Result<WorkTelemetrySummary, DbError> {
+    db.read(move |conn| get_work_telemetry(conn, &work_uid)).await
+}
+
+#[tauri::command]
+pub async fn get_live_stats_cmd(
+    telemetry: State<'_, TelemetryRuntime>,
+) -> Result<LiveStatsSnapshot, DbError> {
+    telemetry.get_live_stats().await
+}
+
+#[tauri::command]
+pub async fn log_manual_session_cmd(
+    db: State<'_, DbHandle>,
+    input: ManualSessionInput,
+) -> Result<SessionSummary, DbError> {
+    let device_id = db.device_id().to_string();
+    let (summary, stale_date) = db
+        .write(DbPriority::High, move |conn| {
+            log_manual_session(conn, &device_id, input)
+        })
+        .await?;
+    if stale_date.is_some() {
+        let db_bg = db.inner().clone();
+        tokio::spawn(async move {
+            let _ = rebuild_stale_rollups(&db_bg).await;
+        });
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn delete_session_cmd(
+    db: State<'_, DbHandle>,
+    telemetry: State<'_, TelemetryRuntime>,
+    session_uid: String,
+) -> Result<(), DbError> {
+    let uid_for_db = session_uid.clone();
+    let stale_date = db
+        .write(DbPriority::High, move |conn| delete_session(conn, &uid_for_db))
+        .await?;
+    telemetry.notify_session_deleted(&session_uid);
+    if stale_date.is_some() {
+        let db_bg = db.inner().clone();
+        tokio::spawn(async move {
+            let _ = rebuild_stale_rollups(&db_bg).await;
+        });
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryConfigResponse {
+    pub config: TelemetryConfig,
+    pub http_server_status: HttpServerStatus,
+}
+
+#[tauri::command]
+pub async fn get_telemetry_config_cmd(
+    db: State<'_, DbHandle>,
+    http_server: State<'_, HttpServerController>,
+) -> Result<TelemetryConfigResponse, DbError> {
+    let config = db.read(load_telemetry_config).await?;
+    Ok(TelemetryConfigResponse {
+        config,
+        http_server_status: http_server.status(),
+    })
+}
+
+#[tauri::command]
+pub async fn update_telemetry_config_cmd(
+    db: State<'_, DbHandle>,
+    telemetry: State<'_, TelemetryRuntime>,
+    http_server: State<'_, HttpServerController>,
+    input: TelemetryConfig,
+) -> Result<TelemetryConfigResponse, DbError> {
+    let device_id = db.device_id().to_string();
+    let config = db
+        .write(DbPriority::Normal, move |conn| {
+            save_telemetry_config(conn, &device_id, &input)
+        })
+        .await?;
+    telemetry.reset_cache();
+    http_server.apply_config(&config).await;
+    let db_bg = db.inner().clone();
+    tokio::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(TelemetryConfigResponse {
+        config,
+        http_server_status: http_server.status(),
+    })
+}
+
+#[tauri::command]
+pub async fn get_linguistics_snapshot_cmd(
+    db: State<'_, DbHandle>,
+    req: Option<crate::nlp::LinguisticsQueryRequest>,
+) -> Result<crate::nlp::LinguisticsSnapshot, DbError> {
+    let query = req.unwrap_or_default();
+    db.read(move |conn| crate::nlp::get_linguistics_snapshot(conn, &query))
+        .await
+}
+
+#[tauri::command]
+pub async fn get_kanji_detail_cmd(
+    db: State<'_, DbHandle>,
+    character: String,
+    work_uid: Option<String>,
+    limit: Option<usize>,
+) -> Result<crate::nlp::KanjiDetailResponse, DbError> {
+    let lim = limit.unwrap_or(20).clamp(1, 100);
+    db.read(move |conn| crate::nlp::get_kanji_detail(conn, &character, work_uid.as_deref(), lim))
+        .await
+}
+
+#[tauri::command]
+pub async fn run_nlp_backfill_cmd(
+    db: State<'_, DbHandle>,
+    telemetry: State<'_, TelemetryRuntime>,
+    max_events: Option<usize>,
+) -> Result<crate::nlp::NlpBackfillResult, DbError> {
+    let limit = max_events.unwrap_or(1000);
+    if let Some(worker) = telemetry.nlp_worker() {
+        worker.backfill_untokenized(limit).await
+    } else {
+        crate::nlp::NlpWorker::spawn(db.inner().clone())
+            .backfill_untokenized(limit)
+            .await
+    }
+}
+
+#[tauri::command]
+pub async fn get_anki_config_cmd(
+    db: State<'_, DbHandle>,
+) -> Result<crate::anki::AnkiSyncConfig, DbError> {
+    db.read(crate::anki::AnkiSyncConfig::load).await
+}
+
+#[tauri::command]
+pub async fn update_anki_config_cmd(
+    db: State<'_, DbHandle>,
+    input: crate::anki::AnkiSyncConfig,
+) -> Result<crate::anki::AnkiSyncConfig, DbError> {
+    let device_id = db.device_id().to_string();
+    db.write(DbPriority::Normal, move |conn| {
+        input.save_preserving_sync_time(conn, &device_id)?;
+        crate::anki::AnkiSyncConfig::load(conn)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_anki_mirror_cmd(
+    db: State<'_, DbHandle>,
+) -> Result<crate::anki::AnkiSyncResult, DbError> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .unwrap_or_default();
+    crate::anki::sync_anki_mirror(db.inner(), &client).await
+}
+
+#[tauri::command]
+pub async fn list_goals_cmd(
+    db: State<'_, DbHandle>,
+) -> Result<Vec<crate::goals::GoalWithProgress>, DbError> {
+    let now = chrono::Utc::now().timestamp_millis();
+    db.read(move |conn| crate::goals::list_goals_with_progress(conn, now))
+        .await
+}
+
+#[tauri::command]
+pub async fn create_goal_cmd(
+    db: State<'_, DbHandle>,
+    input: crate::goals::GoalInput,
+) -> Result<Vec<crate::goals::GoalWithProgress>, DbError> {
+    let device_id = db.device_id().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+    db.write(DbPriority::High, move |conn| {
+        crate::goals::create_goal(conn, &device_id, &input)?;
+        crate::goals::list_goals_with_progress(conn, now)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn update_goal_cmd(
+    db: State<'_, DbHandle>,
+    uid: String,
+    input: crate::goals::GoalInput,
+) -> Result<Vec<crate::goals::GoalWithProgress>, DbError> {
+    let device_id = db.device_id().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+    db.write(DbPriority::High, move |conn| {
+        crate::goals::update_goal(conn, &device_id, &uid, &input)?;
+        crate::goals::list_goals_with_progress(conn, now)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_goal_cmd(
+    db: State<'_, DbHandle>,
+    uid: String,
+) -> Result<(), DbError> {
+    db.write(DbPriority::High, move |conn| crate::goals::delete_goal(conn, &uid))
+        .await
+}
+
+#[tauri::command]
+pub async fn get_system_theme_palette_cmd() -> Result<crate::theme::SystemThemePalette, String> {
+    Ok(crate::theme::load_system_theme_palette())
+}

@@ -1,0 +1,217 @@
+import { useMemo, useState } from "react";
+import type {
+  DashboardRangeBucket,
+  DashboardRangeResponse,
+  RangeBucket,
+  RangeGroupBy,
+} from "../services/types";
+import { formatDuration } from "./formatters";
+
+interface ActivityFlowChartProps {
+  range: DashboardRangeResponse | null;
+  bucket: RangeBucket;
+  groupBy: RangeGroupBy;
+  onBucketChange: (b: RangeBucket) => void;
+  onGroupByChange: (g: RangeGroupBy) => void;
+}
+
+const PALETTE = [
+  "var(--accent)",
+  "#22c55e",
+  "#f59e0b",
+  "#ec4899",
+  "#06b6d4",
+  "#a855f7",
+  "#ef4444",
+  "#84cc16",
+];
+
+export function ActivityFlowChart({
+  range,
+  bucket,
+  groupBy,
+  onBucketChange,
+  onGroupByChange,
+}: ActivityFlowChartProps) {
+  const [metric, setMetric] = useState<"hours" | "chars">("hours");
+  const [hovered, setHovered] = useState<DashboardRangeBucket | null>(null);
+
+  const { buckets, seriesKeys, maxTotal } = useMemo(() => {
+    const b = range?.buckets ?? [];
+    const keys = range?.seriesKeys ?? [];
+    let max = 0;
+    for (const item of b) {
+      const total = metric === "hours" ? item.totalImmersionSeconds : item.totalCharacters;
+      const seriesSum = item.series.reduce(
+        (sum, s) => sum + (metric === "hours" ? s.immersionSeconds : s.characters),
+        0,
+      );
+      max = Math.max(max, total, seriesSum);
+    }
+    return { buckets: b, seriesKeys: keys, maxTotal: max };
+  }, [range, metric]);
+
+  const colorByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    seriesKeys.forEach((k, idx) => {
+      map.set(k, PALETTE[idx % PALETTE.length]);
+    });
+    return map;
+  }, [seriesKeys]);
+
+  const seriesLabelByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of buckets) {
+      for (const s of b.series) {
+        if (!map.has(s.key)) map.set(s.key, s.label);
+      }
+    }
+    return map;
+  }, [buckets]);
+
+  return (
+    <section className="m3-card-28 p-6">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold text-[var(--m3-on-surface)]">
+            Activity Flow
+          </h2>
+          <p className="text-xs text-[var(--m3-on-surface-variant)]">
+            {hovered
+              ? `${hovered.label}: ${formatDuration(hovered.totalImmersionSeconds)} · ${hovered.totalCharacters.toLocaleString()} chars`
+              : "Stacked immersion volume grouped across your library."}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="m3-connected-group">
+            {(
+              [
+                ["day", "Daily"],
+                ["week", "Weekly"],
+                ["month", "Monthly"],
+                ["year", "Yearly"],
+              ] as Array<[RangeBucket, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                data-active={bucket === id}
+                onClick={() => onBucketChange(id)}
+                className="m3-connected-btn px-2.5 py-1 font-medium cursor-pointer"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <select
+            value={groupBy}
+            onChange={(e) => onGroupByChange(e.target.value as RangeGroupBy)}
+            aria-label="Group activity flow by"
+            className="rounded-full bg-[var(--m3-surface-high)] px-3.5 py-1.5 text-xs text-[var(--m3-on-surface)] outline-none"
+          >
+            <option value="category">Group: Category</option>
+            <option value="subcategory">Group: Subcategory</option>
+            <option value="tag">Group: Tag</option>
+            <option value="work">Group: Work</option>
+          </select>
+
+          <div className="m3-connected-group">
+            <button
+              type="button"
+              data-active={metric === "hours"}
+              onClick={() => setMetric("hours")}
+              className="m3-connected-btn px-2.5 py-1 font-medium cursor-pointer"
+            >
+              Time
+            </button>
+            <button
+              type="button"
+              data-active={metric === "chars"}
+              onClick={() => setMetric("chars")}
+              className="m3-connected-btn px-2.5 py-1 font-medium cursor-pointer"
+            >
+              Chars
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {buckets.length === 0 || maxTotal <= 0 ? (
+        <div className="flex h-44 items-center justify-center text-xs text-[var(--text-muted)]">
+          No logged activity in this date range yet.
+        </div>
+      ) : (
+        <>
+          <div className="overflow-x-auto">
+            <svg
+              viewBox={`0 0 ${Math.max(400, buckets.length * 28 + 20)} 170`}
+              className="h-44 w-full min-w-[400px]"
+              role="img"
+              aria-label="Activity flow stacked bar chart"
+            >
+              {buckets.map((b, idx) => {
+                const x = idx * 28 + 10;
+                const barW = 18;
+                let yCursor = 142;
+                return (
+                  <g
+                    key={b.bucketKey}
+                    onMouseEnter={() => setHovered(b)}
+                    onMouseLeave={() => setHovered(null)}
+                    className="cursor-pointer"
+                  >
+                    {b.series.map((s) => {
+                      const val =
+                        metric === "hours" ? s.immersionSeconds : s.characters;
+                      if (val <= 0) return null;
+                      const h = Math.max(2, (val / maxTotal) * 126);
+                      yCursor -= h;
+                      return (
+                        <rect
+                          key={s.key}
+                          x={x}
+                          y={yCursor}
+                          width={barW}
+                          height={h}
+                          rx={2}
+                          fill={colorByKey.get(s.key) ?? "var(--accent)"}
+                        />
+                      );
+                    })}
+                    {(buckets.length <= 14 || idx % Math.ceil(buckets.length / 10) === 0) && (
+                      <text
+                        x={x + barW / 2}
+                        y={160}
+                        textAnchor="middle"
+                        fontSize={9}
+                        fill="var(--text-muted)"
+                      >
+                        {b.label.slice(-5)}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+
+          {seriesKeys.length > 0 && (
+            <div className="mt-3 flex flex-wrap gap-3 text-xs text-[var(--text-secondary)]">
+              {seriesKeys.slice(0, 10).map((key) => (
+                <span key={key} className="inline-flex items-center gap-1.5">
+                  <span
+                    className="h-2.5 w-2.5 rounded-xs"
+                    style={{ backgroundColor: colorByKey.get(key) }}
+                  />
+                  {seriesLabelByKey.get(key) ?? key}
+                </span>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}

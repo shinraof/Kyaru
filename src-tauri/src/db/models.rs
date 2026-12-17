@@ -1,0 +1,483 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaCategory {
+    Watching,
+    Listening,
+    Reading,
+    Playing,
+}
+
+impl MediaCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Watching => "Watching",
+            Self::Listening => "Listening",
+            Self::Reading => "Reading",
+            Self::Playing => "Playing",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "watching" => Ok(Self::Watching),
+            "listening" => Ok(Self::Listening),
+            "reading" => Ok(Self::Reading),
+            "playing" => Ok(Self::Playing),
+            other => Err(format!("Unknown category: {other}")),
+        }
+    }
+
+    pub fn is_clock_paced(self) -> bool {
+        matches!(self, Self::Watching | Self::Listening)
+    }
+
+    pub fn infer_from_subcategory(subcategory: &str) -> Self {
+        let lower = subcategory.trim().to_ascii_lowercase();
+        if lower.contains("podcast")
+            || lower.contains("audiobook")
+            || lower.contains("drama cd")
+            || lower.contains("audio")
+            || lower.contains("radio")
+        {
+            Self::Listening
+        } else if lower.contains("anime")
+            || lower.contains("movie")
+            || lower.contains("film")
+            || lower.contains("drama")
+            || lower.contains("youtube")
+            || lower.contains("video")
+            || lower.contains("tv")
+            || lower.contains("ova")
+            || lower.contains("ona")
+            || lower.contains("live action")
+        {
+            Self::Watching
+        } else if lower.contains("visual novel")
+            || lower.contains("vn")
+            || lower.contains("jrpg")
+            || lower.contains("rpg")
+            || lower.contains("videogame")
+            || lower.contains("game")
+        {
+            Self::Playing
+        } else {
+            Self::Reading
+        }
+    }
+}
+
+pub fn is_manga_subcategory(subcategory: &str) -> bool {
+    let lower = subcategory.trim().to_ascii_lowercase();
+    lower.contains("manga")
+        || lower.contains("comic")
+        || lower.contains("manhwa")
+        || lower.contains("webtoon")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkStatus {
+    Active,
+    Archived,
+}
+
+impl WorkStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Archived => "Archived",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Result<Self, String> {
+        match s {
+            "Active" => Ok(Self::Active),
+            "Archived" => Ok(Self::Archived),
+            other => Err(format!("Unknown work status: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackingStatus {
+    Ongoing,
+    Complete,
+    Paused,
+    Dropped,
+    #[serde(rename = "Not Started")]
+    NotStarted,
+    Untracked,
+}
+
+impl TrackingStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ongoing => "Ongoing",
+            Self::Complete => "Complete",
+            Self::Paused => "Paused",
+            Self::Dropped => "Dropped",
+            Self::NotStarted => "Not Started",
+            Self::Untracked => "Untracked",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Result<Self, String> {
+        match s {
+            "Ongoing" => Ok(Self::Ongoing),
+            "Complete" => Ok(Self::Complete),
+            "Paused" => Ok(Self::Paused),
+            "Dropped" => Ok(Self::Dropped),
+            "Not Started" => Ok(Self::NotStarted),
+            "Untracked" => Ok(Self::Untracked),
+            other => Err(format!("Unknown tracking status: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnitKind {
+    Volume,
+    Chapter,
+    Episode,
+    Route,
+    Part,
+}
+
+impl UnitKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Volume => "volume",
+            Self::Chapter => "chapter",
+            Self::Episode => "episode",
+            Self::Route => "route",
+            Self::Part => "part",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Result<Self, String> {
+        match s {
+            "volume" => Ok(Self::Volume),
+            "chapter" => Ok(Self::Chapter),
+            "episode" => Ok(Self::Episode),
+            "route" => Ok(Self::Route),
+            "part" => Ok(Self::Part),
+            other => Err(format!("Unknown unit kind: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TagNamespace {
+    Genre,
+    Tag,
+    Custom,
+}
+
+impl TagNamespace {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Genre => "genre",
+            Self::Tag => "tag",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Result<Self, String> {
+        match s {
+            "genre" => Ok(Self::Genre),
+            "tag" => Ok(Self::Tag),
+            "custom" => Ok(Self::Custom),
+            other => Err(format!("Unknown tag namespace: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Work {
+    #[serde(skip)]
+    pub(crate) id: i64,
+    pub uid: String,
+    pub title: String,
+    pub variant: String,
+    pub category: MediaCategory,
+    pub subcategory: String,
+    pub status: WorkStatus,
+    pub tracking_status: TrackingStatus,
+    pub language: String,
+    pub description: String,
+    pub cover_blob_sha256: Option<String>,
+    pub character_count_target: i64,
+    pub unit_count_target: i64,
+    pub extra_data: BTreeMap<String, String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub updated_by_device_id: String,
+}
+
+/// Lean collection summary (omits potentially multi-KB `description` text).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkSummary {
+    pub uid: String,
+    pub title: String,
+    pub variant: String,
+    pub category: MediaCategory,
+    pub subcategory: String,
+    pub status: WorkStatus,
+    pub tracking_status: TrackingStatus,
+    pub language: String,
+    pub cover_blob_sha256: Option<String>,
+    pub character_count_target: i64,
+    pub unit_count_target: i64,
+    pub extra_data: BTreeMap<String, String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub updated_by_device_id: String,
+    pub tag_uids: Vec<String>,
+    pub unit_count: i64,
+    pub completed_unit_count: i64,
+    pub total_unit_chars: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorkInput {
+    pub title: String,
+    #[serde(default)]
+    pub variant: String,
+    pub category: MediaCategory,
+    #[serde(default = "default_subcategory")]
+    pub subcategory: String,
+    #[serde(default = "default_work_status")]
+    pub status: WorkStatus,
+    #[serde(default = "default_tracking_status")]
+    pub tracking_status: TrackingStatus,
+    #[serde(default = "default_language")]
+    pub language: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub cover_blob_sha256: Option<String>,
+    #[serde(default)]
+    pub character_count_target: i64,
+    #[serde(default)]
+    pub unit_count_target: i64,
+    #[serde(default)]
+    pub extra_data: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tag_uids: Vec<String>,
+}
+
+fn default_subcategory() -> String {
+    "Unknown".to_string()
+}
+
+fn default_work_status() -> WorkStatus {
+    WorkStatus::Active
+}
+
+fn default_tracking_status() -> TrackingStatus {
+    TrackingStatus::Ongoing
+}
+
+fn default_language() -> String {
+    "Japanese".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateWorkInput {
+    pub uid: String,
+    pub title: String,
+    #[serde(default)]
+    pub variant: String,
+    pub category: MediaCategory,
+    pub subcategory: String,
+    pub status: WorkStatus,
+    pub tracking_status: TrackingStatus,
+    pub language: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub cover_blob_sha256: Option<String>,
+    #[serde(default)]
+    pub character_count_target: i64,
+    #[serde(default)]
+    pub unit_count_target: i64,
+    #[serde(default)]
+    pub extra_data: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tag_uids: Option<Vec<String>>,
+    #[serde(default)]
+    pub expected_updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unit {
+    #[serde(skip)]
+    #[allow(dead_code)]
+    pub(crate) id: i64,
+    pub uid: String,
+    #[serde(skip)]
+    #[allow(dead_code)]
+    pub(crate) work_id: i64,
+    pub work_uid: String,
+    pub unit_kind: UnitKind,
+    pub sort_index: i64,
+    pub number_label: String,
+    pub title: String,
+    pub character_count: i64,
+    pub page_count: i64,
+    pub duration_seconds: i64,
+    pub cover_blob_sha256: Option<String>,
+    pub tracking_status: TrackingStatus,
+    pub media_asset_uri: Option<String>,
+    pub media_asset_sha256: Option<String>,
+    pub reader_progress_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub updated_by_device_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertUnitInput {
+    pub uid: Option<String>,
+    pub work_uid: String,
+    #[serde(default = "default_unit_kind")]
+    pub unit_kind: UnitKind,
+    #[serde(default)]
+    pub sort_index: i64,
+    #[serde(default)]
+    pub number_label: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub character_count: i64,
+    #[serde(default)]
+    pub page_count: i64,
+    #[serde(default)]
+    pub duration_seconds: i64,
+    #[serde(default)]
+    pub cover_blob_sha256: Option<String>,
+    #[serde(default = "default_unit_tracking")]
+    pub tracking_status: TrackingStatus,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScaffoldUnitInput {
+    #[serde(default = "default_unit_kind")]
+    pub unit_kind: UnitKind,
+    #[serde(default)]
+    pub sort_index: i64,
+    #[serde(default)]
+    pub number_label: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub character_count: i64,
+    #[serde(default)]
+    pub page_count: i64,
+    #[serde(default)]
+    pub duration_seconds: i64,
+    #[serde(default)]
+    pub cover_blob_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyMetadataImportInput {
+    #[serde(default)]
+    pub work_uid: Option<String>,
+    #[serde(default)]
+    pub expected_updated_at: Option<i64>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub category: Option<MediaCategory>,
+    #[serde(default)]
+    pub subcategory: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub cover_blob_sha256: Option<String>,
+    #[serde(default)]
+    pub character_count_target: Option<i64>,
+    #[serde(default)]
+    pub unit_count_target: Option<i64>,
+    #[serde(default)]
+    pub extra_data_patch: BTreeMap<String, String>,
+    #[serde(default)]
+    pub add_tags: Vec<CreateTagInput>,
+    #[serde(default)]
+    pub scaffold_units: Vec<ScaffoldUnitInput>,
+}
+
+fn default_unit_kind() -> UnitKind {
+    UnitKind::Volume
+}
+
+fn default_unit_tracking() -> TrackingStatus {
+    TrackingStatus::NotStarted
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tag {
+    #[serde(skip)]
+    #[allow(dead_code)]
+    pub(crate) id: i64,
+    pub uid: String,
+    pub namespace: TagNamespace,
+    pub name: String,
+    pub color: String,
+    pub updated_at: i64,
+    pub updated_by_device_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTagInput {
+    #[serde(default = "default_tag_ns")]
+    pub namespace: TagNamespace,
+    pub name: String,
+    #[serde(default)]
+    pub color: String,
+}
+
+fn default_tag_ns() -> TagNamespace {
+    TagNamespace::Tag
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibrarySnapshotRequest {
+    #[serde(default)]
+    pub include_archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibrarySnapshot {
+    pub works: Vec<WorkSummary>,
+    pub tags: Vec<Tag>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkDetail {
+    pub work: Work,
+    pub tags: Vec<Tag>,
+    pub units: Vec<Unit>,
+}

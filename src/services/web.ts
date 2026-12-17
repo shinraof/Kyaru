@@ -1,0 +1,280 @@
+import type {
+  AppServices,
+  ApplyMetadataImportInput,
+  CreateTagInput,
+  CreateWorkInput,
+  DashboardRangeRequest,
+  DashboardRangeResponse,
+  DashboardSnapshot,
+  LibrarySnapshot,
+  LibrarySnapshotRequest,
+  LiveStatsSnapshot,
+  ManualSessionInput,
+  SessionSummary,
+  Tag,
+  TelemetryConfig,
+  TelemetryConfigResponse,
+  Unit,
+  UpdateWorkInput,
+  UpsertUnitInput,
+  WorkDetail,
+  WorkTelemetrySummary,
+} from "./types";
+import { formatWindowTitle } from "./windowTitle";
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "content-type": "application/json",
+      "x-kyaru-api": "1",
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body?.error) {
+        message = body.error;
+      }
+    } catch {
+      // ignore non-json error bodies
+    }
+    throw new Error(message);
+  }
+
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+  if (!contentType.includes("application/json")) {
+    throw new Error(
+      `Expected JSON from ${url}, received ${contentType || "non-JSON"} (backend API not running)`,
+    );
+  }
+  return (await res.json()) as T;
+}
+
+export function createWebServices(baseUrl = ""): AppServices {
+  const api = (path: string) => `${baseUrl}/api/v1${path}`;
+
+  return {
+    getLibrarySnapshot(req?: LibrarySnapshotRequest): Promise<LibrarySnapshot> {
+      const params = new URLSearchParams();
+      if (req?.includeArchived !== undefined) {
+        params.set("includeArchived", String(req.includeArchived));
+      }
+      const qs = params.toString();
+      return requestJson<LibrarySnapshot>(api(`/library/snapshot${qs ? `?${qs}` : ""}`));
+    },
+    getWorkDetail(workUid: string): Promise<WorkDetail> {
+      return requestJson<WorkDetail>(api(`/works/${encodeURIComponent(workUid)}`));
+    },
+    createWork(input: CreateWorkInput): Promise<WorkDetail> {
+      return requestJson<WorkDetail>(api("/works"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    updateWork(input: UpdateWorkInput): Promise<WorkDetail> {
+      return requestJson<WorkDetail>(api(`/works/${encodeURIComponent(input.uid)}`), {
+        method: "PUT",
+        body: JSON.stringify(input),
+      });
+    },
+    applyMetadataImport(input: ApplyMetadataImportInput): Promise<WorkDetail> {
+      return requestJson<WorkDetail>(api("/works/import"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    deleteWork(workUid: string): Promise<void> {
+      return requestJson<void>(api(`/works/${encodeURIComponent(workUid)}`), {
+        method: "DELETE",
+      });
+    },
+    upsertUnit(input: UpsertUnitInput): Promise<Unit> {
+      return requestJson<Unit>(api(`/works/${encodeURIComponent(input.workUid)}/units`), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    deleteUnit(unitUid: string): Promise<void> {
+      return requestJson<void>(api(`/units/${encodeURIComponent(unitUid)}`), {
+        method: "DELETE",
+      });
+    },
+    listTags(): Promise<Tag[]> {
+      return requestJson<Tag[]>(api("/tags"));
+    },
+    createTag(input: CreateTagInput): Promise<Tag> {
+      return requestJson<Tag>(api("/tags"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    deleteTag(tagUid: string): Promise<void> {
+      return requestJson<void>(api(`/tags/${encodeURIComponent(tagUid)}`), {
+        method: "DELETE",
+      });
+    },
+    setWorkTags(workUid: string, tagUids: string[]): Promise<void> {
+      return requestJson<void>(api(`/works/${encodeURIComponent(workUid)}/tags`), {
+        method: "PUT",
+        body: JSON.stringify({ tagUids }),
+      });
+    },
+    getDashboardSnapshot(filter): Promise<DashboardSnapshot> {
+      const params = new URLSearchParams();
+      if (filter?.category) params.set("category", filter.category);
+      if (filter?.subcategory) params.set("subcategory", filter.subcategory);
+      const qs = params.toString();
+      return requestJson<DashboardSnapshot>(
+        api(qs ? `/dashboard/snapshot?${qs}` : "/dashboard/snapshot"),
+      );
+    },
+    getDashboardRange(req: DashboardRangeRequest): Promise<DashboardRangeResponse> {
+      return requestJson<DashboardRangeResponse>(api("/dashboard/range"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    getWorkTelemetry(workUid: string): Promise<WorkTelemetrySummary> {
+      return requestJson<WorkTelemetrySummary>(
+        api(`/works/${encodeURIComponent(workUid)}/telemetry`),
+      );
+    },
+    getLiveStats(): Promise<LiveStatsSnapshot> {
+      return requestJson<LiveStatsSnapshot>(api("/stats/live"));
+    },
+    async subscribeLiveStats(
+      cb: (snap: LiveStatsSnapshot) => void,
+    ): Promise<() => void> {
+      const origin = baseUrl || window.location.origin;
+      const wsUrl = `${origin.replace(/^http/i, "ws")}/api/v1/ws/live`;
+      const ws = new WebSocket(wsUrl);
+      ws.onmessage = (ev) => {
+        try {
+          cb(JSON.parse(String(ev.data)) as LiveStatsSnapshot);
+        } catch {
+          // ignore malformed frames
+        }
+      };
+      return () => {
+        ws.close();
+      };
+    },
+    logManualSession(input: ManualSessionInput): Promise<SessionSummary> {
+      return requestJson<SessionSummary>(api("/sessions"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    deleteSession(sessionUid: string): Promise<void> {
+      return requestJson<void>(api(`/sessions/${encodeURIComponent(sessionUid)}`), {
+        method: "DELETE",
+      });
+    },
+    getTelemetryConfig(): Promise<TelemetryConfigResponse> {
+      return requestJson<TelemetryConfigResponse>(api("/telemetry/config"));
+    },
+    updateTelemetryConfig(
+      input: TelemetryConfig,
+    ): Promise<TelemetryConfigResponse> {
+      return requestJson<TelemetryConfigResponse>(api("/telemetry/config"), {
+        method: "PUT",
+        body: JSON.stringify(input),
+      });
+    },
+    async fetchExternalText(
+      url: string,
+      method: "GET" | "POST",
+      body?: string,
+      headers?: Record<string, string>,
+    ): Promise<string> {
+      const res = await requestJson<{ text: string }>(api("/proxy/fetch"), {
+        method: "POST",
+        body: JSON.stringify({ url, method, body, headers }),
+      });
+      return res.text;
+    },
+    async downloadAndStoreCover(
+      url: string,
+      headers?: Record<string, string>,
+    ): Promise<string> {
+      const res = await requestJson<{ sha256: string }>(api("/covers/download"), {
+        method: "POST",
+        body: JSON.stringify({ url, headers }),
+      });
+      return res.sha256;
+    },
+    async previewCover(
+      url: string,
+      headers?: Record<string, string>,
+    ): Promise<string> {
+      const res = await requestJson<{ dataUrl: string }>(api("/covers/preview"), {
+        method: "POST",
+        body: JSON.stringify({ url, headers }),
+      });
+      return res.dataUrl;
+    },
+    async loadCoverUrl(sha256: string): Promise<string | null> {
+      return api(`/covers/${encodeURIComponent(sha256)}`);
+    },
+    async setWindowTitle(viewLabel?: string): Promise<void> {
+      document.title = formatWindowTitle(viewLabel);
+    },
+    getLinguisticsSnapshot(req) {
+      return requestJson(api("/linguistics/snapshot"), {
+        method: "POST",
+        body: JSON.stringify(req ?? {}),
+      });
+    },
+    getKanjiDetail(character, workUid) {
+      const qs = workUid ? `?workUid=${encodeURIComponent(workUid)}` : "";
+      return requestJson(
+        api(`/linguistics/kanji/${encodeURIComponent(character)}${qs}`),
+      );
+    },
+    runNlpBackfill() {
+      return requestJson(api("/nlp/backfill"), { method: "POST" });
+    },
+    getAnkiConfig() {
+      return requestJson(api("/anki/config"));
+    },
+    updateAnkiConfig(input) {
+      return requestJson(api("/anki/config"), {
+        method: "PUT",
+        body: JSON.stringify(input),
+      });
+    },
+    syncAnkiMirror() {
+      return requestJson(api("/anki/sync"), { method: "POST" });
+    },
+    listGoals() {
+      return requestJson(api("/goals"));
+    },
+    createGoal(input) {
+      return requestJson(api("/goals"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    updateGoal(uid, input) {
+      return requestJson(api(`/goals/${encodeURIComponent(uid)}`), {
+        method: "PUT",
+        body: JSON.stringify(input),
+      });
+    },
+    async deleteGoal(uid) {
+      await requestJson(api(`/goals/${encodeURIComponent(uid)}`), {
+        method: "DELETE",
+      });
+    },
+    getSystemThemePalette() {
+      return requestJson(api("/theme/system"));
+    },
+  };
+}

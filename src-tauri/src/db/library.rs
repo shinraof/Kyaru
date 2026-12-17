@@ -1,0 +1,1645 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use rusqlite::ffi::{
+    SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_CONSTRAINT_NOTNULL,
+    SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_UNIQUE,
+};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Row};
+use uuid::Uuid;
+
+use super::error::DbError;
+use super::models::{
+    ApplyMetadataImportInput, CreateTagInput, CreateWorkInput, LibrarySnapshot,
+    LibrarySnapshotRequest, MediaCategory, Tag, TagNamespace, TrackingStatus, Unit, UnitKind,
+    UpdateWorkInput, UpsertUnitInput, Work, WorkDetail, WorkStatus, WorkSummary,
+};
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn map_sqlite_err(err: rusqlite::Error, unique_context: &str) -> DbError {
+    if let rusqlite::Error::SqliteFailure(sqlite_err, detail) = &err {
+        if sqlite_err.code == ErrorCode::ConstraintViolation {
+            return match sqlite_err.extended_code {
+                SQLITE_CONSTRAINT_UNIQUE | SQLITE_CONSTRAINT_PRIMARYKEY => {
+                    DbError::DuplicateIdentity(unique_context.to_string())
+                }
+                SQLITE_CONSTRAINT_FOREIGNKEY
+                | SQLITE_CONSTRAINT_CHECK
+                | SQLITE_CONSTRAINT_NOTNULL => DbError::Validation(
+                    detail
+                        .as_deref()
+                        .unwrap_or("Constraint validation failed")
+                        .to_string(),
+                ),
+                _ => DbError::Sqlite(err),
+            };
+        }
+    }
+    DbError::Sqlite(err)
+}
+
+pub(crate) fn normalize_and_serialize_extra_data(
+    map: &BTreeMap<String, String>,
+) -> Result<String, DbError> {
+    let mut normalized = BTreeMap::new();
+    let mut seen_lower = HashSet::with_capacity(map.len());
+
+    for (raw_key, val) in map {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            return Err(DbError::Validation(
+                "extra_data keys cannot be empty".to_string(),
+            ));
+        }
+        let lower = key.to_lowercase();
+        if !seen_lower.insert(lower) {
+            return Err(DbError::Validation(format!(
+                "Duplicate case-insensitive extra_data key '{key}'"
+            )));
+        }
+        normalized.insert(key.to_string(), val.clone());
+    }
+
+    serde_json::to_string(&normalized)
+        .map_err(|e| DbError::Validation(format!("Failed to serialize extra_data: {e}")))
+}
+
+pub(crate) fn merge_extra_data_case_insensitive(
+    existing: &mut BTreeMap<String, String>,
+    incoming: BTreeMap<String, String>,
+) -> Result<String, DbError> {
+    for (raw_key, val) in incoming {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let lower = key.to_lowercase();
+        existing.retain(|k, _| k.to_lowercase() != lower);
+        existing.insert(key.to_string(), val);
+    }
+    normalize_and_serialize_extra_data(existing)
+}
+
+fn resolve_tag_ids(conn: &Connection, tag_uids: &[String]) -> Result<Vec<i64>, DbError> {
+    let mut ids = Vec::with_capacity(tag_uids.len());
+    let mut seen = HashSet::with_capacity(tag_uids.len());
+    let mut stmt = conn.prepare_cached("SELECT id FROM tags WHERE uid = ?1")?;
+
+    for raw_uid in tag_uids {
+        let uid = raw_uid.trim();
+        if uid.is_empty() || !seen.insert(uid.to_string()) {
+            continue;
+        }
+        let tag_id: i64 = stmt
+            .query_row(params![uid], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| DbError::Validation(format!("Unknown tag uid '{uid}'")))?;
+        ids.push(tag_id);
+    }
+    Ok(ids)
+}
+
+fn replace_work_tags_tx(
+    conn: &Connection,
+    work_id: i64,
+    tag_ids: &[i64],
+    now: i64,
+) -> Result<(), DbError> {
+    conn.execute("DELETE FROM work_tags WHERE work_id = ?1", params![work_id])?;
+    let mut ins = conn.prepare_cached(
+        "INSERT OR IGNORE INTO work_tags (work_id, tag_id, updated_at) VALUES (?1, ?2, ?3)",
+    )?;
+    for tag_id in tag_ids {
+        ins.execute(params![work_id, tag_id, now])?;
+    }
+    Ok(())
+}
+
+struct ParsedWorkFields {
+    category: MediaCategory,
+    status: WorkStatus,
+    tracking_status: TrackingStatus,
+    extra_data: BTreeMap<String, String>,
+}
+
+fn parse_work_enums(row: &Row<'_>) -> rusqlite::Result<ParsedWorkFields> {
+    let category_s: String = row.get("category")?;
+    let status_s: String = row.get("status")?;
+    let tracking_s: String = row.get("tracking_status")?;
+    let extra_raw: String = row.get("extra_data")?;
+
+    let category = MediaCategory::from_db(&category_s).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, msg.into())
+    })?;
+    let status = WorkStatus::from_db(&status_s).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, msg.into())
+    })?;
+    let tracking_status = TrackingStatus::from_db(&tracking_s).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, msg.into())
+    })?;
+    let extra_data: BTreeMap<String, String> = serde_json::from_str(&extra_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+
+    Ok(ParsedWorkFields {
+        category,
+        status,
+        tracking_status,
+        extra_data,
+    })
+}
+
+fn work_from_row(row: &Row<'_>) -> rusqlite::Result<Work> {
+    let parsed = parse_work_enums(row)?;
+
+    Ok(Work {
+        id: row.get("id")?,
+        uid: row.get("uid")?,
+        title: row.get("title")?,
+        variant: row.get("variant")?,
+        category: parsed.category,
+        subcategory: row.get("subcategory")?,
+        status: parsed.status,
+        tracking_status: parsed.tracking_status,
+        language: row.get("language")?,
+        description: row.get("description")?,
+        cover_blob_sha256: row.get("cover_blob_sha256")?,
+        character_count_target: row.get("character_count_target")?,
+        unit_count_target: row.get("unit_count_target")?,
+        extra_data: parsed.extra_data,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+        updated_by_device_id: row.get("updated_by_device_id")?,
+    })
+}
+
+fn unit_from_row(row: &Row<'_>) -> rusqlite::Result<Unit> {
+    let kind_s: String = row.get("unit_kind")?;
+    let tracking_s: String = row.get("tracking_status")?;
+    let unit_kind = UnitKind::from_db(&kind_s).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, msg.into())
+    })?;
+    let tracking_status = TrackingStatus::from_db(&tracking_s).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, msg.into())
+    })?;
+
+    Ok(Unit {
+        id: row.get("id")?,
+        uid: row.get("uid")?,
+        work_id: row.get("work_id")?,
+        work_uid: row.get("work_uid")?,
+        unit_kind,
+        sort_index: row.get("sort_index")?,
+        number_label: row.get("number_label")?,
+        title: row.get("title")?,
+        character_count: row.get("character_count")?,
+        page_count: row.get("page_count")?,
+        duration_seconds: row.get("duration_seconds")?,
+        cover_blob_sha256: row.get("cover_blob_sha256")?,
+        tracking_status,
+        media_asset_uri: row.get("media_asset_uri")?,
+        media_asset_sha256: row.get("media_asset_sha256")?,
+        reader_progress_json: row.get("reader_progress_json")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+        updated_by_device_id: row.get("updated_by_device_id")?,
+    })
+}
+
+fn tag_from_row(row: &Row<'_>) -> rusqlite::Result<Tag> {
+    let ns_s: String = row.get("namespace")?;
+    let namespace = TagNamespace::from_db(&ns_s).map_err(|msg| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, msg.into())
+    })?;
+    Ok(Tag {
+        id: row.get("id")?,
+        uid: row.get("uid")?,
+        namespace,
+        name: row.get("name")?,
+        color: row.get("color")?,
+        updated_at: row.get("updated_at")?,
+        updated_by_device_id: row.get("updated_by_device_id")?,
+    })
+}
+
+pub fn list_tags(conn: &Connection) -> Result<Vec<Tag>, DbError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, uid, namespace, name, color, updated_at, updated_by_device_id
+         FROM tags
+         ORDER BY namespace ASC, name COLLATE NOCASE ASC",
+    )?;
+    let rows = stmt.query_map([], tag_from_row)?;
+    let mut tags = Vec::new();
+    for row in rows {
+        tags.push(row?);
+    }
+    Ok(tags)
+}
+
+pub fn get_library_snapshot(
+    conn: &Connection,
+    req: &LibrarySnapshotRequest,
+) -> Result<LibrarySnapshot, DbError> {
+    let include_archived = req.include_archived.unwrap_or(true);
+    let tags = list_tags(conn)?;
+
+    let mut tag_map: HashMap<i64, Vec<String>> = HashMap::new();
+    {
+        let mut wt_stmt = conn.prepare_cached(
+            "SELECT wt.work_id, t.uid
+             FROM work_tags wt
+             INNER JOIN tags t ON t.id = wt.tag_id
+             ORDER BY t.namespace ASC, t.name COLLATE NOCASE ASC",
+        )?;
+        let wt_rows = wt_stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for pair in wt_rows {
+            let (work_id, tag_uid) = pair?;
+            tag_map.entry(work_id).or_default().push(tag_uid);
+        }
+    }
+
+    // Omit `w.description` so collection snapshots stay lightweight even with multi-KB synopses.
+    let sql = "SELECT
+            w.id, w.uid, w.title, w.variant, w.category, w.subcategory,
+            w.status, w.tracking_status, w.language,
+            w.cover_blob_sha256, w.character_count_target, w.unit_count_target,
+            w.extra_data, w.created_at, w.updated_at, w.updated_by_device_id,
+            COALESCE(u.unit_count, 0) AS unit_count,
+            COALESCE(u.completed_unit_count, 0) AS completed_unit_count,
+            COALESCE(u.total_unit_chars, 0) AS total_unit_chars
+         FROM works w
+         LEFT JOIN (
+             SELECT work_id,
+                    COUNT(*) AS unit_count,
+                    SUM(CASE WHEN tracking_status = 'Complete' THEN 1 ELSE 0 END) AS completed_unit_count,
+                    SUM(character_count) AS total_unit_chars
+             FROM units
+             GROUP BY work_id
+         ) u ON u.work_id = w.id
+         WHERE (?1 = 1 OR w.status != 'Archived')
+         ORDER BY w.updated_at DESC, w.id DESC";
+
+    let mut stmt = conn.prepare_cached(sql)?;
+    let work_rows = stmt.query_map(params![i32::from(include_archived)], |row| {
+        let parsed = parse_work_enums(row)?;
+        let id: i64 = row.get("id")?;
+        Ok((
+            id,
+            WorkSummary {
+                uid: row.get("uid")?,
+                title: row.get("title")?,
+                variant: row.get("variant")?,
+                category: parsed.category,
+                subcategory: row.get("subcategory")?,
+                status: parsed.status,
+                tracking_status: parsed.tracking_status,
+                language: row.get("language")?,
+                cover_blob_sha256: row.get("cover_blob_sha256")?,
+                character_count_target: row.get("character_count_target")?,
+                unit_count_target: row.get("unit_count_target")?,
+                extra_data: parsed.extra_data,
+                created_at: row.get("created_at")?,
+                updated_at: row.get("updated_at")?,
+                updated_by_device_id: row.get("updated_by_device_id")?,
+                tag_uids: Vec::new(),
+                unit_count: row.get("unit_count")?,
+                completed_unit_count: row.get("completed_unit_count")?,
+                total_unit_chars: row.get("total_unit_chars")?,
+            },
+        ))
+    })?;
+
+    let mut works = Vec::new();
+    for item in work_rows {
+        let (work_id, mut summary) = item?;
+        summary.tag_uids = tag_map.remove(&work_id).unwrap_or_default();
+        works.push(summary);
+    }
+
+    Ok(LibrarySnapshot { works, tags })
+}
+
+pub fn get_work_detail(conn: &Connection, work_uid: &str) -> Result<WorkDetail, DbError> {
+    let mut work_stmt = conn.prepare_cached("SELECT * FROM works WHERE uid = ?1")?;
+    let work = work_stmt
+        .query_row(params![work_uid], work_from_row)
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("Work {work_uid} not found")))?;
+
+    let mut tag_stmt = conn.prepare_cached(
+        "SELECT t.id, t.uid, t.namespace, t.name, t.color, t.updated_at, t.updated_by_device_id
+         FROM tags t
+         INNER JOIN work_tags wt ON wt.tag_id = t.id
+         WHERE wt.work_id = ?1
+         ORDER BY t.namespace ASC, t.name COLLATE NOCASE ASC",
+    )?;
+    let tags = tag_stmt
+        .query_map(params![work.id], tag_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut unit_stmt = conn.prepare_cached(
+        "SELECT * FROM units WHERE work_id = ?1 ORDER BY sort_index ASC, id ASC",
+    )?;
+    let units = unit_stmt
+        .query_map(params![work.id], unit_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(WorkDetail { work, tags, units })
+}
+
+pub fn create_work(
+    conn: &mut Connection,
+    device_id: &str,
+    input: CreateWorkInput,
+) -> Result<WorkDetail, DbError> {
+    let title = input.title.trim().to_string();
+    if title.is_empty() {
+        return Err(DbError::Validation("Work title cannot be empty".to_string()));
+    }
+    let variant = input.variant.trim().to_string();
+    if input.character_count_target < 0 || input.unit_count_target < 0 {
+        return Err(DbError::Validation(
+            "Target counts cannot be negative".to_string(),
+        ));
+    }
+
+    let uid = Uuid::new_v4().to_string();
+    let now = now_ms();
+    let extra_json = normalize_and_serialize_extra_data(&input.extra_data)?;
+
+    let tx = conn.transaction()?;
+    let tag_ids = resolve_tag_ids(&tx, &input.tag_uids)?;
+
+    tx.execute(
+        "INSERT INTO works (
+            uid, title, variant, category, subcategory,
+            status, tracking_status, language, description, cover_blob_sha256,
+            character_count_target, unit_count_target, extra_data,
+            created_at, updated_at, updated_by_device_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        params![
+            uid,
+            title,
+            variant,
+            input.category.as_str(),
+            input.subcategory.trim(),
+            input.status.as_str(),
+            input.tracking_status.as_str(),
+            input.language.trim(),
+            input.description,
+            input.cover_blob_sha256,
+            input.character_count_target,
+            input.unit_count_target,
+            extra_json,
+            now,
+            now,
+            device_id,
+        ],
+    )
+    .map_err(|e| {
+        map_sqlite_err(
+            e,
+            &format!("Work with title '{title}' and variant '{variant}' already exists"),
+        )
+    })?;
+
+    let work_id = tx.last_insert_rowid();
+    if !tag_ids.is_empty() {
+        replace_work_tags_tx(&tx, work_id, &tag_ids, now)?;
+    }
+    let detail = get_work_detail(&tx, &uid)?;
+    tx.commit()?;
+    Ok(detail)
+}
+
+pub fn update_work(
+    conn: &mut Connection,
+    device_id: &str,
+    input: UpdateWorkInput,
+) -> Result<WorkDetail, DbError> {
+    let title = input.title.trim().to_string();
+    if title.is_empty() {
+        return Err(DbError::Validation("Work title cannot be empty".to_string()));
+    }
+    let variant = input.variant.trim().to_string();
+    if input.character_count_target < 0 || input.unit_count_target < 0 {
+        return Err(DbError::Validation(
+            "Target counts cannot be negative".to_string(),
+        ));
+    }
+
+    let now = now_ms();
+    let extra_json = normalize_and_serialize_extra_data(&input.extra_data)?;
+
+    let tx = conn.transaction()?;
+    let (work_id, current_updated_at): (i64, i64) = tx
+        .query_row(
+            "SELECT id, updated_at FROM works WHERE uid = ?1",
+            params![input.uid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("Work {} not found", input.uid)))?;
+
+    if let Some(expected) = input.expected_updated_at {
+        if current_updated_at != expected {
+            return Err(DbError::Conflict(format!(
+                "Work '{}' was modified concurrently; reload before saving",
+                input.uid
+            )));
+        }
+    }
+
+    let resolved_tags = match &input.tag_uids {
+        Some(uids) => Some(resolve_tag_ids(&tx, uids)?),
+        None => None,
+    };
+
+    tx.execute(
+        "UPDATE works SET
+            title = ?2,
+            variant = ?3,
+            category = ?4,
+            subcategory = ?5,
+            status = ?6,
+            tracking_status = ?7,
+            language = ?8,
+            description = ?9,
+            cover_blob_sha256 = ?10,
+            character_count_target = ?11,
+            unit_count_target = ?12,
+            extra_data = ?13,
+            updated_at = ?14,
+            updated_by_device_id = ?15
+         WHERE id = ?1",
+        params![
+            work_id,
+            title,
+            variant,
+            input.category.as_str(),
+            input.subcategory.trim(),
+            input.status.as_str(),
+            input.tracking_status.as_str(),
+            input.language.trim(),
+            input.description,
+            input.cover_blob_sha256,
+            input.character_count_target,
+            input.unit_count_target,
+            extra_json,
+            now,
+            device_id,
+        ],
+    )
+    .map_err(|e| {
+        map_sqlite_err(
+            e,
+            &format!("Work with title '{title}' and variant '{variant}' already exists"),
+        )
+    })?;
+
+    if let Some(tag_ids) = resolved_tags {
+        replace_work_tags_tx(&tx, work_id, &tag_ids, now)?;
+    }
+
+    let detail = get_work_detail(&tx, &input.uid)?;
+    tx.commit()?;
+    Ok(detail)
+}
+
+pub fn delete_work(conn: &mut Connection, work_uid: &str) -> Result<(), DbError> {
+    let deleted = conn.execute("DELETE FROM works WHERE uid = ?1", params![work_uid])?;
+    if deleted == 0 {
+        return Err(DbError::NotFound(format!("Work {work_uid} not found")));
+    }
+    Ok(())
+}
+
+pub fn upsert_unit(
+    conn: &mut Connection,
+    device_id: &str,
+    input: UpsertUnitInput,
+) -> Result<Unit, DbError> {
+    if input.character_count < 0 || input.page_count < 0 || input.duration_seconds < 0 {
+        return Err(DbError::Validation(
+            "Unit counts and duration cannot be negative".to_string(),
+        ));
+    }
+
+    let work_id: i64 = conn
+        .query_row(
+            "SELECT id FROM works WHERE uid = ?1",
+            params![input.work_uid],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("Parent work {} not found", input.work_uid)))?;
+
+    let now = now_ms();
+    let number_label = input.number_label.trim().to_string();
+    let title = input.title.trim().to_string();
+
+    let uid = match input.uid {
+        Some(existing_uid) if !existing_uid.trim().is_empty() => {
+            let changed = conn
+                .execute(
+                    "UPDATE units SET
+                        unit_kind = ?2,
+                        sort_index = ?3,
+                        number_label = ?4,
+                        title = ?5,
+                        character_count = ?6,
+                        page_count = ?7,
+                        duration_seconds = ?8,
+                        cover_blob_sha256 = COALESCE(?9, cover_blob_sha256),
+                        tracking_status = ?10,
+                        updated_at = ?11,
+                        updated_by_device_id = ?12
+                     WHERE uid = ?1 AND work_id = ?13",
+                    params![
+                        existing_uid,
+                        input.unit_kind.as_str(),
+                        input.sort_index,
+                        number_label,
+                        title,
+                        input.character_count,
+                        input.page_count,
+                        input.duration_seconds,
+                        input.cover_blob_sha256,
+                        input.tracking_status.as_str(),
+                        now,
+                        device_id,
+                        work_id,
+                    ],
+                )
+                .map_err(|e| map_sqlite_err(e, "Duplicate unit in this work"))?;
+
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("Unit {existing_uid} not found")));
+            }
+            existing_uid
+        }
+        _ => {
+            let new_uid = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO units (
+                    uid, work_id, work_uid, unit_kind, sort_index, number_label, title,
+                    character_count, page_count, duration_seconds, cover_blob_sha256,
+                    tracking_status, created_at, updated_at, updated_by_device_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    new_uid,
+                    work_id,
+                    input.work_uid,
+                    input.unit_kind.as_str(),
+                    input.sort_index,
+                    number_label,
+                    title,
+                    input.character_count,
+                    input.page_count,
+                    input.duration_seconds,
+                    input.cover_blob_sha256,
+                    input.tracking_status.as_str(),
+                    now,
+                    now,
+                    device_id,
+                ],
+            )
+            .map_err(|e| map_sqlite_err(e, "Duplicate unit in this work"))?;
+            new_uid
+        }
+    };
+
+    let unit = conn.query_row("SELECT * FROM units WHERE uid = ?1", params![uid], unit_from_row)?;
+    Ok(unit)
+}
+
+pub fn delete_unit(conn: &mut Connection, unit_uid: &str) -> Result<(), DbError> {
+    let deleted = conn.execute("DELETE FROM units WHERE uid = ?1", params![unit_uid])?;
+    if deleted == 0 {
+        return Err(DbError::NotFound(format!("Unit {unit_uid} not found")));
+    }
+    Ok(())
+}
+
+pub fn create_tag(
+    conn: &mut Connection,
+    device_id: &str,
+    input: CreateTagInput,
+) -> Result<Tag, DbError> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err(DbError::Validation("Tag name cannot be empty".to_string()));
+    }
+
+    let uid = Uuid::new_v4().to_string();
+    let now = now_ms();
+    conn.execute(
+        "INSERT INTO tags (uid, namespace, name, color, updated_at, updated_by_device_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![uid, input.namespace.as_str(), name, input.color.trim(), now, device_id],
+    )
+    .map_err(|e| {
+        map_sqlite_err(
+            e,
+            &format!(
+                "Tag '{name}' in namespace '{}' already exists",
+                input.namespace.as_str()
+            ),
+        )
+    })?;
+
+    let tag = conn.query_row("SELECT * FROM tags WHERE uid = ?1", params![uid], tag_from_row)?;
+    Ok(tag)
+}
+
+pub fn delete_tag(conn: &mut Connection, tag_uid: &str) -> Result<(), DbError> {
+    let deleted = conn.execute("DELETE FROM tags WHERE uid = ?1", params![tag_uid])?;
+    if deleted == 0 {
+        return Err(DbError::NotFound(format!("Tag {tag_uid} not found")));
+    }
+    Ok(())
+}
+
+pub fn set_work_tags(
+    conn: &mut Connection,
+    device_id: &str,
+    work_uid: &str,
+    tag_uids: &[String],
+) -> Result<(), DbError> {
+    let tx = conn.transaction()?;
+    let work_id: i64 = tx
+        .query_row(
+            "SELECT id FROM works WHERE uid = ?1",
+            params![work_uid],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("Work {work_uid} not found")))?;
+
+    let tag_ids = resolve_tag_ids(&tx, tag_uids)?;
+    let now = now_ms();
+    replace_work_tags_tx(&tx, work_id, &tag_ids, now)?;
+    tx.execute(
+        "UPDATE works SET updated_at = ?2, updated_by_device_id = ?3 WHERE id = ?1",
+        params![work_id, now, device_id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn referenced_cover_hashes(conn: &Connection) -> Result<HashSet<String>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT cover_blob_sha256 FROM works WHERE cover_blob_sha256 IS NOT NULL AND trim(cover_blob_sha256) != ''
+         UNION
+         SELECT cover_blob_sha256 FROM units WHERE cover_blob_sha256 IS NOT NULL AND trim(cover_blob_sha256) != ''",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = HashSet::new();
+    for r in rows {
+        out.insert(r?);
+    }
+    Ok(out)
+}
+
+pub fn parse_leading_number(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut chars = s.char_indices().peekable();
+    let mut end = 0usize;
+    if let Some(&(_, c)) = chars.peek() {
+        if c == '+' || c == '-' {
+            end += c.len_utf8();
+            chars.next();
+        }
+    }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    while let Some(&(idx, c)) = chars.peek() {
+        if c.is_ascii_digit() {
+            saw_digit = true;
+            end = idx + 1;
+            chars.next();
+        } else if c == ',' && saw_digit && !saw_dot {
+            end = idx + 1;
+            chars.next();
+        } else if c == '.' && saw_digit && !saw_dot {
+            saw_dot = true;
+            end = idx + 1;
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    let cleaned = s[..end].trim_end_matches(',').replace(',', "");
+    cleaned.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn extra_data_value_ci<'a>(extra_data: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(v) = extra_data.get(key) {
+        return Some(v.as_str());
+    }
+    extra_data
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+pub fn resolve_effective_character_target(
+    character_count_target: i64,
+    extra_data: &BTreeMap<String, String>,
+) -> i64 {
+    if character_count_target > 0 {
+        return character_count_target;
+    }
+    extra_data_value_ci(extra_data, "Character count")
+        .and_then(parse_leading_number)
+        .filter(|n| *n > 0.0)
+        .map(|n| n.round() as i64)
+        .unwrap_or(0)
+}
+
+pub fn resolve_manual_reading_speed(extra_data: &BTreeMap<String, String>) -> Option<f64> {
+    extra_data_value_ci(extra_data, "Reading speed")
+        .and_then(parse_leading_number)
+        .filter(|n| *n > 0.0)
+}
+
+pub fn apply_metadata_import(
+    conn: &mut Connection,
+    device_id: &str,
+    input: ApplyMetadataImportInput,
+) -> Result<WorkDetail, DbError> {
+    let now = now_ms();
+    let tx = conn.transaction()?;
+
+    let (work_id, work_uid) = match input.work_uid {
+        Some(ref existing_uid) if !existing_uid.trim().is_empty() => {
+            let current: Work = tx
+                .query_row(
+                    "SELECT * FROM works WHERE uid = ?1",
+                    params![existing_uid],
+                    work_from_row,
+                )
+                .optional()?
+                .ok_or_else(|| DbError::NotFound(format!("Work {existing_uid} not found")))?;
+
+            if let Some(expected) = input.expected_updated_at {
+                if current.updated_at != expected {
+                    return Err(DbError::Conflict(format!(
+                        "Work '{}' was modified concurrently; reload before importing",
+                        current.uid
+                    )));
+                }
+            }
+
+            let next_title = input
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&current.title)
+                .to_string();
+            let next_variant = input
+                .variant
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or(&current.variant)
+                .to_string();
+            let next_category = input.category.unwrap_or(current.category);
+            let next_subcategory = input
+                .subcategory
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&current.subcategory)
+                .to_string();
+            let next_language = input
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&current.language)
+                .to_string();
+            let next_description = input.description.unwrap_or_else(|| current.description.clone());
+            let next_cover = input
+                .cover_blob_sha256
+                .or_else(|| current.cover_blob_sha256.clone());
+            let next_char_target = input
+                .character_count_target
+                .unwrap_or(current.character_count_target)
+                .max(0);
+            let next_unit_target = input
+                .unit_count_target
+                .unwrap_or(current.unit_count_target)
+                .max(0);
+
+            let mut merged_extra = current.extra_data.clone();
+            for (raw_k, v) in input.extra_data_patch {
+                let k = raw_k.trim();
+                if k.is_empty() {
+                    continue;
+                }
+                if let Some(existing_key) = merged_extra
+                    .keys()
+                    .find(|ek| ek.eq_ignore_ascii_case(k))
+                    .cloned()
+                {
+                    merged_extra.insert(existing_key, v);
+                } else {
+                    merged_extra.insert(k.to_string(), v);
+                }
+            }
+            let extra_json = normalize_and_serialize_extra_data(&merged_extra)?;
+
+            let work_changed = next_title != current.title
+                || next_variant != current.variant
+                || next_category != current.category
+                || next_subcategory != current.subcategory
+                || next_language != current.language
+                || next_description != current.description
+                || next_cover != current.cover_blob_sha256
+                || next_char_target != current.character_count_target
+                || next_unit_target != current.unit_count_target
+                || merged_extra != current.extra_data;
+
+            if work_changed {
+                tx.execute(
+                    "UPDATE works SET
+                        title = ?2,
+                        variant = ?3,
+                        category = ?4,
+                        subcategory = ?5,
+                        language = ?6,
+                        description = ?7,
+                        cover_blob_sha256 = ?8,
+                        character_count_target = ?9,
+                        unit_count_target = ?10,
+                        extra_data = ?11,
+                        updated_at = ?12,
+                        updated_by_device_id = ?13
+                     WHERE id = ?1",
+                    params![
+                        current.id,
+                        next_title,
+                        next_variant,
+                        next_category.as_str(),
+                        next_subcategory,
+                        next_language,
+                        next_description,
+                        next_cover,
+                        next_char_target,
+                        next_unit_target,
+                        extra_json,
+                        now,
+                        device_id,
+                    ],
+                )
+                .map_err(|e| {
+                    map_sqlite_err(
+                        e,
+                        &format!(
+                            "Work with title '{next_title}' and variant '{next_variant}' already exists"
+                        ),
+                    )
+                })?;
+            }
+
+            (current.id, current.uid)
+        }
+        _ => {
+            let title = input
+                .title
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if title.is_empty() {
+                return Err(DbError::Validation(
+                    "Work title is required when importing a new work".to_string(),
+                ));
+            }
+            let variant = input.variant.as_deref().unwrap_or("").trim().to_string();
+            let subcategory = input
+                .subcategory
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Unknown")
+                .to_string();
+            let category = input
+                .category
+                .unwrap_or_else(|| MediaCategory::infer_from_subcategory(&subcategory));
+            let language = input
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Japanese")
+                .to_string();
+            let description = input.description.unwrap_or_default();
+            let char_target = input.character_count_target.unwrap_or(0).max(0);
+            let unit_target = input.unit_count_target.unwrap_or(0).max(0);
+            let extra_json = normalize_and_serialize_extra_data(&input.extra_data_patch)?;
+            let new_uid = Uuid::new_v4().to_string();
+
+            tx.execute(
+                "INSERT INTO works (
+                    uid, title, variant, category, subcategory,
+                    status, tracking_status, language, description, cover_blob_sha256,
+                    character_count_target, unit_count_target, extra_data,
+                    created_at, updated_at, updated_by_device_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, 'Active', 'Ongoing', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    new_uid,
+                    title,
+                    variant,
+                    category.as_str(),
+                    subcategory,
+                    language,
+                    description,
+                    input.cover_blob_sha256,
+                    char_target,
+                    unit_target,
+                    extra_json,
+                    now,
+                    now,
+                    device_id,
+                ],
+            )
+            .map_err(|e| {
+                map_sqlite_err(
+                    e,
+                    &format!("Work with title '{title}' and variant '{variant}' already exists"),
+                )
+            })?;
+
+            (tx.last_insert_rowid(), new_uid)
+        }
+    };
+
+    for tag_in in input.add_tags {
+        let name = tag_in.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let existing_tag_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM tags WHERE namespace = ?1 AND name = ?2 COLLATE NOCASE",
+                params![tag_in.namespace.as_str(), name],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let tag_id = match existing_tag_id {
+            Some(id) => id,
+            None => {
+                let t_uid = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO tags (uid, namespace, name, color, updated_at, updated_by_device_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        t_uid,
+                        tag_in.namespace.as_str(),
+                        name,
+                        tag_in.color.trim(),
+                        now,
+                        device_id
+                    ],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+
+        tx.execute(
+            "INSERT OR IGNORE INTO work_tags (work_id, tag_id, updated_at) VALUES (?1, ?2, ?3)",
+            params![work_id, tag_id, now],
+        )?;
+    }
+
+    let mut seen_unit_keys = HashSet::new();
+    for unit_in in input.scaffold_units {
+        let number_label = unit_in.number_label.trim();
+        let unit_title = unit_in.title.trim();
+        let dedup_key = if !number_label.is_empty() {
+            format!("{}:{}", unit_in.unit_kind.as_str(), number_label)
+        } else {
+            format!("{}::{}", unit_in.unit_kind.as_str(), unit_title)
+        };
+        if !seen_unit_keys.insert(dedup_key) {
+            continue;
+        }
+        let char_count = unit_in.character_count.max(0);
+        let page_count = unit_in.page_count.max(0);
+        let duration_seconds = unit_in.duration_seconds.max(0);
+
+        struct ExistingUnitSnapshot {
+            id: i64,
+            sort_index: i64,
+            title: String,
+            character_count: i64,
+            page_count: i64,
+            duration_seconds: i64,
+            cover_blob_sha256: Option<String>,
+        }
+
+        let map_unit_snapshot = |r: &Row<'_>| -> rusqlite::Result<ExistingUnitSnapshot> {
+            Ok(ExistingUnitSnapshot {
+                id: r.get(0)?,
+                sort_index: r.get(1)?,
+                title: r.get(2)?,
+                character_count: r.get(3)?,
+                page_count: r.get(4)?,
+                duration_seconds: r.get(5)?,
+                cover_blob_sha256: r.get(6)?,
+            })
+        };
+
+        let existing_unit: Option<ExistingUnitSnapshot> = if !number_label.is_empty() {
+            tx.query_row(
+                "SELECT id, sort_index, title, character_count, page_count, duration_seconds, cover_blob_sha256
+                 FROM units
+                 WHERE work_id = ?1 AND unit_kind = ?2 AND number_label = ?3
+                 ORDER BY sort_index ASC, id ASC
+                 LIMIT 1",
+                params![work_id, unit_in.unit_kind.as_str(), number_label],
+                map_unit_snapshot,
+            )
+            .optional()?
+        } else {
+            tx.query_row(
+                "SELECT id, sort_index, title, character_count, page_count, duration_seconds, cover_blob_sha256
+                 FROM units
+                 WHERE work_id = ?1 AND unit_kind = ?2 AND number_label = '' AND title = ?3
+                 ORDER BY sort_index ASC, id ASC
+                 LIMIT 1",
+                params![work_id, unit_in.unit_kind.as_str(), unit_title],
+                map_unit_snapshot,
+            )
+            .optional()?
+        };
+
+        if let Some(cur) = existing_unit {
+            let next_title = if cur.title.trim().is_empty() {
+                unit_title.to_string()
+            } else {
+                cur.title.clone()
+            };
+            let next_chars = if char_count > 0 { char_count } else { cur.character_count };
+            let next_pages = if page_count > 0 { page_count } else { cur.page_count };
+            let next_dur = if duration_seconds > 0 {
+                duration_seconds
+            } else {
+                cur.duration_seconds
+            };
+            let next_cover = unit_in
+                .cover_blob_sha256
+                .or_else(|| cur.cover_blob_sha256.clone());
+
+            let unit_changed = unit_in.sort_index != cur.sort_index
+                || next_title != cur.title
+                || next_chars != cur.character_count
+                || next_pages != cur.page_count
+                || next_dur != cur.duration_seconds
+                || next_cover != cur.cover_blob_sha256;
+
+            if unit_changed {
+                tx.execute(
+                    "UPDATE units SET
+                        sort_index = ?2,
+                        title = ?3,
+                        character_count = ?4,
+                        page_count = ?5,
+                        duration_seconds = ?6,
+                        cover_blob_sha256 = ?7,
+                        updated_at = ?8,
+                        updated_by_device_id = ?9
+                     WHERE id = ?1",
+                    params![
+                        cur.id,
+                        unit_in.sort_index,
+                        next_title,
+                        next_chars,
+                        next_pages,
+                        next_dur,
+                        next_cover,
+                        now,
+                        device_id,
+                    ],
+                )?;
+            }
+        } else {
+            let u_uid = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO units (
+                    uid, work_id, work_uid, unit_kind, sort_index, number_label, title,
+                    character_count, page_count, duration_seconds, cover_blob_sha256,
+                    tracking_status, created_at, updated_at, updated_by_device_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'Not Started', ?12, ?13, ?14)",
+                params![
+                    u_uid,
+                    work_id,
+                    work_uid,
+                    unit_in.unit_kind.as_str(),
+                    unit_in.sort_index,
+                    number_label,
+                    unit_title,
+                    char_count,
+                    page_count,
+                    duration_seconds,
+                    unit_in.cover_blob_sha256,
+                    now,
+                    now,
+                    device_id,
+                ],
+            )?;
+        }
+    }
+
+    let detail = get_work_detail(&tx, &work_uid)?;
+    tx.commit()?;
+    Ok(detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{DbHandle, DbPriority};
+    use tempfile::tempdir;
+
+    fn sample_work(title: &str, variant: &str) -> CreateWorkInput {
+        let mut extra = BTreeMap::new();
+        extra.insert("Z_Key".to_string(), "val".to_string());
+        extra.insert("NSFW".to_string(), "".to_string());
+        extra.insert("Difficulty".to_string(), "7/10".to_string());
+
+        CreateWorkInput {
+            title: title.to_string(),
+            variant: variant.to_string(),
+            category: MediaCategory::Reading,
+            subcategory: "Novel".to_string(),
+            status: WorkStatus::Active,
+            tracking_status: TrackingStatus::Ongoing,
+            language: "Japanese".to_string(),
+            description: "Test description".to_string(),
+            cover_blob_sha256: None,
+            character_count_target: 120_000,
+            unit_count_target: 3,
+            extra_data: extra,
+            tag_uids: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn work_crud_variant_uniqueness_occ_and_extra_data_validation() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("kyaru.db")).expect("open db");
+        let dev = db.device_id().to_string();
+
+        let d1 = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| create_work(conn, &dev, sample_work("Re:Zero", "LN"))
+            })
+            .await
+            .expect("create w1");
+
+        let d2 = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| create_work(conn, &dev, sample_work("Re:Zero", "WN"))
+            })
+            .await
+            .expect("create w2");
+        assert_ne!(d1.work.uid, d2.work.uid);
+
+        let dup = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| create_work(conn, &dev, sample_work("Re:Zero", "LN"))
+            })
+            .await;
+        assert!(matches!(dup, Err(DbError::DuplicateIdentity(_))));
+
+        assert_eq!(d1.work.extra_data.get("NSFW").map(String::as_str), Some(""));
+        let keys: Vec<&String> = d1.work.extra_data.keys().collect();
+        assert_eq!(keys, vec!["Difficulty", "NSFW", "Z_Key"]);
+
+        // Case-colliding extra_data keys fail with Validation.
+        let mut bad_input = sample_work("Another", "");
+        bad_input.extra_data.insert("nsfw".into(), "1".into());
+        let bad_extra = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| create_work(conn, &dev, bad_input)
+            })
+            .await;
+        assert!(matches!(bad_extra, Err(DbError::Validation(_))));
+
+        // Unknown tag_uid fails with Validation (not DuplicateIdentity or raw 500).
+        let mut bad_tag = sample_work("BadTagWork", "");
+        bad_tag.tag_uids = vec!["missing-tag-uid".into()];
+        let bad_tag_res = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| create_work(conn, &dev, bad_tag)
+            })
+            .await;
+        assert!(matches!(bad_tag_res, Err(DbError::Validation(_))));
+
+        // Optimistic concurrency conflict when expected_updated_at is stale.
+        let stale_update = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                let w = d1.work.clone();
+                move |conn| {
+                    update_work(
+                        conn,
+                        &dev,
+                        UpdateWorkInput {
+                            uid: w.uid,
+                            title: w.title,
+                            variant: w.variant,
+                            category: w.category,
+                            subcategory: w.subcategory,
+                            status: w.status,
+                            tracking_status: w.tracking_status,
+                            language: w.language,
+                            description: w.description,
+                            cover_blob_sha256: w.cover_blob_sha256,
+                            character_count_target: w.character_count_target,
+                            unit_count_target: w.unit_count_target,
+                            extra_data: w.extra_data,
+                            tag_uids: None,
+                            expected_updated_at: Some(w.updated_at - 1),
+                        },
+                    )
+                }
+            })
+            .await;
+        assert!(matches!(stale_update, Err(DbError::Conflict(_))));
+    }
+
+    #[tokio::test]
+    async fn cascade_delete_triggers_record_all_child_tombstones_and_word_stats_stay_exact() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("kyaru.db")).expect("open db");
+        let dev = db.device_id().to_string();
+
+        let tag = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| {
+                    create_tag(
+                        conn,
+                        &dev,
+                        CreateTagInput {
+                            namespace: TagNamespace::Genre,
+                            name: "Fantasy".to_string(),
+                            color: "#7c3aed".to_string(),
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("create tag");
+
+        let mut input = sample_work("Ascendance of a Bookworm", "");
+        input.tag_uids = vec![tag.uid.clone()];
+        let detail = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| create_work(conn, &dev, input)
+            })
+            .await
+            .expect("create work");
+
+        let u1 = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                let w_uid = detail.work.uid.clone();
+                move |conn| {
+                    upsert_unit(
+                        conn,
+                        &dev,
+                        UpsertUnitInput {
+                            uid: None,
+                            work_uid: w_uid,
+                            unit_kind: UnitKind::Volume,
+                            sort_index: 1,
+                            number_label: "1".to_string(),
+                            title: "Part 1 Vol 1".to_string(),
+                            character_count: 85_000,
+                            page_count: 320,
+                            duration_seconds: 0,
+                            cover_blob_sha256: None,
+                            tracking_status: TrackingStatus::Complete,
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("create u1");
+
+        // Seed child session + reading/lookup/mining events + word_stats_cache updates.
+        let (occ_count, lookup_count, mined_count) = db
+            .write(DbPriority::High, {
+                let w_uid = detail.work.uid.clone();
+                move |conn| {
+                    let w_id: i64 = conn.query_row(
+                        "SELECT id FROM works WHERE uid = ?1",
+                        params![w_uid],
+                        |r| r.get(0),
+                    )?;
+                    conn.execute(
+                        "INSERT INTO words (headword, reading) VALUES ('本', 'ほん')",
+                        [],
+                    )?;
+                    let word_id = conn.last_insert_rowid();
+
+                    conn.execute(
+                        "INSERT INTO sessions (uid, work_id, work_uid, category, anchor_date, updated_at, updated_by_device_id)
+                         VALUES ('sess-1', ?1, ?2, 'Reading', '2026-12-07', 100, 'dev')",
+                        params![w_id, w_uid],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO reading_events (uid, session_uid, work_id, timestamp_ms, logical_date)
+                         VALUES ('rev-1', 'sess-1', ?1, 100, '2026-12-07')",
+                        params![w_id],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO word_occurrences (word_id, reading_event_uid, occurrence_count)
+                         VALUES (?1, 'rev-1', 2)",
+                        params![word_id],
+                    )?;
+                    // Revision update increases occurrence_count from 2 -> 5.
+                    conn.execute(
+                        "UPDATE word_occurrences SET occurrence_count = 5 WHERE word_id = ?1 AND reading_event_uid = 'rev-1'",
+                        params![word_id],
+                    )?;
+
+                    // Lookup inserted with NULL word_id, then resolved via UPDATE.
+                    conn.execute(
+                        "INSERT INTO lookup_events (uid, session_uid, work_id, reading_event_uid, word_id, headword, timestamp_ms, logical_date)
+                         VALUES ('lkp-1', 'sess-1', ?1, 'rev-1', NULL, '本', 101, '2026-12-07')",
+                        params![w_id],
+                    )?;
+                    conn.execute(
+                        "UPDATE lookup_events SET word_id = ?1 WHERE uid = 'lkp-1'",
+                        params![word_id],
+                    )?;
+
+                    conn.execute(
+                        "INSERT INTO mining_events (uid, session_uid, work_id, reading_event_uid, lookup_event_uid, word_id, headword, timestamp_ms, logical_date)
+                         VALUES ('min-1', 'sess-1', ?1, 'rev-1', 'lkp-1', ?2, '本', 102, '2026-12-07')",
+                        params![w_id, word_id],
+                    )?;
+
+                    let stats: (i64, i64, i64) = conn.query_row(
+                        "SELECT occurrence_count, lookup_count, mined_count FROM word_stats_cache WHERE word_id = ?1",
+                        params![word_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?;
+                    Ok(stats)
+                }
+            })
+            .await
+            .expect("seed telemetry and word stats");
+
+        assert_eq!((occ_count, lookup_count, mined_count), (5, 1, 1));
+
+        let snap = db
+            .read(|conn| get_library_snapshot(conn, &LibrarySnapshotRequest::default()))
+            .await
+            .expect("snapshot");
+        assert_eq!(snap.works.len(), 1);
+        assert_eq!(snap.works[0].tag_uids, vec![tag.uid]);
+
+        // Deleting the work cascades units, session, and events — triggers record every tombstone!
+        db.write(DbPriority::High, {
+            let w_uid = detail.work.uid.clone();
+            move |conn| delete_work(conn, &w_uid)
+        })
+        .await
+        .expect("delete work");
+
+        let (tombstones, stats_after_cascade): (Vec<(String, String)>, (i64, i64, i64)) = db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT entity_kind, entity_uid FROM sync_tombstones ORDER BY entity_kind, entity_uid",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let stats: (i64, i64, i64) = conn.query_row(
+                    "SELECT occurrence_count, lookup_count, mined_count FROM word_stats_cache LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                Ok((rows, stats))
+            })
+            .await
+            .expect("read tombstones and stats");
+
+        assert!(tombstones.contains(&("work".into(), detail.work.uid)));
+        assert!(tombstones.contains(&("unit".into(), u1.uid)));
+        assert!(tombstones.contains(&("session".into(), "sess-1".into())));
+        assert!(tombstones.contains(&("reading_event".into(), "rev-1".into())));
+        assert!(tombstones.contains(&("lookup_event".into(), "lkp-1".into())));
+        assert!(tombstones.contains(&("mining_event".into(), "min-1".into())));
+        assert_eq!(stats_after_cascade, (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn apply_metadata_import_preserves_gsm_sync_unit_status_and_deduplicates_tags() {
+        use super::super::models::ScaffoldUnitInput;
+
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("import.db")).expect("open db");
+        let dev = db.device_id().to_string();
+
+        let mut initial_work = sample_work("Kino no Tabi", "LN");
+        initial_work
+            .extra_data
+            .insert("gsm_sync".into(), "scene-42".into());
+
+        let created = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| create_work(conn, &dev, initial_work)
+            })
+            .await
+            .expect("create work");
+
+        let vol1 = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                let w_uid = created.work.uid.clone();
+                move |conn| {
+                    upsert_unit(
+                        conn,
+                        &dev,
+                        UpsertUnitInput {
+                            uid: None,
+                            work_uid: w_uid,
+                            unit_kind: UnitKind::Volume,
+                            sort_index: 1,
+                            number_label: "1".into(),
+                            title: "".into(),
+                            character_count: 50_000,
+                            page_count: 0,
+                            duration_seconds: 0,
+                            cover_blob_sha256: None,
+                            tracking_status: TrackingStatus::Complete,
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("create vol1");
+
+        let mut patch = BTreeMap::new();
+        patch.insert("Source (Jiten)".into(), "https://jiten.moe/decks/media/100".into());
+        patch.insert("difficulty".into(), "5/10".into()); // case-insensitive update of existing "Difficulty"
+
+        let enriched = db
+            .write(DbPriority::Normal, {
+                let dev = dev.clone();
+                let w_uid = created.work.uid.clone();
+                move |conn| {
+                    apply_metadata_import(
+                        conn,
+                        &dev,
+                        ApplyMetadataImportInput {
+                            work_uid: Some(w_uid),
+                            expected_updated_at: Some(created.work.updated_at),
+                            title: None,
+                            variant: None,
+                            category: None,
+                            subcategory: None,
+                            language: None,
+                            description: Some("Updated Jiten synopsis".into()),
+                            cover_blob_sha256: Some("a".repeat(64)),
+                            character_count_target: Some(180_000),
+                            unit_count_target: Some(2),
+                            extra_data_patch: patch,
+                            add_tags: vec![
+                                CreateTagInput {
+                                    namespace: TagNamespace::Genre,
+                                    name: "Adventure".into(),
+                                    color: "".into(),
+                                },
+                                CreateTagInput {
+                                    namespace: TagNamespace::Genre,
+                                    name: "adventure".into(), // case-insensitive duplicate
+                                    color: "".into(),
+                                },
+                            ],
+                            scaffold_units: vec![
+                                ScaffoldUnitInput {
+                                    unit_kind: UnitKind::Volume,
+                                    sort_index: 1,
+                                    number_label: "1".into(),
+                                    title: "Kino Vol 1".into(),
+                                    character_count: 85_000,
+                                    page_count: 0,
+                                    duration_seconds: 0,
+                                    cover_blob_sha256: None,
+                                },
+                                ScaffoldUnitInput {
+                                    unit_kind: UnitKind::Volume,
+                                    sort_index: 2,
+                                    number_label: "2".into(),
+                                    title: "Kino Vol 2".into(),
+                                    character_count: 95_000,
+                                    page_count: 0,
+                                    duration_seconds: 0,
+                                    cover_blob_sha256: None,
+                                },
+                            ],
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("apply metadata import");
+
+        assert_eq!(enriched.work.description, "Updated Jiten synopsis");
+        assert_eq!(enriched.work.cover_blob_sha256.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert_eq!(enriched.work.extra_data.get("gsm_sync").map(String::as_str), Some("scene-42"));
+        assert_eq!(enriched.work.extra_data.get("Difficulty").map(String::as_str), Some("5/10"));
+        assert_eq!(enriched.tags.len(), 1);
+        assert_eq!(enriched.units.len(), 2);
+
+        let updated_vol1 = enriched.units.iter().find(|u| u.uid == vol1.uid).unwrap();
+        assert_eq!(updated_vol1.tracking_status, TrackingStatus::Complete, "existing unit status must not be reset");
+        assert_eq!(updated_vol1.title, "Kino Vol 1");
+        assert_eq!(updated_vol1.character_count, 85_000);
+        assert_eq!(enriched.units[1].tracking_status, TrackingStatus::NotStarted);
+
+        // Re-applying identical import must NOT bump updated_at on unchanged work or units.
+        let noop_patch = BTreeMap::from([
+            ("Source (Jiten)".to_string(), "https://jiten.moe/decks/media/100".to_string()),
+            ("Difficulty".to_string(), "5/10".to_string()),
+        ]);
+        let work_uid_again = enriched.work.uid.clone();
+        let noop = db
+            .write(DbPriority::Normal, move |conn| {
+                apply_metadata_import(
+                    conn,
+                    "dev1",
+                    ApplyMetadataImportInput {
+                        work_uid: Some(work_uid_again),
+                        expected_updated_at: Some(enriched.work.updated_at),
+                        title: Some("Kino no Tabi".into()),
+                        variant: None,
+                        category: Some(MediaCategory::Reading),
+                        subcategory: None,
+                        language: None,
+                        description: Some("Updated Jiten synopsis".into()),
+                        cover_blob_sha256: Some("a".repeat(64)),
+                        character_count_target: Some(180_000),
+                        unit_count_target: Some(2),
+                        extra_data_patch: noop_patch,
+                        add_tags: vec![],
+                        scaffold_units: vec![ScaffoldUnitInput {
+                            unit_kind: UnitKind::Volume,
+                            sort_index: 1,
+                            number_label: "1".into(),
+                            title: "Kino Vol 1".into(),
+                            character_count: 85_000,
+                            page_count: 0,
+                            duration_seconds: 0,
+                            cover_blob_sha256: None,
+                        }],
+                    },
+                )
+            })
+            .await
+            .expect("noop re-import");
+        assert_eq!(noop.work.updated_at, enriched.work.updated_at);
+        assert_eq!(
+            noop.units.iter().find(|u| u.uid == vol1.uid).unwrap().updated_at,
+            updated_vol1.updated_at
+        );
+    }
+
+    #[test]
+    fn reserved_extra_data_override_resolvers_match_frontend() {
+        let extra = BTreeMap::from([
+            ("character count".to_string(), "120,500 chars".to_string()),
+            ("Reading Speed".to_string(), "18,250 cph".to_string()),
+        ]);
+        assert_eq!(resolve_effective_character_target(0, &extra), 120_500);
+        assert_eq!(resolve_effective_character_target(90_000, &extra), 90_000);
+        assert_eq!(resolve_manual_reading_speed(&extra), Some(18_250.0));
+    }
+}

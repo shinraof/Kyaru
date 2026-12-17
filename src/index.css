@@ -1,0 +1,213 @@
+@import "tailwindcss";
+
+:root {
+  --spring-expressive: cubic-bezier(0.34, 1.48, 0.64, 1);
+  --spring-standard: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Material 3 Expressive defaults (overridden dynamically by ThemeProvider) */
+  --m3-primary: #7aa2f7;
+  --m3-on-primary: #0b1938;
+  --m3-primary-container: #223462;
+  --m3-on-primary-container: #dbe4ff;
+  --m3-secondary: #bb9af7;
+  --m3-secondary-container: #352852;
+  --m3-on-secondary-container: #ecddff;
+  --m3-tertiary: #7dcfff;
+  --m3-tertiary-container: #183a4e;
+
+  --m3-surface-dim: #07090d;
+  --m3-surface-lowest: #0b0e14;
+  --m3-surface-low: #121622;
+  --m3-surface: #161b2a;
+  --m3-surface-high: #1d2336;
+  --m3-surface-highest: #262e45;
+
+  --m3-on-surface: #e6ebfa;
+  --m3-on-surface-variant: #a6b2cd;
+  --m3-outline-variant: #3e4964;
+  --m3-error: #f7768e;
+  --m3-success: #34d399;
+  --m3-warning: #fbbf24;
+
+  /* Compatibility aliases mapped to M3 tonal tokens */
+  --bg-base: var(--m3-surface-dim);
+  --bg-elevated: var(--m3-surface-lowest);
+  --surface-1: var(--m3-surface-low);
+  --surface-2: var(--m3-surface-high);
+  --surface-hover: var(--m3-surface-highest);
+  --border-subtle: color-mix(in srgb, var(--m3-outline-variant) 42%, transparent);
+  --border-strong: color-mix(in srgb, var(--m3-outline-variant) 78%, transparent);
+  --text-primary: var(--m3-on-surface);
+  --text-secondary: var(--m3-on-surface-variant);
+  --text-muted: color-mix(in srgb, var(--m3-on-surface-variant) 68%, transparent);
+  --accent: var(--m3-primary);
+  --accent-hover: color-mix(in srgb, var(--m3-primary) 88%, #ffffff);
+  --accent-soft: color-mix(in srgb, var(--m3-primary) 18%, transparent);
+  --danger: var(--m3-error);
+  --success: var(--m3-success);
+  --warning: var(--m3-warning);
+
+  color-scheme: dark;
+  font-family: "Inter", "Noto Sans JP", "Hiragino Sans", system-ui, -apple-system, sans-serif;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--m3-surface-dim);
+  color: var(--m3-on-surface);
+  -webkit-font-smoothing: antialiased;
+  transition: background-color 320ms var(--spring-standard), color 220ms var(--spring-standard);
+}
+
+/* M3 Expressive Nested Surface Radii */
+.m3-card-28 {
+  background-color: var(--m3-surface-low);
+  border-radius: 28px;
+  transition:
+    background-color 260ms var(--spring-standard),
+    transform 320ms var(--spring-expressive),
+    box-shadow 260ms var(--spring-standard);
+}
+
+.m3-card-20 {
+  background-color: var(--m3-surface);
+  border-radius: 20px;
+  transition: background-color 260ms var(--spring-standard);
+}
+
+.m3-card-12 {
+  background-color: var(--m3-surface-high);
+  border-radius: 12px;
+  transition: background-color 260ms var(--spring-standard);
+}
+
+.m3-interactive-card:hover {
+  background-color: var(--m3-surface-high);
+  transform: translateY(-2px);
+}
+
+.m3-interactive-card:active {
+  transform: scale(0.985);
+}
+
+/* M3 Expressive Squircle FAB */
+.m3-fab {
+  border-radius: 18px;
+  background-color: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+  box-shadow: 0 6px 20px -6px color-mix(in srgb, var(--m3-primary) 45%, transparent);
+  transition:
+    border-radius 320ms var(--spring-expressive),
+    transform 320ms var(--spring-expressive),
+    background-color 200ms var(--spring-standard);
+}
+
+.m3-fab:hover {
+  border-radius: 26px;
+  transform: translateY(-1px) scale(1.03);
+}
+
+.m3-fab:active {
+  border-radius: 14px;
+  transform: scale(0.95);
+}
+
+/* M3 Connected Morphing Button Group */
+.m3-connected-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px;
+  border-radius: 9999px;
+  background-color: var(--m3-surface-high);
+}
+
+.m3-connected-btn {
+  border-radius: 9999px;
+  color: var(--m3-on-surface-variant);
+  transition:
+    background-color 220ms var(--spring-standard),
+    color 220ms var(--spring-standard),
+    border-radius 280ms var(--spring-expressive),
+    transform 240ms var(--spring-expressive);
+}
+
+.m3-connected-btn:hover:not([data-active="true"]) {
+  background-color: var(--m3-surface-highest);
+  color: var(--m3-on-surface);
+}
+
+.m3-connected-btn[data-active="true"] {
+  background-color: var(--m3-primary);
+  color: var(--m3-on-primary);
+  font-weight: 600;
+}
+
+/* M3 Navigation Rail Item & Pill */
+.m3-nav-pill {
+  border-radius: 9999px;
+  transition:
+    background-color 220ms var(--spring-standard),
+    transform 320ms var(--spring-expressive),
+    width 300ms var(--spring-expressive);
+}
+
+.m3-nav-item:hover .m3-nav-pill {
+  transform: scale(1.06);
+}
+
+.m3-nav-item[data-active="true"] .m3-nav-pill {
+  background-color: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+}
+
+/* Variable Display Numerals */
+.m3-display-num {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.025em;
+}
+
+@keyframes popSpring {
+  0% {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-pop-spring {
+  animation: popSpring 340ms var(--spring-expressive) both;
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--m3-on-surface-variant) 28%, transparent);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--m3-on-surface-variant) 48%, transparent);
+}

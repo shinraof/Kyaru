@@ -1,0 +1,599 @@
+use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+use rusqlite::{Connection, OpenFlags};
+use tokio::sync::{oneshot, Semaphore};
+use uuid::Uuid;
+
+use super::error::DbError;
+use super::schema::{initialize_or_migrate, inspect_user_version_readonly, CURRENT_SCHEMA_VERSION};
+
+const HIGH_LANE_CAP: usize = 1024;
+const NORMAL_LANE_CAP: usize = 1024;
+const LOW_LANE_CAP: usize = 4096;
+const READER_POOL_SIZE: usize = 4;
+const STMT_CACHE_CAP: usize = 64;
+
+/// Fairness budgets: guarantee progress for Normal/Low even under continuous High ingress.
+const HIGH_BURST_BUDGET: u32 = 8;
+const NON_LOW_BURST_BUDGET: u32 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DbPriority {
+    High = 0,
+    Normal = 50,
+    Low = 100,
+}
+
+type WriteJobFn = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
+
+#[derive(Default)]
+struct QueueState {
+    high: VecDeque<WriteJobFn>,
+    normal: VecDeque<WriteJobFn>,
+    low: VecDeque<WriteJobFn>,
+    closed: bool,
+}
+
+impl QueueState {
+    fn is_empty(&self) -> bool {
+        self.high.is_empty() && self.normal.is_empty() && self.low.is_empty()
+    }
+
+    fn push(&mut self, priority: DbPriority, job: WriteJobFn) {
+        match priority {
+            DbPriority::High => self.high.push_back(job),
+            DbPriority::Normal => self.normal.push_back(job),
+            DbPriority::Low => self.low.push_back(job),
+        }
+    }
+
+    fn pop_next(&mut self, high_streak: &mut u32, non_low_streak: &mut u32) -> Option<WriteJobFn> {
+        if *non_low_streak >= NON_LOW_BURST_BUDGET {
+            if let Some(job) = self.low.pop_front() {
+                *high_streak = 0;
+                *non_low_streak = 0;
+                return Some(job);
+            }
+        }
+        if *high_streak >= HIGH_BURST_BUDGET {
+            if let Some(job) = self.normal.pop_front() {
+                *high_streak = 0;
+                *non_low_streak += 1;
+                return Some(job);
+            }
+        }
+        if let Some(job) = self.high.pop_front() {
+            *high_streak += 1;
+            *non_low_streak += 1;
+            return Some(job);
+        }
+        if let Some(job) = self.normal.pop_front() {
+            *high_streak = 0;
+            *non_low_streak += 1;
+            return Some(job);
+        }
+        if let Some(job) = self.low.pop_front() {
+            *high_streak = 0;
+            *non_low_streak = 0;
+            return Some(job);
+        }
+        None
+    }
+}
+
+struct DbInner {
+    path: PathBuf,
+    device_id: String,
+    sync_dirty: AtomicBool,
+    closed: AtomicBool,
+    queue: Mutex<QueueState>,
+    condvar: Condvar,
+    high_sem: Arc<Semaphore>,
+    normal_sem: Arc<Semaphore>,
+    low_sem: Arc<Semaphore>,
+    reader_sem: Arc<Semaphore>,
+    readers: Mutex<Vec<Connection>>,
+    writer_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DbInner {
+    fn lane_semaphore(&self, priority: DbPriority) -> &Arc<Semaphore> {
+        match priority {
+            DbPriority::High => &self.high_sem,
+            DbPriority::Normal => &self.normal_sem,
+            DbPriority::Low => &self.low_sem,
+        }
+    }
+
+    fn checkout_reader(&self) -> Result<Connection, DbError> {
+        if self.closed.load(AtomicOrdering::Acquire) {
+            return Err(DbError::ChannelClosed);
+        }
+        if let Ok(mut pool) = self.readers.lock() {
+            if let Some(conn) = pool.pop() {
+                return Ok(conn);
+            }
+        }
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 30000;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAP);
+        Ok(conn)
+    }
+
+    fn checkin_reader(&self, conn: Connection) {
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+        if self.closed.load(AtomicOrdering::Acquire) {
+            return;
+        }
+        if let Ok(mut pool) = self.readers.lock() {
+            if pool.len() < READER_POOL_SIZE {
+                pool.push(conn);
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        self.closed.store(true, AtomicOrdering::Release);
+        self.high_sem.close();
+        self.normal_sem.close();
+        self.low_sem.close();
+        self.reader_sem.close();
+
+        if let Ok(mut guard) = self.queue.lock() {
+            guard.closed = true;
+            self.condvar.notify_all();
+        }
+        if let Ok(mut thread_guard) = self.writer_thread.lock() {
+            if let Some(handle) = thread_guard.take() {
+                let _ = handle.join();
+            }
+        }
+        if let Ok(mut pool) = self.readers.lock() {
+            pool.clear();
+        }
+    }
+}
+
+impl Drop for DbInner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Clone)]
+pub struct DbHandle {
+    inner: Arc<DbInner>,
+}
+
+impl DbHandle {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
+        let path = path.as_ref().to_path_buf();
+
+        if let Some(found_version) = inspect_user_version_readonly(&path)? {
+            if found_version > CURRENT_SCHEMA_VERSION {
+                return Err(DbError::SchemaVersionTooNew {
+                    found: found_version,
+                    supported: CURRENT_SCHEMA_VERSION,
+                });
+            }
+        }
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        let mut writer_conn = Connection::open(&path)?;
+        writer_conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 30000;
+             PRAGMA wal_autocheckpoint = 1000;
+             PRAGMA journal_size_limit = 67108864;",
+        )?;
+        writer_conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAP);
+
+        initialize_or_migrate(&mut writer_conn)?;
+        let device_id = ensure_device_id(&writer_conn)?;
+
+        let inner = Arc::new(DbInner {
+            path,
+            device_id,
+            sync_dirty: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            queue: Mutex::new(QueueState::default()),
+            condvar: Condvar::new(),
+            high_sem: Arc::new(Semaphore::new(HIGH_LANE_CAP)),
+            normal_sem: Arc::new(Semaphore::new(NORMAL_LANE_CAP)),
+            low_sem: Arc::new(Semaphore::new(LOW_LANE_CAP)),
+            reader_sem: Arc::new(Semaphore::new(READER_POOL_SIZE)),
+            readers: Mutex::new(Vec::with_capacity(READER_POOL_SIZE)),
+            writer_thread: Mutex::new(None),
+        });
+
+        let worker_inner = Arc::downgrade(&inner);
+        let handle = std::thread::Builder::new()
+            .name("kyaru-db-writer".to_string())
+            .spawn(move || {
+                let mut conn = writer_conn;
+                let mut high_streak = 0_u32;
+                let mut non_low_streak = 0_u32;
+
+                loop {
+                    let next_job = {
+                        let Some(arc) = worker_inner.upgrade() else {
+                            break;
+                        };
+                        let mut guard = match arc.queue.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        while guard.is_empty() && !guard.closed {
+                            guard = match arc.condvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.closed && guard.is_empty() {
+                            break;
+                        }
+                        guard.pop_next(&mut high_streak, &mut non_low_streak)
+                    };
+
+                    if let Some(job) = next_job {
+                        job(&mut conn);
+                    }
+                }
+
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            })?;
+
+        if let Ok(mut thread_guard) = inner.writer_thread.lock() {
+            *thread_guard = Some(handle);
+        }
+
+        Ok(Self { inner })
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.inner.device_id
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    pub fn is_sync_dirty(&self) -> bool {
+        self.inner.sync_dirty.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn clear_sync_dirty(&self) {
+        self.inner.sync_dirty.store(false, AtomicOrdering::Release);
+    }
+
+    /// Drains queued writes, checkpoints the WAL, and closes writer + pooled reader handles
+    /// so backup/restore operations can safely swap `kyaru.db`.
+    pub fn close(&self) {
+        self.inner.shutdown();
+    }
+
+    /// Enqueues a user/domain mutation that marks `sync_dirty = true` on commit.
+    pub async fn write<T, F>(&self, priority: DbPriority, f: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, DbError> + Send + 'static,
+    {
+        self.enqueue_write(priority, true, f).await
+    }
+
+    /// Enqueues a derived/cache write (rollups, NLP cache, Anki mirror, sync apply)
+    /// without marking local sync state dirty.
+    pub async fn write_internal<T, F>(&self, priority: DbPriority, f: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, DbError> + Send + 'static,
+    {
+        self.enqueue_write(priority, false, f).await
+    }
+
+    async fn enqueue_write<T, F>(
+        &self,
+        priority: DbPriority,
+        marks_sync_dirty: bool,
+        f: F,
+    ) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, DbError> + Send + 'static,
+    {
+        let permit = self
+            .inner
+            .lane_semaphore(priority)
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| DbError::ChannelClosed)?;
+
+        let (tx, rx) = oneshot::channel();
+        let inner_ref = self.inner.clone();
+        let job: WriteJobFn = Box::new(move |conn: &mut Connection| {
+            let _permit = permit;
+            let outcome = catch_unwind(AssertUnwindSafe(|| f(conn)));
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+            let result = match outcome {
+                Ok(Ok(val)) => {
+                    if marks_sync_dirty {
+                        inner_ref.sync_dirty.store(true, AtomicOrdering::Release);
+                    }
+                    Ok(val)
+                }
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(DbError::WriterPanicked),
+            };
+            let _ = tx.send(result);
+        });
+
+        {
+            let mut guard = self
+                .inner
+                .queue
+                .lock()
+                .map_err(|_| DbError::ChannelClosed)?;
+            if guard.closed {
+                return Err(DbError::ChannelClosed);
+            }
+            guard.push(priority, job);
+            self.inner.condvar.notify_one();
+        }
+
+        rx.await.map_err(|_| DbError::ChannelClosed)?
+    }
+
+    pub async fn read<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T, DbError> + Send + 'static,
+    {
+        let permit = self
+            .inner
+            .reader_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| DbError::ChannelClosed)?;
+
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let conn = inner.checkout_reader()?;
+            let res = f(&conn);
+            inner.checkin_reader(conn);
+            res
+        })
+        .await
+        .map_err(|_| DbError::ChannelClosed)?
+    }
+}
+
+fn ensure_device_id(conn: &Connection) -> Result<String, DbError> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'device_id'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+
+    if let Some(id) = existing {
+        if !id.trim().is_empty() {
+            return Ok(id);
+        }
+    }
+
+    let new_id = Uuid::new_v4().to_string();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value, updated_at, updated_by_device_id)
+         VALUES ('device_id', ?1, ?2, ?1)",
+        rusqlite::params![new_id, now_ms],
+    )?;
+    Ok(new_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn startup_guard_aborts_on_newer_schema_without_mutating_file() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("future.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("create future db");
+            conn.pragma_update(None, "journal_mode", "DELETE")
+                .expect("set delete mode");
+            conn.pragma_update(None, "user_version", 99_u32)
+                .expect("set future version");
+            conn.execute("CREATE TABLE sentinel (x INTEGER)", [])
+                .expect("create sentinel");
+        }
+
+        let err = match DbHandle::open(&db_path) {
+            Ok(_) => panic!("expected SchemaVersionTooNew error"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err,
+            DbError::SchemaVersionTooNew {
+                found: 99,
+                supported: 1
+            }
+        ));
+
+        let check = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("reopen readonly");
+        let journal: String = check
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .expect("read journal mode");
+        assert_eq!(journal.to_lowercase(), "delete");
+    }
+
+    #[tokio::test]
+    async fn fresh_db_sets_wal_pragmas_pools_readers_and_closes_cleanly() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("kyaru.db");
+        let db = DbHandle::open(&db_path).expect("open fresh db");
+
+        let (journal, fk, version) = db
+            .read(|conn| {
+                let journal: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+                let fk: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+                let version: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                Ok((journal, fk, version))
+            })
+            .await
+            .expect("read pragmas");
+
+        assert_eq!(journal.to_lowercase(), "wal");
+        assert_eq!(fk, 1);
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(db.inner.readers.lock().expect("pool").len(), 1);
+
+        let write_attempt = db
+            .read(|conn| {
+                conn.execute("DELETE FROM settings", [])?;
+                Ok(())
+            })
+            .await;
+        assert!(write_attempt.is_err());
+
+        db.close();
+        assert!(matches!(
+            db.read(|_| Ok(())).await,
+            Err(DbError::ChannelClosed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn priority_writer_orders_lanes_and_prevents_low_starvation() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("priority.db");
+        let db = DbHandle::open(&db_path).expect("open db");
+
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let gate_started = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let gate_started_clone = gate_started.clone();
+        let blocker = tokio::spawn({
+            let db = db.clone();
+            async move {
+                db.write_internal(DbPriority::High, move |_conn| {
+                    gate_started_clone.store(true, AtomicOrdering::SeqCst);
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .await
+            }
+        });
+
+        while !gate_started.load(AtomicOrdering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+
+        let push = |label: String, prio: DbPriority| {
+            let db = db.clone();
+            let order = order.clone();
+            tokio::spawn(async move {
+                db.write_internal(prio, move |_conn| {
+                    order.lock().expect("lock order").push(label);
+                    Ok(())
+                })
+                .await
+            })
+        };
+
+        // Queue 1 Low, 1 Normal, and 20 High jobs behind the blocker.
+        let mut handles = Vec::new();
+        handles.push(push("low-1".into(), DbPriority::Low));
+        handles.push(push("norm-1".into(), DbPriority::Normal));
+        for i in 0..20 {
+            handles.push(push(format!("high-{i}"), DbPriority::High));
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        release_tx.send(()).expect("release blocker");
+
+        blocker.await.expect("join blocker").expect("blocker ok");
+        for h in handles {
+            h.await.expect("join job").expect("job ok");
+        }
+
+        let recorded = order.lock().expect("lock").clone();
+        let pos = |s: &str| recorded.iter().position(|x| x == s).expect(s);
+
+        // High jobs start immediately, Normal runs after at most HIGH_BURST_BUDGET High jobs,
+        // and Low runs before all 20 High jobs finish (no starvation).
+        assert_eq!(pos("high-0"), 0);
+        assert!(pos("norm-1") < pos("high-19"));
+        assert!(pos("low-1") < pos("high-19"));
+        assert!(!db.is_sync_dirty(), "write_internal must not mark sync dirty");
+    }
+
+    #[tokio::test]
+    async fn writer_survives_panic_rolls_back_and_tracks_sync_dirty_flag() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("panic.db")).expect("open db");
+
+        let panic_res: Result<(), DbError> = db
+            .write(DbPriority::High, |conn| {
+                conn.execute_batch(
+                    "BEGIN;
+                     INSERT INTO settings (key, value, updated_at, updated_by_device_id)
+                     VALUES ('uncommitted', '1', 1, 'dev');",
+                )?;
+                panic!("simulated closure crash");
+            })
+            .await;
+
+        assert!(matches!(panic_res, Err(DbError::WriterPanicked)));
+        assert!(!db.is_sync_dirty(), "panicked write must not mark sync dirty");
+
+        // Writer thread is still alive and rolled back the uncommitted row.
+        let count: i64 = db
+            .write(DbPriority::High, |conn| {
+                let c: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM settings WHERE key = 'uncommitted'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(c)
+            })
+            .await
+            .expect("subsequent write succeeds");
+        assert_eq!(count, 0);
+        assert!(db.is_sync_dirty());
+        db.clear_sync_dirty();
+        assert!(!db.is_sync_dirty());
+    }
+}

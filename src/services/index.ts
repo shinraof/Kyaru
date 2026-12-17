@@ -1,0 +1,133 @@
+import { createDesktopServices } from "./desktop";
+import { createMockServices } from "./mock";
+import type { AppServices } from "./types";
+import { createWebServices } from "./web";
+
+export type { AppServices } from "./types";
+
+let cachedServices: AppServices | null = null;
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function createAutoWebServices(options?: {
+  baseUrl?: string;
+  fetchImpl?: typeof fetch;
+}): AppServices {
+  const baseUrl = options?.baseUrl ?? "";
+  const fetchFn = options?.fetchImpl ?? fetch;
+
+  let resolvedPromise: Promise<AppServices> | null = null;
+  const resolveBackend = (): Promise<AppServices> => {
+    if (!resolvedPromise) {
+      resolvedPromise = (async () => {
+        const controller =
+          typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = controller
+          ? setTimeout(() => controller.abort(), 800)
+          : null;
+        try {
+          const res = await fetchFn(`${baseUrl}/api/v1/theme/system`, {
+            headers: {
+              accept: "application/json",
+              "x-kyaru-api": "1",
+            },
+            signal: controller?.signal,
+          });
+          const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+          if (res.ok && contentType.includes("application/json")) {
+            return createWebServices(baseUrl);
+          }
+        } catch {
+          // Backend unreachable or blocked; fall back to standalone mock services.
+        } finally {
+          if (timer !== null) {
+            clearTimeout(timer);
+          }
+        }
+        return createMockServices();
+      })();
+    }
+    return resolvedPromise;
+  };
+
+  return {
+    getLibrarySnapshot: (req) => resolveBackend().then((s) => s.getLibrarySnapshot(req)),
+    getWorkDetail: (workUid) => resolveBackend().then((s) => s.getWorkDetail(workUid)),
+    createWork: (input) => resolveBackend().then((s) => s.createWork(input)),
+    updateWork: (input) => resolveBackend().then((s) => s.updateWork(input)),
+    applyMetadataImport: (input) =>
+      resolveBackend().then((s) => s.applyMetadataImport(input)),
+    deleteWork: (workUid) => resolveBackend().then((s) => s.deleteWork(workUid)),
+    upsertUnit: (input) => resolveBackend().then((s) => s.upsertUnit(input)),
+    deleteUnit: (unitUid) => resolveBackend().then((s) => s.deleteUnit(unitUid)),
+    listTags: () => resolveBackend().then((s) => s.listTags()),
+    createTag: (input) => resolveBackend().then((s) => s.createTag(input)),
+    deleteTag: (tagUid) => resolveBackend().then((s) => s.deleteTag(tagUid)),
+    setWorkTags: (workUid, tagUids) =>
+      resolveBackend().then((s) => s.setWorkTags(workUid, tagUids)),
+    getDashboardSnapshot: (filter) =>
+      resolveBackend().then((s) => s.getDashboardSnapshot(filter)),
+    getDashboardRange: (req) => resolveBackend().then((s) => s.getDashboardRange(req)),
+    getWorkTelemetry: (workUid) =>
+      resolveBackend().then((s) => s.getWorkTelemetry(workUid)),
+    getLiveStats: () => resolveBackend().then((s) => s.getLiveStats()),
+    subscribeLiveStats: (cb) => resolveBackend().then((s) => s.subscribeLiveStats(cb)),
+    logManualSession: (input) => resolveBackend().then((s) => s.logManualSession(input)),
+    deleteSession: (sessionUid) =>
+      resolveBackend().then((s) => s.deleteSession(sessionUid)),
+    getTelemetryConfig: () => resolveBackend().then((s) => s.getTelemetryConfig()),
+    updateTelemetryConfig: (input) =>
+      resolveBackend().then((s) => s.updateTelemetryConfig(input)),
+    fetchExternalText: (url, method, body, headers) =>
+      resolveBackend().then((s) => s.fetchExternalText(url, method, body, headers)),
+    downloadAndStoreCover: (url, headers) =>
+      resolveBackend().then((s) => s.downloadAndStoreCover(url, headers)),
+    previewCover: (url, headers) =>
+      resolveBackend().then((s) => s.previewCover(url, headers)),
+    loadCoverUrl: (sha256) => resolveBackend().then((s) => s.loadCoverUrl(sha256)),
+    setWindowTitle: (viewLabel) =>
+      resolveBackend().then((s) => s.setWindowTitle(viewLabel)),
+    getLinguisticsSnapshot: (req) =>
+      resolveBackend().then((s) => s.getLinguisticsSnapshot(req)),
+    getKanjiDetail: (character, workUid) =>
+      resolveBackend().then((s) => s.getKanjiDetail(character, workUid)),
+    runNlpBackfill: () => resolveBackend().then((s) => s.runNlpBackfill()),
+    getAnkiConfig: () => resolveBackend().then((s) => s.getAnkiConfig()),
+    updateAnkiConfig: (input) => resolveBackend().then((s) => s.updateAnkiConfig(input)),
+    syncAnkiMirror: () => resolveBackend().then((s) => s.syncAnkiMirror()),
+    listGoals: () => resolveBackend().then((s) => s.listGoals()),
+    createGoal: (input) => resolveBackend().then((s) => s.createGoal(input)),
+    updateGoal: (uid, input) => resolveBackend().then((s) => s.updateGoal(uid, input)),
+    deleteGoal: (uid) => resolveBackend().then((s) => s.deleteGoal(uid)),
+    getSystemThemePalette: () =>
+      resolveBackend().then((s) => s.getSystemThemePalette()),
+  };
+}
+
+export function initServices(): AppServices {
+  if (cachedServices) {
+    return cachedServices;
+  }
+  if (isTauriRuntime()) {
+    cachedServices = createDesktopServices();
+    return cachedServices;
+  }
+
+  const viteEnv =
+    (import.meta as { env?: Record<string, string | undefined> }).env ?? {};
+  const mockParam =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("mock")
+      : null;
+
+  if (mockParam === "1" || viteEnv.VITE_USE_MOCK === "1") {
+    cachedServices = createMockServices();
+  } else if (mockParam === "0" || Boolean(viteEnv.VITE_API_BASE_URL)) {
+    cachedServices = createWebServices(viteEnv.VITE_API_BASE_URL ?? "");
+  } else {
+    cachedServices = createAutoWebServices();
+  }
+  return cachedServices;
+}

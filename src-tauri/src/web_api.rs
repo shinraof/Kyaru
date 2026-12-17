@@ -1,0 +1,1774 @@
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::Path as FsPath;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{header, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+
+use crate::covers::CoverStore;
+use crate::db::library;
+use crate::db::models::{
+    ApplyMetadataImportInput, CreateTagInput, CreateWorkInput, LibrarySnapshotRequest,
+    UpdateWorkInput, UpsertUnitInput,
+};
+use crate::db::{DbError, DbHandle, DbPriority};
+use crate::http_server::HttpServerStatus;
+use crate::kechimochi_api;
+use crate::remote_fetch::{self, FetchError, FetchMethod, MAX_BINARY_BYTES};
+use crate::telemetry::config::{load_telemetry_config, save_telemetry_config, TelemetryConfig};
+use crate::telemetry::queries::{
+    delete_session, get_dashboard_range, get_dashboard_snapshot, get_work_telemetry,
+    log_manual_session, DashboardFilterRequest, DashboardRangeRequest, ManualSessionInput,
+};
+use crate::telemetry::rollups::rebuild_stale_rollups;
+use crate::telemetry::runtime::{
+    BreakEventInput, HeartbeatEventInput, LookupEventInput, MiningEventInput, ReadingEventInput,
+    TelemetryRuntime,
+};
+
+const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApiScope {
+    #[default]
+    Full,
+    Automation,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WebApiOptions {
+    pub allow_lan: bool,
+    pub scope: ApiScope,
+}
+
+#[derive(Clone)]
+pub(crate) struct AppState {
+    pub(crate) db: DbHandle,
+    pub(crate) covers: CoverStore,
+    pub(crate) telemetry: TelemetryRuntime,
+    pub(crate) http_client: reqwest::Client,
+    pub(crate) scope: ApiScope,
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+pub(crate) struct ApiError(DbError);
+
+impl From<DbError> for ApiError {
+    fn from(value: DbError) -> Self {
+        Self(value)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match &self.0 {
+            DbError::NotFound(_) => StatusCode::NOT_FOUND,
+            DbError::DuplicateIdentity(_) | DbError::Conflict(_) => StatusCode::CONFLICT,
+            DbError::Validation(_) => StatusCode::BAD_REQUEST,
+            DbError::SchemaVersionTooNew { .. }
+            | DbError::Sqlite(_)
+            | DbError::ChannelClosed
+            | DbError::WriterPanicked
+            | DbError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (
+            status,
+            Json(ErrorBody {
+                error: self.0.to_string(),
+            }),
+        )
+            .into_response()
+    }
+}
+
+struct ProxyApiError(FetchError);
+
+impl From<FetchError> for ProxyApiError {
+    fn from(value: FetchError) -> Self {
+        Self(value)
+    }
+}
+
+impl IntoResponse for ProxyApiError {
+    fn into_response(self) -> Response {
+        let status = match &self.0 {
+            FetchError::InvalidUrl(_) | FetchError::InvalidImage(_) => StatusCode::BAD_REQUEST,
+            FetchError::BlockedAddress(_) => StatusCode::FORBIDDEN,
+            FetchError::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            FetchError::HttpStatus { .. }
+            | FetchError::DnsFailure(_)
+            | FetchError::TooManyRedirects
+            | FetchError::Network(_) => StatusCode::BAD_GATEWAY,
+            FetchError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (
+            status,
+            Json(ErrorBody {
+                error: self.0.to_string(),
+            }),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetTagsBody {
+    tag_uids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxyFetchBody {
+    url: String,
+    method: FetchMethod,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    headers: Option<HashMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadCoverBody {
+    url: String,
+    #[serde(default)]
+    headers: Option<HashMap<String, String>>,
+}
+
+pub fn build_router(db: DbHandle) -> Router {
+    build_router_with_options(db, WebApiOptions::default())
+}
+
+pub fn build_router_with_options(db: DbHandle, opts: WebApiOptions) -> Router {
+    let covers_dir = db
+        .path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| FsPath::new("."))
+        .join("covers");
+    let covers = CoverStore::new(covers_dir).expect("initialize covers directory");
+    build_router_with_state(db, covers, opts)
+}
+
+pub fn build_router_with_state(
+    db: DbHandle,
+    covers: CoverStore,
+    opts: WebApiOptions,
+) -> Router {
+    let telemetry = TelemetryRuntime::new(db.clone());
+    build_router_with_runtime(db, covers, telemetry, opts)
+}
+
+pub fn build_router_with_runtime(
+    db: DbHandle,
+    covers: CoverStore,
+    telemetry: TelemetryRuntime,
+    opts: WebApiOptions,
+) -> Router {
+    let http_client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_default();
+    let state = AppState {
+        db,
+        covers,
+        telemetry,
+        http_client,
+        scope: opts.scope,
+    };
+    let telemetry_config_route = if opts.scope == ApiScope::Full {
+        get(get_telemetry_config_handler).put(update_telemetry_config_handler)
+    } else {
+        get(get_telemetry_config_handler)
+    };
+    let anki_config_route = if opts.scope == ApiScope::Full {
+        get(get_anki_config_handler).put(update_anki_config_handler)
+    } else {
+        get(get_anki_config_handler)
+    };
+    let goals_route = if opts.scope == ApiScope::Full {
+        get(list_goals_handler).post(create_goal_handler)
+    } else {
+        get(list_goals_handler)
+    };
+
+    let mut router = Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/theme/system", get(get_system_theme_palette_handler))
+        .route("/api/v1/library/snapshot", get(get_library_snapshot))
+        .route("/api/v1/works", post(create_work))
+        .route("/api/v1/works/import", post(apply_metadata_import))
+        .route(
+            "/api/v1/works/{uid}",
+            get(get_work_detail).put(update_work).delete(delete_work),
+        )
+        .route("/api/v1/works/{uid}/telemetry", get(get_work_telemetry_handler))
+        .route("/api/v1/works/{uid}/units", post(upsert_unit))
+        .route("/api/v1/units/{uid}", delete(delete_unit))
+        .route("/api/v1/tags", get(list_tags).post(create_tag))
+        .route("/api/v1/tags/{uid}", delete(delete_tag))
+        .route("/api/v1/works/{uid}/tags", put(set_work_tags))
+        .route("/api/v1/covers/{sha256}", get(get_cover))
+        .route("/api/v1/events/reading", post(ingest_reading))
+        .route("/api/v1/events/heartbeat", post(ingest_heartbeat))
+        .route("/api/v1/events/break", post(ingest_break))
+        .route("/api/v1/events/lookup", post(ingest_lookup))
+        .route("/api/v1/events/mining", post(ingest_mining))
+        .route("/api/v1/anki-proxy", post(anki_proxy))
+        .route("/api/v1/stats/live", get(get_live_stats))
+        .route("/api/v1/ws/live", get(ws_live_stats))
+        .route("/api/v1/dashboard/snapshot", get(dashboard_snapshot))
+        .route("/api/v1/dashboard/range", post(dashboard_range))
+        .route("/api/v1/sessions", post(create_manual_session))
+        .route("/api/v1/sessions/{uid}", delete(delete_session_handler))
+        .route("/api/v1/telemetry/config", telemetry_config_route)
+        .route("/api/v1/linguistics/snapshot", post(get_linguistics_snapshot_handler))
+        .route("/api/v1/linguistics/kanji/{character}", get(get_kanji_detail_handler))
+        .route("/api/v1/anki/config", anki_config_route)
+        .route("/api/v1/goals", goals_route)
+        .merge(kechimochi_api::router(opts.scope));
+
+    if opts.scope == ApiScope::Full {
+        router = router
+            .route("/api/v1/proxy/fetch", post(proxy_fetch))
+            .route("/api/v1/covers/download", post(download_cover))
+            .route("/api/v1/covers/preview", post(preview_cover))
+            .route("/api/v1/nlp/backfill", post(run_nlp_backfill_handler))
+            .route("/api/v1/anki/sync", post(sync_anki_mirror_handler))
+            .route(
+                "/api/v1/goals/{uid}",
+                put(update_goal_handler).delete(delete_goal_handler),
+            );
+    }
+
+    router
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(opts, guard_http_request))
+        .with_state(state)
+}
+
+fn is_lan_or_loopback_ip(ip: IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_link_local()
+                // 100.64.0.0/10 (CGNAT / Tailscale)
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            // fc00::/7 (ULA) or fe80::/10 (link-local)
+            (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_valid_host(raw_host: &str, allow_lan: bool) -> bool {
+    let host_only = if let Some(rest) = raw_host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        raw_host.split(':').next().unwrap_or("")
+    };
+
+    if host_only.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host_only.parse::<IpAddr>() {
+        return if allow_lan {
+            is_lan_or_loopback_ip(ip)
+        } else {
+            ip.is_loopback()
+        };
+    }
+    false
+}
+
+fn has_csrf_proof(req: &Request) -> bool {
+    let headers = req.headers();
+    for name in ["x-kyaru-api", "x-kechimochi-api"] {
+        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            if !val.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    if let Some(ct) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let media_type = ct.split(';').next().unwrap_or("").trim();
+        if media_type.eq_ignore_ascii_case("application/json") {
+            return true;
+        }
+    }
+    false
+}
+
+async fn guard_http_request(
+    State(opts): State<WebApiOptions>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(host_val) = req.headers().get(header::HOST) {
+        let Ok(host_str) = host_val.to_str() else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: "Invalid Host header".to_string(),
+                }),
+            )
+                .into_response();
+        };
+        if !is_valid_host(host_str.trim(), opts.allow_lan) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: "Forbidden Host header".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    }
+
+    let is_mutation = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    if is_mutation && !has_csrf_proof(&req) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Mutating requests require Content-Type: application/json or X-Kyaru-API: 1"
+                    .to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    next.run(req).await
+}
+
+async fn health() -> impl IntoResponse {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
+async fn get_system_theme_palette_handler() -> impl IntoResponse {
+    Json(crate::theme::load_system_theme_palette())
+}
+
+async fn get_library_snapshot(
+    State(state): State<AppState>,
+    Query(req): Query<LibrarySnapshotRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let snap = state
+        .db
+        .read(move |conn| library::get_library_snapshot(conn, &req))
+        .await?;
+    Ok(Json(snap))
+}
+
+async fn get_work_detail(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let detail = state
+        .db
+        .read(move |conn| library::get_work_detail(conn, &uid))
+        .await?;
+    Ok(Json(detail))
+}
+
+async fn create_work(
+    State(state): State<AppState>,
+    Json(input): Json<CreateWorkInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let created = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            library::create_work(conn, &device_id, input)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_work(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Json(mut input): Json<UpdateWorkInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    input.uid = uid;
+    let device_id = state.db.device_id().to_string();
+    let updated = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            library::update_work(conn, &device_id, input)
+        })
+        .await?;
+    Ok(Json(updated))
+}
+
+async fn apply_metadata_import(
+    State(state): State<AppState>,
+    Json(input): Json<ApplyMetadataImportInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let detail = state
+        .db
+        .write(DbPriority::Normal, move |conn| {
+            library::apply_metadata_import(conn, &device_id, input)
+        })
+        .await?;
+    Ok(Json(detail))
+}
+
+async fn delete_work(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let uid_for_db = uid.clone();
+    state
+        .db
+        .write(DbPriority::High, move |conn| {
+            library::delete_work(conn, &uid_for_db)
+        })
+        .await?;
+    state.telemetry.notify_work_deleted(&uid);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn upsert_unit(
+    State(state): State<AppState>,
+    Path(work_uid): Path<String>,
+    Json(mut input): Json<UpsertUnitInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    input.work_uid = work_uid;
+    let device_id = state.db.device_id().to_string();
+    let unit = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            library::upsert_unit(conn, &device_id, input)
+        })
+        .await?;
+    Ok(Json(unit))
+}
+
+async fn delete_unit(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    state
+        .db
+        .write(DbPriority::High, move |conn| {
+            library::delete_unit(conn, &uid)
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_tags(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let tags = state.db.read(library::list_tags).await?;
+    Ok(Json(tags))
+}
+
+async fn create_tag(
+    State(state): State<AppState>,
+    Json(input): Json<CreateTagInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let tag = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            library::create_tag(conn, &device_id, input)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(tag)))
+}
+
+async fn delete_tag(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    state
+        .db
+        .write(DbPriority::High, move |conn| {
+            library::delete_tag(conn, &uid)
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_work_tags(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Json(body): Json<SetTagsBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    state
+        .db
+        .write(DbPriority::High, move |conn| {
+            library::set_work_tags(conn, &device_id, &uid, &body.tag_uids)
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn proxy_fetch(
+    Json(body): Json<ProxyFetchBody>,
+) -> Result<impl IntoResponse, ProxyApiError> {
+    let text =
+        remote_fetch::fetch_public_text(&body.url, body.method, body.body, body.headers).await?;
+    Ok(Json(serde_json::json!({ "text": text })))
+}
+
+async fn download_cover(
+    State(state): State<AppState>,
+    Json(body): Json<DownloadCoverBody>,
+) -> Result<impl IntoResponse, ProxyApiError> {
+    let bytes = remote_fetch::fetch_public_bytes(
+        &body.url,
+        FetchMethod::Get,
+        None,
+        body.headers,
+        MAX_BINARY_BYTES,
+    )
+    .await?;
+    let covers = state.covers.clone();
+    let sha256 = tokio::task::spawn_blocking(move || covers.store_bytes(&bytes))
+        .await
+        .map_err(|e| FetchError::Network(e.to_string()))??;
+    Ok(Json(serde_json::json!({ "sha256": sha256 })))
+}
+
+async fn preview_cover(
+    Json(body): Json<DownloadCoverBody>,
+) -> Result<impl IntoResponse, ProxyApiError> {
+    let bytes = remote_fetch::fetch_public_bytes(
+        &body.url,
+        FetchMethod::Get,
+        None,
+        body.headers,
+        MAX_BINARY_BYTES,
+    )
+    .await?;
+    let data_url = tokio::task::spawn_blocking(move || CoverStore::bytes_to_preview_data_url(&bytes))
+        .await
+        .map_err(|e| FetchError::Network(e.to_string()))??;
+    Ok(Json(serde_json::json!({ "dataUrl": data_url })))
+}
+
+async fn get_cover(
+    State(state): State<AppState>,
+    Path(sha256): Path<String>,
+) -> Result<Response, ProxyApiError> {
+    let covers = state.covers.clone();
+    let found = tokio::task::spawn_blocking(move || covers.read_cover(&sha256))
+        .await
+        .map_err(|e| FetchError::Network(e.to_string()))??;
+
+    match found {
+        Some((bytes, mime)) => Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            bytes,
+        )
+            .into_response()),
+        None => Ok((StatusCode::NOT_FOUND, "Cover not found").into_response()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReadingEventPayload {
+    Batch { events: Vec<ReadingEventInput> },
+    Single(Box<ReadingEventInput>),
+}
+
+async fn ingest_reading(
+    State(state): State<AppState>,
+    Json(payload): Json<ReadingEventPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let events = match payload {
+        ReadingEventPayload::Batch { events } => events,
+        ReadingEventPayload::Single(ev) => vec![*ev],
+    };
+    let snap = state.telemetry.ingest_reading_events(events).await?;
+    Ok(Json(snap))
+}
+
+async fn ingest_heartbeat(
+    State(state): State<AppState>,
+    Json(hb): Json<HeartbeatEventInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let snap = state.telemetry.ingest_heartbeat(hb).await?;
+    Ok(Json(snap))
+}
+
+async fn ingest_break(
+    State(state): State<AppState>,
+    Json(br): Json<BreakEventInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let snap = state.telemetry.ingest_break(br).await?;
+    Ok(Json(snap))
+}
+
+async fn ingest_lookup(
+    State(state): State<AppState>,
+    Json(lk): Json<LookupEventInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let snap = state.telemetry.ingest_lookup(lk).await?;
+    Ok(Json(snap))
+}
+
+async fn ingest_mining(
+    State(state): State<AppState>,
+    Json(mn): Json<MiningEventInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let snap = state.telemetry.ingest_mining(mn).await?;
+    Ok(Json(snap))
+}
+
+const SAFE_ANKI_ACTIONS: &[&str] = &[
+    "version",
+    "deckNames",
+    "modelNames",
+    "modelFieldNames",
+    "findNotes",
+    "notesInfo",
+    "canAddNotes",
+    "canAddNotesWithErrorDetail",
+    "addNote",
+    "guiBrowse",
+];
+
+async fn anki_proxy(
+    State(state): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, ApiError> {
+    let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    if state.scope == ApiScope::Automation && !SAFE_ANKI_ACTIONS.contains(&action) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: format!("AnkiConnect action '{action}' is not permitted in automation scope"),
+            }),
+        )
+            .into_response());
+    }
+    let anki_cfg = state.db.read(crate::anki::AnkiSyncConfig::load).await?;
+    let endpoint = crate::anki::validate_anki_endpoint(&anki_cfg.endpoint)?;
+    let payload_str = serde_json::to_string(&body)
+        .map_err(|e| DbError::Validation(format!("Invalid JSON payload: {e}")))?;
+    let resp = state
+        .http_client
+        .post(&endpoint)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(payload_str)
+        .send()
+        .await
+        .map_err(|e| DbError::Validation(format!("AnkiConnect unreachable: {e}")))?;
+
+    let status = resp.status();
+    let resp_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| DbError::Validation(format!("Invalid AnkiConnect response: {e}")))?;
+    let json_val: serde_json::Value = serde_json::from_slice(&resp_bytes)
+        .map_err(|e| DbError::Validation(format!("Invalid AnkiConnect JSON: {e}")))?;
+
+    if status.is_success() && action == "addNote" {
+        if let Some(note_id) = json_val.get("result").and_then(|v| v.as_i64()) {
+            let raw_headword = body
+                .pointer("/params/note/fields")
+                .and_then(|f| f.as_object())
+                .and_then(|m| {
+                    m.get("Word")
+                        .or_else(|| m.get("Expression"))
+                        .or_else(|| m.get("TargetWord"))
+                        .or_else(|| m.values().next())
+                })
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let headword = crate::anki::strip_anki_html_headword(raw_headword);
+
+            let _ = state
+                .telemetry
+                .ingest_mining(MiningEventInput {
+                    event_uid: None,
+                    work_uid: None,
+                    title: None,
+                    variant: None,
+                    category: None,
+                    unit_uid: None,
+                    unit_number_label: None,
+                    reading_event_uid: None,
+                    lookup_event_uid: None,
+                    anki_note_id: Some(note_id),
+                    headword,
+                    reading: None,
+                    has_audio: false,
+                    has_screenshot: false,
+                    timestamp_ms: None,
+                })
+                .await;
+        }
+    }
+
+    Ok((status, Json(json_val)).into_response())
+}
+
+async fn get_live_stats(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let snap = state.telemetry.get_live_stats().await?;
+    Ok(Json(snap))
+}
+
+async fn ws_live_stats(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_live_ws(socket, state))
+}
+
+async fn handle_live_ws(mut socket: WebSocket, state: AppState) {
+    if let Ok(initial) = state.telemetry.get_live_stats().await {
+        if let Ok(txt) = serde_json::to_string(&initial) {
+            if socket.send(Message::Text(txt.into())).await.is_err() {
+                return;
+            }
+        }
+    }
+    let mut rx = state.telemetry.subscribe();
+    while let Ok(snap) = rx.recv().await {
+        if let Ok(txt) = serde_json::to_string(&snap) {
+            if socket.send(Message::Text(txt.into())).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+async fn dashboard_snapshot(
+    State(state): State<AppState>,
+    Query(filter): Query<DashboardFilterRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let snap = state
+        .db
+        .read(move |conn| get_dashboard_snapshot(conn, now, &filter))
+        .await?;
+    Ok(Json(snap))
+}
+
+async fn dashboard_range(
+    State(state): State<AppState>,
+    Json(req): Json<DashboardRangeRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = state
+        .db
+        .read(move |conn| get_dashboard_range(conn, &req))
+        .await?;
+    Ok(Json(res))
+}
+
+async fn get_work_telemetry_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = state
+        .db
+        .read(move |conn| get_work_telemetry(conn, &uid))
+        .await?;
+    Ok(Json(res))
+}
+
+async fn create_manual_session(
+    State(state): State<AppState>,
+    Json(input): Json<ManualSessionInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let (summary, stale_date) = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            log_manual_session(conn, &device_id, input)
+        })
+        .await?;
+    if stale_date.is_some() {
+        let db_bg = state.db.clone();
+        tokio::spawn(async move {
+            let _ = rebuild_stale_rollups(&db_bg).await;
+        });
+    }
+    Ok((StatusCode::CREATED, Json(summary)))
+}
+
+async fn delete_session_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let uid_for_db = uid.clone();
+    let stale_date = state
+        .db
+        .write(DbPriority::High, move |conn| delete_session(conn, &uid_for_db))
+        .await?;
+    state.telemetry.notify_session_deleted(&uid);
+    if stale_date.is_some() {
+        let db_bg = state.db.clone();
+        tokio::spawn(async move {
+            let _ = rebuild_stale_rollups(&db_bg).await;
+        });
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelemetryConfigResponse {
+    config: TelemetryConfig,
+    http_server_status: HttpServerStatus,
+}
+
+async fn get_telemetry_config_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let config = state.db.read(load_telemetry_config).await?;
+    Ok(Json(TelemetryConfigResponse {
+        http_server_status: HttpServerStatus {
+            running: true,
+            bind_addr: None,
+            scope: config.http_api_scope.clone(),
+            last_error: None,
+        },
+        config,
+    }))
+}
+
+async fn get_linguistics_snapshot_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::nlp::LinguisticsQueryRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let snap = state
+        .db
+        .read(move |conn| crate::nlp::get_linguistics_snapshot(conn, &req))
+        .await?;
+    Ok(Json(snap))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KanjiDetailQuery {
+    #[serde(default)]
+    work_uid: Option<String>,
+}
+
+async fn get_kanji_detail_handler(
+    State(state): State<AppState>,
+    Path(character): Path<String>,
+    Query(query): Query<KanjiDetailQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let detail = state
+        .db
+        .read(move |conn| {
+            crate::nlp::get_kanji_detail(conn, &character, query.work_uid.as_deref(), 20)
+        })
+        .await?;
+    Ok(Json(detail))
+}
+
+async fn run_nlp_backfill_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = if let Some(worker) = state.telemetry.nlp_worker() {
+        worker.backfill_untokenized(1000).await?
+    } else {
+        crate::nlp::NlpWorker::spawn(state.db.clone())
+            .backfill_untokenized(1000)
+            .await?
+    };
+    Ok(Json(res))
+}
+
+async fn get_anki_config_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let cfg = state.db.read(crate::anki::AnkiSyncConfig::load).await?;
+    Ok(Json(cfg))
+}
+
+async fn update_anki_config_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::anki::AnkiSyncConfig>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let cfg = state
+        .db
+        .write(DbPriority::Normal, move |conn| {
+            input.save_preserving_sync_time(conn, &device_id)?;
+            crate::anki::AnkiSyncConfig::load(conn)
+        })
+        .await?;
+    Ok(Json(cfg))
+}
+
+async fn sync_anki_mirror_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = crate::anki::sync_anki_mirror(&state.db, &state.http_client).await?;
+    Ok(Json(res))
+}
+
+async fn list_goals_handler(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let list = state
+        .db
+        .read(move |conn| crate::goals::list_goals_with_progress(conn, now))
+        .await?;
+    Ok(Json(list))
+}
+
+async fn create_goal_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::goals::GoalInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+    let list = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            crate::goals::create_goal(conn, &device_id, &input)?;
+            crate::goals::list_goals_with_progress(conn, now)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(list)))
+}
+
+async fn update_goal_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Json(input): Json<crate::goals::GoalInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let now = chrono::Utc::now().timestamp_millis();
+    let list = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            crate::goals::update_goal(conn, &device_id, &uid, &input)?;
+            crate::goals::list_goals_with_progress(conn, now)
+        })
+        .await?;
+    Ok(Json(list))
+}
+
+async fn delete_goal_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    state
+        .db
+        .write(DbPriority::High, move |conn| crate::goals::delete_goal(conn, &uid))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn update_telemetry_config_handler(
+    State(state): State<AppState>,
+    Json(input): Json<TelemetryConfig>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let config = state
+        .db
+        .write(DbPriority::Normal, move |conn| {
+            save_telemetry_config(conn, &device_id, &input)
+        })
+        .await?;
+    state.telemetry.reset_cache();
+    let db_bg = state.db.clone();
+    tokio::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(Json(TelemetryConfigResponse {
+        http_server_status: HttpServerStatus {
+            running: true,
+            bind_addr: None,
+            scope: config.http_api_scope.clone(),
+            last_error: None,
+        },
+        config,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use image::{ImageBuffer, ImageFormat, Rgba};
+    use std::io::Cursor;
+    use tempfile::tempdir;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn web_api_round_trip_marks_sync_dirty_and_uses_tag_uids() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("web_api.db")).expect("open db");
+        let app = build_router(db.clone());
+
+        let tag_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tags")
+                    .header("host", "127.0.0.1:3031")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"namespace":"genre","name":"Economy"}"#))
+                    .expect("build tag req"),
+            )
+            .await
+            .expect("tag resp");
+        assert_eq!(tag_resp.status(), StatusCode::CREATED);
+        let tag_json: serde_json::Value = serde_json::from_slice(
+            &tag_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(tag_json.get("id").is_none(), "internal rowid must not leak");
+        let tag_uid = tag_json["uid"].as_str().expect("tag uid");
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/works")
+                    .header("host", "localhost:3031")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{
+                            "title":"Spice and Wolf",
+                            "variant":"LN",
+                            "category":"Reading",
+                            "subcategory":"Light Novel",
+                            "description":"Long synopsis omitted from snapshot",
+                            "tagUids":["{tag_uid}"]
+                        }}"#
+                    )))
+                    .expect("build request"),
+            )
+            .await
+            .expect("create response");
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        assert!(db.is_sync_dirty());
+
+        let work_bytes = create_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let created_detail: serde_json::Value =
+            serde_json::from_slice(&work_bytes).expect("parse work detail json");
+        let work_uid = created_detail["work"]["uid"].as_str().expect("work uid");
+
+        let unit_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/works/{work_uid}/units"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{
+                            "workUid":"",
+                            "unitKind":"volume",
+                            "sortIndex":1,
+                            "numberLabel":"1",
+                            "title":"Volume 1",
+                            "characterCount":95000,
+                            "trackingStatus":"Complete"
+                        }"#,
+                    ))
+                    .expect("build unit req"),
+            )
+            .await
+            .expect("unit response");
+        assert_eq!(unit_resp.status(), StatusCode::OK);
+
+        let snap_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/library/snapshot")
+                    .body(Body::empty())
+                    .expect("build snap req"),
+            )
+            .await
+            .expect("snap response");
+        assert_eq!(snap_resp.status(), StatusCode::OK);
+        let snap_bytes = snap_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let snap: serde_json::Value =
+            serde_json::from_slice(&snap_bytes).expect("parse snapshot");
+        let summary = &snap["works"][0];
+        assert!(summary.get("description").is_none());
+        assert_eq!(summary["tagUids"], serde_json::json!([tag_uid]));
+        assert_eq!(summary["unitCount"], 1);
+        assert_eq!(summary["completedUnitCount"], 1);
+        assert_eq!(summary["totalUnitChars"], 95000);
+    }
+
+    #[tokio::test]
+    async fn web_api_rejects_dns_rebinding_host_and_missing_csrf_proof() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("guard.db")).expect("open db");
+        let app = build_router(db);
+
+        let bad_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/health")
+                    .header("host", "evil.attacker.invalid:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+        let missing_csrf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tags")
+                    .header("host", "127.0.0.1:3031")
+                    .header("content-type", "text/plain")
+                    .body(Body::from(r#"{"name":"x"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+
+        let with_api_header = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/works/nonexistent")
+                    .header("host", "127.0.0.1:3031")
+                    .header("x-kyaru-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_api_header.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn web_api_serves_stored_cover_with_immutable_headers() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("covers_test.db")).expect("open db");
+        let covers = CoverStore::new(dir.path().join("covers")).expect("cover store");
+
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(2, 2, Rgba([10, 20, 30, 255]));
+        let mut png = Cursor::new(Vec::new());
+        img.write_to(&mut png, ImageFormat::Png).unwrap();
+        let png_bytes = png.into_inner();
+        let sha = covers.store_bytes(&png_bytes).unwrap();
+
+        let app = build_router_with_state(db, covers, WebApiOptions::default());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/covers/{sha}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), png_bytes.as_slice());
+    }
+
+    #[tokio::test]
+    async fn automation_scope_omits_proxy_routes_and_allow_lan_restricts_to_private_ips() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("scope_test.db")).expect("open db");
+        let covers = CoverStore::new(dir.path().join("covers")).expect("cover store");
+        let app = build_router_with_state(
+            db,
+            covers,
+            WebApiOptions {
+                allow_lan: true,
+                scope: ApiScope::Automation,
+            },
+        );
+
+        let proxy_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/proxy/fetch")
+                    .header("host", "192.168.1.25:3031")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"url":"https://example.com","method":"GET"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proxy_resp.status(), StatusCode::NOT_FOUND);
+
+        let cover_dl_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/covers/download")
+                    .header("host", "100.64.0.5:3031")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"url":"https://example.com/a.png"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                cover_dl_resp.status(),
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ),
+            "unexpected status for omitted cover download route: {}",
+            cover_dl_resp.status()
+        );
+
+        let public_ip_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/health")
+                    .header("host", "8.8.8.8:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(public_ip_host.status(), StatusCode::FORBIDDEN);
+
+        let lan_ok = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/health")
+                    .header("host", "192.168.1.25:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lan_ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn reading_events_auto_resolve_unit_number_and_kechimochi_shim_preserves_gsm_markers() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("m3_http.db")).expect("open db");
+        let app = build_router(db.clone());
+
+        // 1. Kechimochi /api/version & /api/media upsert preserving gsm_sync
+        let ver = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/version")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ver.status(), StatusCode::OK);
+
+        let media_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media")
+                    .header("x-kechimochi-api", "my-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{
+                            "title":"Frieren",
+                            "content_type":"Anime",
+                            "extra_data":{"gsm_sync":"obs-frieren"}
+                        }"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(media_resp.status(), StatusCode::CREATED);
+        let media_json: serde_json::Value =
+            serde_json::from_slice(&media_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let media_id = media_json["id"].as_i64().unwrap();
+        let work_uid = media_json["uid"].as_str().unwrap().to_string();
+
+        // PUT /api/media/:id without gsm_sync must preserve existing gsm_sync
+        let put_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/media/{media_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{
+                            "title":"Frieren",
+                            "content_type":"Anime",
+                            "extra_data":{"Score":"9.1"}
+                        }"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let put_json: serde_json::Value =
+            serde_json::from_slice(&put_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(put_json["extra_data"]["gsm_sync"], "obs-frieren");
+
+        // Scaffold Episode 04 unit
+        let unit_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/works/{work_uid}/units"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{
+                            "workUid":"",
+                            "unitKind":"episode",
+                            "sortIndex":4,
+                            "numberLabel":"4",
+                            "title":"Episode 4"
+                        }"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unit_resp.status(), StatusCode::OK);
+        let unit_json: serde_json::Value =
+            serde_json::from_slice(&unit_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let unit_uid = unit_json["uid"].as_str().unwrap().to_string();
+
+        // 2. Post reading event by (title, unitNumberLabel: "04") + heartbeat -> auto-resolves unitUid
+        let ev_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/events/reading")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{
+                            "title":"Frieren",
+                            "category":"Watching",
+                            "subcategory":"Anime",
+                            "unitNumberLabel":"04",
+                            "rawText":"旅の終わりだ。",
+                            "mediaPositionMs":15000
+                        }"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ev_resp.status(), StatusCode::OK);
+        let ev_json: serde_json::Value =
+            serde_json::from_slice(&ev_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(ev_json["activeUnitUid"], unit_uid);
+
+        // 3. Post Kechimochi log with [GSM sync:abc] marker
+        let log_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/logs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{
+                            "media_id":{media_id},
+                            "activity_type":"Watching",
+                            "duration_minutes":24.0,
+                            "characters":1200,
+                            "date":"2026-12-10",
+                            "notes":"Ep 4 [GSM sync:abc-123]"
+                        }}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(log_resp.status(), StatusCode::CREATED);
+
+        let dash_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/dashboard/snapshot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dash_resp.status(), StatusCode::OK);
+        let dash_json: serde_json::Value =
+            serde_json::from_slice(&dash_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(dash_json["allTimeCharacters"].as_i64().unwrap() >= 1200);
+        assert!(dash_json["recentSessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["notes"] == "Ep 4 [GSM sync:abc-123]"));
+    }
+
+    #[tokio::test]
+    async fn kechimochi_duplicate_gsm_sync_upserts_and_reinfer_category() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+        let app = build_router(db);
+
+        // Create as Unknown, then update with content_type: "Anime" -> category must update to Watching
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Bocchi","content_type":"Unknown"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: serde_json::Value =
+            serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let media_id = created["id"].as_i64().unwrap();
+        let work_uid = created["uid"].as_str().unwrap().to_string();
+
+        let check_mod = |expected: &str| {
+            let app = app.clone();
+            let uid = work_uid.clone();
+            let expected = expected.to_string();
+            async move {
+                let r = app
+                    .oneshot(
+                        Request::builder()
+                            .method("GET")
+                            .uri(format!("/api/v1/works/{uid}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let j: serde_json::Value =
+                    serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                assert_eq!(j["work"]["category"], expected);
+            }
+        };
+        check_mod("Reading").await;
+
+        let upd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Bocchi","content_type":"Anime"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd_resp.status(), StatusCode::CREATED);
+        check_mod("Watching").await;
+
+        // Duplicate POST /api/logs with same [GSM sync:...] marker must upsert instead of duplicating
+        for chars in [500, 1100] {
+            let log_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/logs")
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!(
+                            r#"{{
+                                "media_id":{media_id},
+                                "activity_type":"Watching",
+                                "duration_minutes":24.0,
+                                "characters":{chars},
+                                "date":"2026-12-10",
+                                "notes":"Ep 1 [GSM sync:dup-99]"
+                            }}"#
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(log_resp.status(), StatusCode::CREATED);
+        }
+
+        let list_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/logs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let logs: Vec<serde_json::Value> =
+            serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let matching: Vec<_> = logs
+            .iter()
+            .filter(|l| l["notes"] == "Ep 1 [GSM sync:dup-99]")
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0]["characters"], 1100);
+    }
+
+    #[tokio::test]
+    async fn deleting_active_session_clears_runtime_cache_and_anki_proxy_guards_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+        let covers = CoverStore::new(dir.path().join("covers")).unwrap();
+        let auto_app = build_router_with_state(
+            db.clone(),
+            covers,
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Automation,
+            },
+        );
+
+        // Forbidden Anki action in automation scope -> 403
+        let anki_resp = auto_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/anki-proxy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"action":"deleteNotes","version":6,"params":{"notes":[1]}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anki_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            crate::anki::strip_anki_html_headword("<ruby>漢<rt>かん</rt>字<rt>じ</rt></ruby>&nbsp;"),
+            "漢字"
+        );
+
+        let app = build_router(db);
+
+        // Create work & post reading event -> active session created
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/works")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Test Novel","category":"Reading"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let ev1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/events/reading")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Test Novel","rawText":"こんにちは"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ev1.status(), StatusCode::OK);
+        let snap1: serde_json::Value =
+            serde_json::from_slice(&ev1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let sess1 = snap1["activeSessionUid"].as_str().unwrap().to_string();
+
+        // Delete active session -> subsequent event must create a new session (not fail FK)
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/sessions/{sess1}"))
+                    .header("x-kyaru-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+        let ev2 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/events/reading")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Test Novel","rawText":"こんばんは"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ev2.status(), StatusCode::OK);
+        let snap2: serde_json::Value =
+            serde_json::from_slice(&ev2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let sess2 = snap2["activeSessionUid"].as_str().unwrap().to_string();
+        assert_ne!(sess1, sess2);
+    }
+
+    #[tokio::test]
+    async fn automation_scope_blocks_anki_config_sync_nlp_backfill_and_goal_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+        let covers = CoverStore::new(dir.path().join("covers")).unwrap();
+        let auto_app = build_router_with_state(
+            db.clone(),
+            covers,
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Automation,
+            },
+        );
+
+        for (method, uri, body) in [
+            ("PUT", "/api/v1/anki/config", r#"{"enabled":true,"endpoint":"http://127.0.0.1:8765","deckFilter":"","wordFields":["Word"],"sentenceFields":["Sentence"]}"#),
+            ("POST", "/api/v1/anki/sync", "{}"),
+            ("POST", "/api/v1/nlp/backfill", "{}"),
+            ("POST", "/api/v1/goals", r#"{"name":"g","metricType":"characters","targetValue":1000,"startDate":"2026-12-01"}"#),
+        ] {
+            let resp = auto_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+                "expected 404/405 for {method} {uri} in automation scope, got {}",
+                resp.status()
+            );
+        }
+
+        // Headword-only mining resolves existing looked-up word row with reading & sets in_anki = 1
+        let app = build_router(db.clone());
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/works")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Mine Novel","category":"Reading"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/events/lookup")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Mine Novel","headword":"読む","reading":"よむ"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mine_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/events/mining")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"title":"Mine Novel","headword":"読む","ankiNoteId":777}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mine_resp.status(), StatusCode::OK);
+
+        let count_words: i64 = db
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM words WHERE headword = '読む' AND in_anki = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(DbError::Sqlite)
+            })
+            .await
+            .unwrap();
+        assert_eq!(count_words, 1);
+    }
+}
