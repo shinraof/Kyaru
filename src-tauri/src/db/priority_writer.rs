@@ -190,6 +190,18 @@ impl DbHandle {
                     supported: CURRENT_SCHEMA_VERSION,
                 });
             }
+            if found_version > 0 && found_version < CURRENT_SCHEMA_VERSION {
+                let backup_name = format!(
+                    "{}.v{found_version}.bak",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("kyaru.db")
+                );
+                let backup_path = path.with_file_name(backup_name);
+                if !backup_path.exists() {
+                    let _ = std::fs::copy(&path, &backup_path);
+                }
+            }
         }
 
         if let Some(parent) = path.parent() {

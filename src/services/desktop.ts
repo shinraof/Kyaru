@@ -237,5 +237,36 @@ export function createDesktopServices(): AppServices {
     getSystemThemePalette() {
       return invoke("get_system_theme_palette_cmd");
     },
+    searchSentences(req) {
+      return invoke("search_sentences_cmd", { req: req ?? {} });
+    },
+    getSentenceContext(uid, radius, familiarityMinOccurrences) {
+      return invoke("get_sentence_context_cmd", {
+        uid,
+        radius: radius ?? 2,
+        familiarityMinOccurrences: familiarityMinOccurrences ?? null,
+      });
+    },
+    getComprehensionSummary(req) {
+      return invoke("get_comprehension_summary_cmd", { req: req ?? {} });
+    },
+    previewSentenceCleanup(req) {
+      return invoke("preview_sentence_cleanup_cmd", { req });
+    },
+    bulkModifySentences(req) {
+      return invoke("bulk_modify_sentences_cmd", { req });
+    },
+    exportSentences(req) {
+      return invoke("export_sentences_cmd", { req });
+    },
+    previewGsmImport(input) {
+      return invoke("preview_gsm_import_cmd", {
+        dbPath: input.dbPath ?? null,
+        dbBase64: input.dbBase64 ?? null,
+      });
+    },
+    applyGsmImport(req) {
+      return invoke("apply_gsm_import_cmd", { req });
+    },
   };
 }

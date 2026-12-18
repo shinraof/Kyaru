@@ -317,9 +317,16 @@ pub fn persist_prepared_tokens_conn(
             )?;
         }
 
+        let unique_word_count = ev.word_counts.len() as i64;
+        let token_count: i64 = ev.word_counts.values().map(|(_, c)| *c).sum();
+
         tx.execute(
-            "UPDATE reading_events SET tokenized = 1 WHERE uid = ?1",
-            params![ev.event_uid],
+            "UPDATE reading_events
+             SET tokenized = 1,
+                 token_count = ?2,
+                 unique_word_count = ?3
+             WHERE uid = ?1",
+            params![ev.event_uid, token_count, unique_word_count],
         )?;
         done += 1;
     }

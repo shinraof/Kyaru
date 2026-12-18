@@ -1,27 +1,46 @@
 import { describe, expect, it } from "vitest";
-import { generateM3Tokens, hslToHex, parseHex, rgbToHsl } from "./colorEngine";
+import {
+  KYARU_THEME_LIST,
+  generateM3Tokens,
+  getKyaruThemeTokens,
+  hslToHex,
+  parseHex,
+  rgbToHsl,
+} from "./colorEngine";
 
 describe("colorEngine", () => {
-  it("generates distinct dark tonal surface steps from a seed hex", () => {
-    const tokens = generateM3Tokens({
+  it("exposes only kyaru-light and kyaru-dark themes", () => {
+    expect(KYARU_THEME_LIST.map((t) => t.id)).toEqual(["kyaru-light", "kyaru-dark"]);
+  });
+
+  it("provides kyaru-light and kyaru-dark themes with valid hex tokens", () => {
+    const light = getKyaruThemeTokens("kyaru-light");
+    const dark = getKyaruThemeTokens("kyaru-dark");
+
+    for (const value of [...Object.values(light), ...Object.values(dark)]) {
+      expect(value).toMatch(/^#[0-9a-f]{6}$/);
+    }
+    expect(light["--m3-surface-lowest"]).toBe("#ffffff");
+    expect(light["--m3-on-primary"]).toBe("#ffffff");
+    expect(light["--m3-primary"]).not.toBe(dark["--m3-primary"]);
+    expect(dark["--m3-surface-dim"]).not.toBe(dark["--m3-surface"]);
+    expect(dark["--m3-surface"]).not.toBe(dark["--m3-surface-highest"]);
+  });
+
+  it("generates distinct tonal surface steps from a dynamic cover seed hex", () => {
+    const darkTokens = generateM3Tokens({
       seedHex: "#7aa2f7",
       mode: "dark",
     });
-
-    expect(tokens["--m3-primary"]).toMatch(/^#[0-9a-f]{6}$/);
-    expect(tokens["--m3-surface-dim"]).not.toBe(tokens["--m3-surface"]);
-    expect(tokens["--m3-surface"]).not.toBe(tokens["--m3-surface-highest"]);
-    expect(tokens["--m3-on-primary"]).toMatch(/^#[0-9a-f]{6}$/);
-  });
-
-  it("generates light mode tokens with pure white lowest surface", () => {
-    const tokens = generateM3Tokens({
+    const lightTokens = generateM3Tokens({
       seedHex: "#f472b6",
       mode: "light",
     });
 
-    expect(tokens["--m3-surface-lowest"]).toBe("#ffffff");
-    expect(tokens["--m3-on-primary"]).toBe("#ffffff");
+    expect(darkTokens["--m3-primary"]).toMatch(/^#[0-9a-f]{6}$/);
+    expect(darkTokens["--m3-surface-dim"]).not.toBe(darkTokens["--m3-surface"]);
+    expect(lightTokens["--m3-surface-lowest"]).toBe("#ffffff");
+    expect(lightTokens["--m3-on-primary"]).toBe("#ffffff");
   });
 
   it("round-trips RGB and HSL within valid bounds", () => {

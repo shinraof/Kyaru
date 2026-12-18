@@ -84,6 +84,25 @@ pub fn audiovisual_cue_key(media_position_ms: Option<i64>, cleaned: &str) -> Opt
     Some((pos / 500, u64::from_le_bytes(bytes)))
 }
 
+pub fn sentence_normalized_hash(raw: &str) -> String {
+    let normalized: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string();
+    if normalized.is_empty() {
+        return String::new();
+    }
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +116,14 @@ mod tests {
         let extra = Regex::new(r"\[[^\]]+\]").unwrap();
         let (with_extra, _) = clean_text_for_stats("[SFX] 静かだ…", true, Some(&extra));
         assert_eq!(with_extra, "静かだ");
+    }
+
+    #[test]
+    fn sentence_normalized_hash_collapses_whitespace() {
+        let h1 = sentence_normalized_hash("  猫が  走る。\n");
+        let h2 = sentence_normalized_hash("猫が 走る。");
+        assert!(!h1.is_empty());
+        assert_eq!(h1, h2);
+        assert_eq!(sentence_normalized_hash("   \t\n "), "");
     }
 }

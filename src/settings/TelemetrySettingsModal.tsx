@@ -5,7 +5,7 @@ import type {
   HttpServerStatus,
   TelemetryConfig,
 } from "../services/types";
-import type { SeedPreset } from "../theme/colorEngine";
+import { KYARU_THEME_LIST } from "../theme/colorEngine";
 import { useTheme } from "../theme/ThemeContext";
 
 interface TelemetrySettingsModalProps {
@@ -19,7 +19,7 @@ export function TelemetrySettingsModal({
   onClose,
   onSaved,
 }: TelemetrySettingsModalProps) {
-  const { mode, setMode, preset, setPreset, systemPalette } = useTheme();
+  const { themeId, setTheme } = useTheme();
   const [cfg, setCfg] = useState<TelemetryConfig | null>(null);
   const [rolloverInput, setRolloverInput] = useState("4");
   const [gapInput, setGapInput] = useState("1800");
@@ -99,10 +99,10 @@ export function TelemetrySettingsModal({
         <div className="flex items-center justify-between px-6 pt-5 pb-3">
           <div>
             <h2 className="text-lg font-semibold text-[var(--m3-on-surface)]">
-              Settings &amp; Material 3 Palette
+              Settings &amp; Theme
             </h2>
             <p className="text-xs text-[var(--m3-on-surface-variant)]">
-              Configure Noctalia tonal sync, logical day rollover, adaptive speed math, and HTTP listener.
+              Configure app theme, logical day rollover, adaptive speed math, and HTTP listener.
             </p>
           </div>
           <button
@@ -315,62 +315,60 @@ export function TelemetrySettingsModal({
               </div>
             </div>
 
-            {/* Appearance & Material 3 Palette */}
+            {/* Appearance & Theme */}
             <div className="m3-card-20 space-y-3 p-4">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2 font-semibold text-[var(--m3-on-surface)]">
-                  <Palette className="h-4 w-4 text-[var(--m3-primary)]" />
-                  Appearance &amp; Material 3 Palette
-                </div>
-                {systemPalette?.source === "noctalia" && (
-                  <span className="rounded-full bg-[var(--m3-primary-container)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--m3-on-primary-container)]">
-                    Noctalia Detected ({systemPalette.primary})
-                  </span>
-                )}
+              <div className="flex items-center gap-2 font-semibold text-[var(--m3-on-surface)]">
+                <Palette className="h-4 w-4 text-[var(--m3-primary)]" />
+                Theme
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="m3-connected-group">
-                  {(
-                    [
-                      ["noctalia", "Noctalia Live"],
-                      ["indigo", "Indigo"],
-                      ["sakura", "Sakura"],
-                      ["matcha", "Matcha"],
-                    ] as Array<[SeedPreset, string]>
-                  ).map(([id, label]) => (
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {KYARU_THEME_LIST.map((theme) => {
+                  const isSelected = themeId === theme.id;
+                  return (
                     <button
-                      key={id}
+                      key={theme.id}
                       type="button"
-                      data-active={preset === id}
-                      onClick={() => setPreset(id)}
-                      className="m3-connected-btn px-3 py-1.5 font-medium cursor-pointer"
+                      onClick={() => setTheme(theme.id)}
+                      className={`flex flex-col gap-2 rounded-2xl border p-3.5 text-left transition cursor-pointer ${
+                        isSelected
+                          ? "border-[var(--m3-primary)] bg-[var(--m3-primary-container)]/55 shadow-sm"
+                          : "border-[var(--border-subtle)] bg-[var(--m3-surface-low)] hover:bg-[var(--m3-surface-high)]"
+                      }`}
                     >
-                      {label}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          {theme.mode === "light" ? (
+                            <Sun className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
+                          ) : (
+                            <Moon className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
+                          )}
+                          <span className="font-mono text-xs font-semibold text-[var(--m3-on-surface)]">
+                            {theme.name}
+                          </span>
+                        </div>
+                        <svg
+                          viewBox="0 0 110 16"
+                          className="h-3.5 w-[92px] shrink-0"
+                          aria-label={`${theme.name} color swatches`}
+                        >
+                          {theme.swatches.map((hex, idx) => (
+                            <circle
+                              key={hex}
+                              cx={8 + idx * 22}
+                              cy={8}
+                              r={6.5}
+                              fill={hex}
+                              stroke="#000000"
+                              strokeOpacity="0.2"
+                              strokeWidth="1"
+                            />
+                          ))}
+                        </svg>
+                      </div>
                     </button>
-                  ))}
-                </div>
-
-                <div className="m3-connected-group">
-                  <button
-                    type="button"
-                    data-active={mode === "dark"}
-                    onClick={() => setMode("dark")}
-                    className="m3-connected-btn inline-flex items-center gap-1 px-2.5 py-1.5 font-medium cursor-pointer"
-                  >
-                    <Moon className="h-3.5 w-3.5" />
-                    Dark
-                  </button>
-                  <button
-                    type="button"
-                    data-active={mode === "light"}
-                    onClick={() => setMode("light")}
-                    className="m3-connected-btn inline-flex items-center gap-1 px-2.5 py-1.5 font-medium cursor-pointer"
-                  >
-                    <Sun className="h-3.5 w-3.5" />
-                    Light
-                  </button>
-                </div>
+                  );
+                })}
               </div>
             </div>
 

@@ -433,3 +433,120 @@ pub async fn delete_goal_cmd(
 pub async fn get_system_theme_palette_cmd() -> Result<crate::theme::SystemThemePalette, String> {
     Ok(crate::theme::load_system_theme_palette())
 }
+
+#[tauri::command]
+pub async fn search_sentences_cmd(
+    db: State<'_, DbHandle>,
+    req: Option<crate::nlp::SentenceSearchRequest>,
+) -> Result<crate::nlp::SentenceSearchResponse, DbError> {
+    let query = req.unwrap_or_default();
+    db.read(move |conn| crate::nlp::search_sentences(conn, &query))
+        .await
+}
+
+#[tauri::command]
+pub async fn get_sentence_context_cmd(
+    db: State<'_, DbHandle>,
+    uid: String,
+    radius: Option<usize>,
+    familiarity_min_occurrences: Option<i64>,
+) -> Result<crate::nlp::SentenceContextResponse, DbError> {
+    let rad = radius.unwrap_or(2);
+    db.read(move |conn| {
+        crate::nlp::get_sentence_context(conn, &uid, rad, familiarity_min_occurrences)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_comprehension_summary_cmd(
+    db: State<'_, DbHandle>,
+    req: Option<crate::nlp::ComprehensionQueryRequest>,
+) -> Result<crate::nlp::ComprehensionSummary, DbError> {
+    let query = req.unwrap_or_default();
+    db.read(move |conn| crate::nlp::get_comprehension_summary(conn, &query))
+        .await
+}
+
+#[tauri::command]
+pub async fn preview_sentence_cleanup_cmd(
+    db: State<'_, DbHandle>,
+    req: crate::nlp::SentenceCleanupPreviewRequest,
+) -> Result<crate::nlp::SentenceCleanupPreviewResponse, DbError> {
+    db.read(move |conn| crate::nlp::preview_sentence_cleanup(conn, &req))
+        .await
+}
+
+#[tauri::command]
+pub async fn bulk_modify_sentences_cmd(
+    db: State<'_, DbHandle>,
+    telemetry: State<'_, TelemetryRuntime>,
+    req: crate::nlp::BulkSentenceActionRequest,
+) -> Result<crate::nlp::BulkSentenceActionResult, DbError> {
+    // Safety backup before destructive bulk deletes.
+    if req.action.trim() == "delete" && !req.sentence_uids.is_empty() {
+        let db_path = db.path().to_path_buf();
+        let ts = chrono::Utc::now().timestamp();
+        let bak_path = db_path.with_file_name(format!("kyaru.pre-cleanup-{ts}.bak"));
+        let _ = std::fs::copy(&db_path, &bak_path);
+    }
+
+    let device_id = db.device_id().to_string();
+    let res = db
+        .write(DbPriority::High, move |conn| {
+            crate::nlp::bulk_modify_sentences_conn(conn, &device_id, &req)
+        })
+        .await?;
+    telemetry.reset_cache();
+    let db_bg = db.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn export_sentences_cmd(
+    db: State<'_, DbHandle>,
+    req: crate::nlp::SentenceExportRequest,
+) -> Result<crate::nlp::SentenceExportResponse, DbError> {
+    db.read(move |conn| crate::nlp::export_sentences(conn, &req))
+        .await
+}
+
+#[tauri::command]
+pub async fn preview_gsm_import_cmd(
+    db: State<'_, DbHandle>,
+    db_path: Option<String>,
+    db_base64: Option<String>,
+) -> Result<crate::nlp::GsmImportPreview, DbError> {
+    db.read(move |conn| {
+        crate::nlp::preview_gsm_import(conn, db_path.as_deref(), db_base64.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn apply_gsm_import_cmd(
+    db: State<'_, DbHandle>,
+    telemetry: State<'_, TelemetryRuntime>,
+    req: crate::nlp::GsmImportApplyRequest,
+) -> Result<crate::nlp::GsmImportResult, DbError> {
+    let device_id = db.device_id().to_string();
+    let (res, to_tokenize) = db
+        .write(DbPriority::High, move |conn| {
+            crate::nlp::apply_gsm_import_conn(conn, &device_id, &req)
+        })
+        .await?;
+
+    if let Some(worker) = telemetry.nlp_worker() {
+        for uid in to_tokenize.into_iter().take(2000) {
+            worker.enqueue(uid);
+        }
+    }
+    let db_bg = db.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(res)
+}

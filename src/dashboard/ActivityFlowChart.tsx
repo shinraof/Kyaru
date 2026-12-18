@@ -15,15 +15,22 @@ interface ActivityFlowChartProps {
   onGroupByChange: (g: RangeGroupBy) => void;
 }
 
-const PALETTE = [
-  "var(--accent)",
-  "#22c55e",
-  "#f59e0b",
-  "#ec4899",
-  "#06b6d4",
-  "#a855f7",
-  "#ef4444",
-  "#84cc16",
+export const CATEGORY_THEME_COLORS: Record<string, string> = {
+  Reading: "var(--m3-primary)",
+  Watching: "var(--m3-secondary)",
+  Listening: "var(--m3-tertiary)",
+  Playing: "var(--m3-success)",
+};
+
+const THEME_PALETTE = [
+  "var(--m3-primary)",
+  "var(--m3-secondary)",
+  "var(--m3-tertiary)",
+  "var(--m3-success)",
+  "color-mix(in srgb, var(--m3-primary) 55%, var(--m3-secondary))",
+  "color-mix(in srgb, var(--m3-primary) 55%, var(--m3-tertiary))",
+  "var(--m3-error)",
+  "color-mix(in srgb, var(--m3-tertiary) 55%, var(--m3-success))",
 ];
 
 export function ActivityFlowChart({
@@ -53,8 +60,15 @@ export function ActivityFlowChart({
 
   const colorByKey = useMemo(() => {
     const map = new Map<string, string>();
-    seriesKeys.forEach((k, idx) => {
-      map.set(k, PALETTE[idx % PALETTE.length]);
+    let fallbackIdx = 0;
+    seriesKeys.forEach((k) => {
+      const mapped = CATEGORY_THEME_COLORS[k];
+      if (mapped) {
+        map.set(k, mapped);
+      } else {
+        map.set(k, THEME_PALETTE[fallbackIdx % THEME_PALETTE.length]);
+        fallbackIdx += 1;
+      }
     });
     return map;
   }, [seriesKeys]);
@@ -176,7 +190,7 @@ export function ActivityFlowChart({
                           width={barW}
                           height={h}
                           rx={2}
-                          fill={colorByKey.get(s.key) ?? "var(--accent)"}
+                          fill={colorByKey.get(s.key) ?? "var(--m3-primary)"}
                         />
                       );
                     })}
@@ -201,10 +215,14 @@ export function ActivityFlowChart({
             <div className="mt-3 flex flex-wrap gap-3 text-xs text-[var(--text-secondary)]">
               {seriesKeys.slice(0, 10).map((key) => (
                 <span key={key} className="inline-flex items-center gap-1.5">
-                  <span
-                    className="h-2.5 w-2.5 rounded-xs"
-                    style={{ backgroundColor: colorByKey.get(key) }}
-                  />
+                  <svg viewBox="0 0 10 10" className="h-2.5 w-2.5 shrink-0" aria-hidden="true">
+                    <rect
+                      width="10"
+                      height="10"
+                      rx="2.5"
+                      fill={colorByKey.get(key) ?? "var(--m3-primary)"}
+                    />
+                  </svg>
                   {seriesLabelByKey.get(key) ?? key}
                 </span>
               ))}

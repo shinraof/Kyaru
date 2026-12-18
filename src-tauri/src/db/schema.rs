@@ -4,7 +4,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::error::DbError;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 pub const SCHEMA_V1_SQL: &str = r#"
 -- ============================================================================
@@ -537,6 +537,62 @@ WHEN NOT EXISTS (SELECT 1 FROM settings WHERE key = '__sync_suppress_tombstones'
 END;
 "#;
 
+pub const SCHEMA_V2_MIGRATION_SQL: &str = r#"
+-- ============================================================================
+-- SCHEMA v2: FULL-SENTENCE IMMERSION CORPUS, FTS5 SEARCH & i+1 METRICS
+-- ============================================================================
+
+ALTER TABLE reading_events ADD COLUMN source TEXT NOT NULL DEFAULT 'live';
+ALTER TABLE reading_events ADD COLUMN external_line_id TEXT;
+ALTER TABLE reading_events ADD COLUMN normalized_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE reading_events ADD COLUMN token_count INTEGER NOT NULL DEFAULT 0 CHECK (token_count >= 0);
+ALTER TABLE reading_events ADD COLUMN unique_word_count INTEGER NOT NULL DEFAULT 0 CHECK (unique_word_count >= 0);
+ALTER TABLE reading_events ADD COLUMN anki_note_id INTEGER;
+
+CREATE UNIQUE INDEX idx_reading_events_source_ext
+    ON reading_events(source, external_line_id)
+    WHERE external_line_id IS NOT NULL;
+CREATE INDEX idx_reading_events_norm_hash
+    ON reading_events(normalized_hash)
+    WHERE normalized_hash != '';
+CREATE INDEX idx_reading_events_anki_note
+    ON reading_events(anki_note_id)
+    WHERE anki_note_id IS NOT NULL;
+
+UPDATE reading_events
+SET unique_word_count = COALESCE(
+        (SELECT COUNT(*) FROM word_occurrences wo WHERE wo.reading_event_uid = reading_events.uid),
+        0
+    ),
+    token_count = COALESCE(
+        (SELECT SUM(wo.occurrence_count) FROM word_occurrences wo WHERE wo.reading_event_uid = reading_events.uid),
+        0
+    )
+WHERE tokenized = 1;
+
+CREATE VIRTUAL TABLE reading_events_fts USING fts5(
+    raw_text,
+    content='reading_events',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER trg_reading_events_fts_ai AFTER INSERT ON reading_events BEGIN
+    INSERT INTO reading_events_fts(rowid, raw_text) VALUES (new.id, new.raw_text);
+END;
+
+CREATE TRIGGER trg_reading_events_fts_ad AFTER DELETE ON reading_events BEGIN
+    INSERT INTO reading_events_fts(reading_events_fts, rowid, raw_text) VALUES ('delete', old.id, old.raw_text);
+END;
+
+CREATE TRIGGER trg_reading_events_fts_au AFTER UPDATE OF raw_text ON reading_events BEGIN
+    INSERT INTO reading_events_fts(reading_events_fts, rowid, raw_text) VALUES ('delete', old.id, old.raw_text);
+    INSERT INTO reading_events_fts(rowid, raw_text) VALUES (new.id, new.raw_text);
+END;
+
+INSERT INTO reading_events_fts(reading_events_fts) VALUES('rebuild');
+"#;
+
 pub fn inspect_user_version_readonly(path: &Path) -> Result<Option<u32>, DbError> {
     let Ok(meta) = std::fs::metadata(path) else {
         return Ok(None);
@@ -566,6 +622,12 @@ pub fn initialize_or_migrate(conn: &mut Connection) -> Result<(), DbError> {
     if version == 0 {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA_V1_SQL)?;
+        tx.execute_batch(SCHEMA_V2_MIGRATION_SQL)?;
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+        tx.commit()?;
+    } else if version == 1 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V2_MIGRATION_SQL)?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
     }
@@ -673,5 +735,68 @@ mod tests {
             .query_row("SELECT in_anki FROM words WHERE id = ?1", params![word_id], |r| r.get(0))
             .expect("query cleared");
         assert_eq!(cleared, 0);
+    }
+
+    #[test]
+    fn schema_v1_migrates_to_v2_and_indexes_japanese_with_fts5_trigram() {
+        let mut conn = Connection::open_in_memory().expect("open memory db");
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(SCHEMA_V1_SQL).unwrap();
+            tx.pragma_update(None, "user_version", 1u32).unwrap();
+            tx.commit().unwrap();
+        }
+
+        conn.execute(
+            "INSERT INTO works (uid, title, variant, category, subcategory, status, tracking_status, language, description, created_at, updated_at, updated_by_device_id)
+             VALUES ('w1', 'Test VN', '', 'Playing', 'Visual Novel', 'Active', 'Ongoing', 'Japanese', '', 1, 1, 'dev1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (uid, work_id, work_uid, category, anchor_date, date_precision, is_event_backed, updated_at, updated_by_device_id)
+             VALUES ('s1', 1, 'w1', 'Playing', '2026-12-12', 'day', 1, 1, 'dev1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reading_events (uid, session_uid, work_id, timestamp_ms, logical_date, raw_text, cleaned_char_count, tokenized)
+             VALUES ('ev1', 's1', 1, 1000, '2026-12-12', '魔法少女が異世界を冒険する物語。', 15, 0)",
+            [],
+        )
+        .unwrap();
+
+        initialize_or_migrate(&mut conn).expect("migrate v1 -> v2");
+        let ver: u32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+
+        // Verify FTS5 trigram rebuild indexed pre-existing Japanese sentence
+        let matched: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reading_events_fts WHERE reading_events_fts MATCH '\"異世界\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(matched, 1);
+
+        // Verify AFTER INSERT trigger indexes newly added Japanese sentence
+        conn.execute(
+            "INSERT INTO reading_events (uid, session_uid, work_id, timestamp_ms, logical_date, raw_text, cleaned_char_count, tokenized)
+             VALUES ('ev2', 's1', 1, 2000, '2026-12-12', '図書館で古い魔導書を見つけた。', 13, 0)",
+            [],
+        )
+        .unwrap();
+        let matched_new: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reading_events_fts WHERE reading_events_fts MATCH '\"魔導書\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(matched_new, 1);
     }
 }

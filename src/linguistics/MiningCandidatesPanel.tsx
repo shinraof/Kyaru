@@ -1,15 +1,18 @@
+import { ArrowUpRight } from "lucide-react";
 import type { MiningCandidateRow } from "../services/types";
 
 interface MiningCandidatesPanelProps {
   candidates: MiningCandidateRow[];
   minLookups: number;
   onMinLookupsChange: (val: number) => void;
+  onInspectWord?: (headword: string, reading?: string) => void;
 }
 
 export function MiningCandidatesPanel({
   candidates,
   minLookups,
   onMinLookupsChange,
+  onInspectWord,
 }: MiningCandidatesPanelProps) {
   return (
     <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-5">
@@ -20,6 +23,7 @@ export function MiningCandidatesPanel({
           </h2>
           <p className="text-xs text-[var(--text-muted)]">
             High-frequency unmined words ranked by lookup count, corpus occurrences, and global rank
+            {onInspectWord ? " · click any word to inspect source sentences" : ""}
           </p>
         </div>
 
@@ -57,10 +61,19 @@ export function MiningCandidatesPanel({
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
               {candidates.map((row) => (
-                <tr key={`${row.headword}:${row.reading}`} className="hover:bg-[var(--surface-hover)]">
+                <tr
+                  key={`${row.headword}:${row.reading}`}
+                  onClick={() => onInspectWord?.(row.headword, row.reading)}
+                  className={`hover:bg-[var(--surface-hover)] ${
+                    onInspectWord ? "group cursor-pointer" : ""
+                  }`}
+                >
                   <td className="py-2.5 pr-3">
-                    <div className="font-semibold text-[var(--text-primary)]">
-                      {row.headword}
+                    <div className="inline-flex items-center gap-1 font-semibold text-[var(--text-primary)] group-hover:text-[var(--accent)]">
+                      <span>{row.headword}</span>
+                      {onInspectWord && (
+                        <ArrowUpRight className="h-3 w-3 opacity-0 transition-opacity group-hover:opacity-100" />
+                      )}
                     </div>
                     {row.reading && row.reading !== row.headword && (
                       <div className="text-[11px] text-[var(--text-muted)]">

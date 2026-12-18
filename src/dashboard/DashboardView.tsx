@@ -12,7 +12,7 @@ import type {
   RangeGroupBy,
   WorkSummary,
 } from "../services/types";
-import { ActivityFlowChart } from "./ActivityFlowChart";
+import { ActivityFlowChart, CATEGORY_THEME_COLORS } from "./ActivityFlowChart";
 import {
   CATEGORIES,
   formatDuration,
@@ -276,7 +276,7 @@ export function DashboardView({ services, refreshNonce = 0 }: DashboardViewProps
               {live.activeWorkCategory &&
                 live.activeCategory &&
                 live.activeWorkCategory !== live.activeCategory && (
-                  <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold">
+                  <span className="rounded-full bg-[var(--m3-warning)]/20 px-2 py-0.5 text-[10px] font-semibold text-[var(--m3-warning)]">
                     Override ({live.activeWorkCategory} → {live.activeCategory})
                   </span>
                 )}
@@ -425,7 +425,12 @@ export function DashboardView({ services, refreshNonce = 0 }: DashboardViewProps
               }`}
             >
               <div className="flex items-center justify-between text-[var(--m3-on-surface-variant)]">
-                <span>Watching</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <svg viewBox="0 0 8 8" className="h-2 w-2 shrink-0" aria-hidden="true">
+                    <circle cx="4" cy="4" r="4" fill={CATEGORY_THEME_COLORS.Watching} />
+                  </svg>
+                  Watching
+                </span>
                 <span className="m3-display-num font-medium">
                   {formatDuration(today.watchingImmersionSeconds)}
                 </span>
@@ -445,7 +450,12 @@ export function DashboardView({ services, refreshNonce = 0 }: DashboardViewProps
               }`}
             >
               <div className="flex items-center justify-between text-[var(--m3-on-surface-variant)]">
-                <span>Listening</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <svg viewBox="0 0 8 8" className="h-2 w-2 shrink-0" aria-hidden="true">
+                    <circle cx="4" cy="4" r="4" fill={CATEGORY_THEME_COLORS.Listening} />
+                  </svg>
+                  Listening
+                </span>
                 <span className="m3-display-num font-medium">
                   {formatDuration(today.listeningImmersionSeconds)}
                 </span>
@@ -465,7 +475,12 @@ export function DashboardView({ services, refreshNonce = 0 }: DashboardViewProps
               }`}
             >
               <div className="flex items-center justify-between text-[var(--m3-on-surface-variant)]">
-                <span>Reading</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <svg viewBox="0 0 8 8" className="h-2 w-2 shrink-0" aria-hidden="true">
+                    <circle cx="4" cy="4" r="4" fill={CATEGORY_THEME_COLORS.Reading} />
+                  </svg>
+                  Reading
+                </span>
                 <span className="m3-display-num font-medium">
                   {formatDuration(today.readingImmersionSeconds)}
                 </span>
@@ -488,7 +503,12 @@ export function DashboardView({ services, refreshNonce = 0 }: DashboardViewProps
               }`}
             >
               <div className="flex items-center justify-between text-[var(--m3-on-surface-variant)]">
-                <span>Playing</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <svg viewBox="0 0 8 8" className="h-2 w-2 shrink-0" aria-hidden="true">
+                    <circle cx="4" cy="4" r="4" fill={CATEGORY_THEME_COLORS.Playing} />
+                  </svg>
+                  Playing
+                </span>
                 <span className="m3-display-num font-medium">
                   {formatDuration(today.playingImmersionSeconds)}
                 </span>

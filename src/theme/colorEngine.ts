@@ -1,16 +1,5 @@
-import type { SystemThemePalette } from "../services/types";
-
-export type SeedPreset = "noctalia" | "indigo" | "sakura" | "matcha";
+export type KyaruThemeId = "kyaru-light" | "kyaru-dark";
 export type ThemeMode = "dark" | "light";
-
-export const SEED_PRESETS: Record<
-  Exclude<SeedPreset, "noctalia">,
-  { label: string; hex: string; secondaryHex: string }
-> = {
-  indigo: { label: "Indigo", hex: "#8b7cff", secondaryHex: "#a78bfa" },
-  sakura: { label: "Sakura", hex: "#f472b6", secondaryHex: "#fb7185" },
-  matcha: { label: "Matcha", hex: "#4ade80", secondaryHex: "#34d399" },
-};
 
 export interface M3TokenMap {
   "--m3-primary": string;
@@ -36,6 +25,90 @@ export interface M3TokenMap {
   "--m3-warning": string;
 }
 
+export interface KyaruThemeDefinition {
+  id: KyaruThemeId;
+  mode: ThemeMode;
+  name: string;
+  swatches: [string, string, string, string, string];
+  seedHex: string;
+  secondaryHex: string;
+  tokens: M3TokenMap;
+}
+
+export const KYARU_THEMES: Record<KyaruThemeId, KyaruThemeDefinition> = {
+  "kyaru-light": {
+    id: "kyaru-light",
+    mode: "light",
+    name: "kyaru-light",
+    swatches: ["#fcf8fe", "#a332c2", "#b37424", "#5d5ac2", "#2c8a56"],
+    seedHex: "#a332c2",
+    secondaryHex: "#b37424",
+    tokens: {
+      "--m3-primary": "#a332c2",
+      "--m3-on-primary": "#ffffff",
+      "--m3-primary-container": "#f4d6fa",
+      "--m3-on-primary-container": "#4a0e5e",
+      "--m3-secondary": "#b37424",
+      "--m3-secondary-container": "#fbf0d9",
+      "--m3-on-secondary-container": "#523208",
+      "--m3-tertiary": "#5d5ac2",
+      "--m3-tertiary-container": "#e5e4fc",
+      "--m3-surface-dim": "#efe4f5",
+      "--m3-surface-lowest": "#ffffff",
+      "--m3-surface-low": "#fcf8fe",
+      "--m3-surface": "#f6eefa",
+      "--m3-surface-high": "#efe2f5",
+      "--m3-surface-highest": "#e5d2ee",
+      "--m3-on-surface": "#261933",
+      "--m3-on-surface-variant": "#5d4b70",
+      "--m3-outline-variant": "#d5c0e2",
+      "--m3-error": "#c4295b",
+      "--m3-success": "#2c8a56",
+      "--m3-warning": "#c47b1b",
+    },
+  },
+  "kyaru-dark": {
+    id: "kyaru-dark",
+    mode: "dark",
+    name: "kyaru-dark",
+    swatches: ["#1a1e30", "#c2a6ee", "#e26e9a", "#dfc178", "#7fd670"],
+    seedHex: "#c2a6ee",
+    secondaryHex: "#e26e9a",
+    tokens: {
+      "--m3-primary": "#c2a6ee",
+      "--m3-on-primary": "#1f1236",
+      "--m3-primary-container": "#423166",
+      "--m3-on-primary-container": "#efe3ff",
+      "--m3-secondary": "#e26e9a",
+      "--m3-secondary-container": "#50233d",
+      "--m3-on-secondary-container": "#ffd8e8",
+      "--m3-tertiary": "#dfc178",
+      "--m3-tertiary-container": "#44381e",
+      "--m3-surface-dim": "#0e1019",
+      "--m3-surface-lowest": "#141724",
+      "--m3-surface-low": "#1a1e30",
+      "--m3-surface": "#22273d",
+      "--m3-surface-high": "#2b314d",
+      "--m3-surface-highest": "#363e5f",
+      "--m3-on-surface": "#f1eef7",
+      "--m3-on-surface-variant": "#b0b4cc",
+      "--m3-outline-variant": "#444c6e",
+      "--m3-error": "#f06a8a",
+      "--m3-success": "#7fd670",
+      "--m3-warning": "#e6bf6a",
+    },
+  },
+};
+
+export const KYARU_THEME_LIST: KyaruThemeDefinition[] = [
+  KYARU_THEMES["kyaru-light"],
+  KYARU_THEMES["kyaru-dark"],
+];
+
+export function getKyaruThemeTokens(themeId: KyaruThemeId): M3TokenMap {
+  return { ...KYARU_THEMES[themeId].tokens };
+}
+
 interface Hsl {
   h: number;
   s: number;
@@ -45,13 +118,13 @@ interface Hsl {
 export function parseHex(hex: string): [number, number, number] {
   const clean = hex.trim().replace(/^#/, "");
   if (clean.length !== 6) {
-    return [122, 162, 247];
+    return [194, 166, 238];
   }
   const r = Number.parseInt(clean.slice(0, 2), 16);
   const g = Number.parseInt(clean.slice(2, 4), 16);
   const b = Number.parseInt(clean.slice(4, 6), 16);
   if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) {
-    return [122, 162, 247];
+    return [194, 166, 238];
   }
   return [r, g, b];
 }
@@ -129,8 +202,6 @@ export function generateM3Tokens(opts: {
   seedHex: string;
   secondaryHex?: string | null;
   mode: ThemeMode;
-  systemPalette?: SystemThemePalette | null;
-  useSystemSurface?: boolean;
 }): M3TokenMap {
   const [r, g, b] = parseHex(opts.seedHex);
   const hsl = rgbToHsl(r, g, b);
@@ -141,11 +212,7 @@ export function generateM3Tokens(opts: {
 
   if (opts.mode === "dark") {
     const neutralSat = Math.min(0.24, Math.max(0.08, hsl.s * 0.25));
-    const baseDark =
-      opts.useSystemSurface && opts.systemPalette?.surface
-        ? mixHex(opts.systemPalette.surface, hslToHex(hsl.h, neutralSat, 0.06), 0.35)
-        : hslToHex(hsl.h, neutralSat, 0.06);
-
+    const baseDark = hslToHex(hsl.h, neutralSat, 0.06);
     const primary = hslToHex(hsl.h, Math.max(0.68, Math.min(0.95, hsl.s)), 0.76);
     const secondary = hslToHex(secHsl.h, Math.max(0.45, Math.min(0.85, secHsl.s)), 0.76);
     const tertiary = hslToHex(tertHue, 0.62, 0.74);
@@ -166,19 +233,15 @@ export function generateM3Tokens(opts: {
       "--m3-surface": mixHex(baseDark, hslToHex(hsl.h, neutralSat, 0.16), 0.62),
       "--m3-surface-high": mixHex(baseDark, hslToHex(hsl.h, neutralSat, 0.2), 0.72),
       "--m3-surface-highest": mixHex(baseDark, hslToHex(hsl.h, neutralSat, 0.26), 0.78),
-      "--m3-on-surface":
-        opts.useSystemSurface && opts.systemPalette?.onSurface
-          ? opts.systemPalette.onSurface
-          : hslToHex(hsl.h, 0.18, 0.92),
+      "--m3-on-surface": hslToHex(hsl.h, 0.18, 0.92),
       "--m3-on-surface-variant": hslToHex(hsl.h, 0.14, 0.72),
       "--m3-outline-variant": hslToHex(hsl.h, 0.16, 0.3),
-      "--m3-error": opts.systemPalette?.error ?? "#f7768e",
-      "--m3-success": "#34d399",
-      "--m3-warning": "#fbbf24",
+      "--m3-error": "#f06a8a",
+      "--m3-success": "#7fd670",
+      "--m3-warning": "#e6bf6a",
     };
   }
 
-  // Light mode M3 tonal surfaces
   const neutralSat = Math.min(0.22, Math.max(0.06, hsl.s * 0.22));
   const primary = hslToHex(hsl.h, Math.max(0.58, Math.min(0.9, hsl.s)), 0.44);
   const secondary = hslToHex(secHsl.h, Math.max(0.45, Math.min(0.8, secHsl.s)), 0.44);
@@ -203,8 +266,8 @@ export function generateM3Tokens(opts: {
     "--m3-on-surface": hslToHex(hsl.h, 0.2, 0.13),
     "--m3-on-surface-variant": hslToHex(hsl.h, 0.16, 0.36),
     "--m3-outline-variant": hslToHex(hsl.h, 0.14, 0.78),
-    "--m3-error": "#dc2626",
-    "--m3-success": "#059669",
-    "--m3-warning": "#d97706",
+    "--m3-error": "#c4295b",
+    "--m3-success": "#2c8a56",
+    "--m3-warning": "#c47b1b",
   };
 }

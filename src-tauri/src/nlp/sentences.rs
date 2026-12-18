@@ -1,0 +1,1635 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use rusqlite::{params, types::Value, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::db::DbError;
+use crate::telemetry::rollups::invalidate_rollup_date;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceSearchRequest {
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub subcategory: Option<String>,
+    #[serde(default)]
+    pub work_uid: Option<String>,
+    #[serde(default)]
+    pub unit_uid: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub date_from: Option<String>,
+    #[serde(default)]
+    pub date_to: Option<String>,
+    #[serde(default)]
+    pub mined_filter: Option<String>,
+    #[serde(default)]
+    pub readability_bucket: Option<String>,
+    #[serde(default)]
+    pub kanji_char: Option<String>,
+    #[serde(default)]
+    pub word_headword: Option<String>,
+    #[serde(default)]
+    pub word_reading: Option<String>,
+    #[serde(default)]
+    pub familiarity_min_occurrences: Option<i64>,
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceWordHint {
+    pub headword: String,
+    pub reading: String,
+    pub pos: String,
+    pub lookup_count: i64,
+    pub occurrence_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceRecord {
+    pub uid: String,
+    pub session_uid: String,
+    pub work_uid: String,
+    pub work_title: String,
+    pub work_category: String,
+    pub work_subcategory: String,
+    pub unit_uid: Option<String>,
+    pub unit_label: Option<String>,
+    pub timestamp_ms: i64,
+    pub logical_date: String,
+    pub raw_text: String,
+    pub cleaned_char_count: i64,
+    pub source: String,
+    pub tokenized: bool,
+    pub unique_word_count: i64,
+    pub known_word_count: i64,
+    pub unknown_word_count: i64,
+    pub readability_bucket: String,
+    pub is_mined: bool,
+    pub anki_note_ids: Vec<i64>,
+    pub unknown_words: Vec<SentenceWordHint>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceSearchResponse {
+    pub total_count: i64,
+    pub total_chars: i64,
+    pub mined_count: i64,
+    pub i1_count: i64,
+    pub search_mode: String,
+    pub items: Vec<SentenceRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceContextLine {
+    pub uid: String,
+    pub timestamp_ms: i64,
+    pub logical_date: String,
+    pub raw_text: String,
+    pub cleaned_char_count: i64,
+    pub is_mined: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceContextResponse {
+    pub target: SentenceRecord,
+    pub before: Vec<SentenceContextLine>,
+    pub after: Vec<SentenceContextLine>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComprehensionQueryRequest {
+    #[serde(default)]
+    pub work_uid: Option<String>,
+    #[serde(default)]
+    pub familiarity_min_occurrences: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkComprehensionRow {
+    pub work_uid: String,
+    pub work_title: String,
+    pub subcategory: String,
+    pub tokenized_sentences: i64,
+    pub i0_count: i64,
+    pub i1_count: i64,
+    #[serde(rename = "i23Count")]
+    pub i2_3_count: i64,
+    pub i4_plus_count: i64,
+    pub comprehensible_pct: f64,
+    pub avg_unknown_words: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyComprehensionPoint {
+    pub logical_date: String,
+    pub tokenized_sentences: i64,
+    pub i0_count: i64,
+    pub i1_count: i64,
+    pub comprehensible_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComprehensionSummary {
+    pub total_sentences: i64,
+    pub tokenized_sentences: i64,
+    pub untokenized_sentences: i64,
+    pub i0_count: i64,
+    pub i1_count: i64,
+    #[serde(rename = "i23Count")]
+    pub i2_3_count: i64,
+    pub i4_plus_count: i64,
+    pub i0_pct: f64,
+    pub i1_pct: f64,
+    pub comprehensible_pct: f64,
+    pub avg_unknown_words: f64,
+    pub by_work: Vec<WorkComprehensionRow>,
+    pub daily_trend: Vec<DailyComprehensionPoint>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceCleanupPreviewRequest {
+    pub preset: String,
+    #[serde(default)]
+    pub work_uid: Option<String>,
+    #[serde(default)]
+    pub max_chars: Option<i64>,
+    #[serde(default)]
+    pub window_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceCleanupSample {
+    pub uid: String,
+    pub work_title: String,
+    pub logical_date: String,
+    pub raw_text: String,
+    pub cleaned_char_count: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceCleanupPreviewResponse {
+    pub preset: String,
+    pub matching_count: usize,
+    pub total_chars_removed: i64,
+    pub affected_sessions: usize,
+    pub matching_uids: Vec<String>,
+    pub samples: Vec<SentenceCleanupSample>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkSentenceActionRequest {
+    pub action: String,
+    pub sentence_uids: Vec<String>,
+    #[serde(default)]
+    pub target_work_uid: Option<String>,
+    #[serde(default)]
+    pub target_unit_uid: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkSentenceActionResult {
+    pub affected_sentences: usize,
+    pub affected_sessions: usize,
+    pub invalidated_dates: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceExportRequest {
+    #[serde(default)]
+    pub filter: SentenceSearchRequest,
+    #[serde(default)]
+    pub selected_uids: Option<Vec<String>>,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentenceExportResponse {
+    pub filename: String,
+    pub mime_type: String,
+    pub row_count: usize,
+    pub content: String,
+}
+
+fn known_word_predicate(familiarity_min_occurrences: Option<i64>) -> String {
+    match familiarity_min_occurrences.filter(|&n| n > 0) {
+        Some(n) => format!(
+            "(w.in_anki = 1 OR EXISTS (SELECT 1 FROM word_stats_cache wsc WHERE wsc.word_id = w.id AND wsc.occurrence_count >= {n} AND wsc.lookup_count = 0))"
+        ),
+        None => "w.in_anki = 1".to_string(),
+    }
+}
+
+pub fn classify_readability_bucket(tokenized: bool, unknown_words: i64) -> &'static str {
+    if !tokenized {
+        "untokenized"
+    } else if unknown_words <= 0 {
+        "i0"
+    } else if unknown_words == 1 {
+        "i1"
+    } else if unknown_words <= 3 {
+        "i2_3"
+    } else {
+        "i4_plus"
+    }
+}
+
+fn escape_fts5_phrase(raw: &str) -> String {
+    let escaped = raw.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+fn load_anki_note_ids_for_uids(
+    conn: &Connection,
+    uids: &[String],
+    direct_notes: &HashMap<String, Option<i64>>,
+) -> Result<HashMap<String, Vec<i64>>, DbError> {
+    let mut map: HashMap<String, Vec<i64>> = HashMap::new();
+    for uid in uids {
+        if let Some(Some(nid)) = direct_notes.get(uid) {
+            map.entry(uid.clone()).or_default().push(*nid);
+        }
+    }
+    if uids.is_empty() {
+        return Ok(map);
+    }
+
+    let placeholders = (1..=uids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT reading_event_uid, anki_note_id
+         FROM mining_events
+         WHERE reading_event_uid IN ({placeholders}) AND anki_note_id IS NOT NULL"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let vals: Vec<Value> = uids.iter().cloned().map(Value::Text).collect();
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    for r in rows {
+        let (uid, nid) = r?;
+        let entry = map.entry(uid).or_default();
+        if !entry.contains(&nid) {
+            entry.push(nid);
+        }
+    }
+    Ok(map)
+}
+
+fn load_unknown_words_for_uids(
+    conn: &Connection,
+    uids: &[String],
+    familiarity_min_occurrences: Option<i64>,
+) -> Result<HashMap<String, Vec<SentenceWordHint>>, DbError> {
+    let mut map: HashMap<String, Vec<SentenceWordHint>> = HashMap::new();
+    if uids.is_empty() {
+        return Ok(map);
+    }
+    let known_pred = known_word_predicate(familiarity_min_occurrences);
+    let placeholders = (1..=uids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT wo.reading_event_uid, w.headword, w.reading, w.pos,
+                COALESCE(wsc.lookup_count, 0), COALESCE(wsc.occurrence_count, 0)
+         FROM word_occurrences wo
+         JOIN words w ON w.id = wo.word_id
+         LEFT JOIN word_stats_cache wsc ON wsc.word_id = w.id
+         WHERE wo.reading_event_uid IN ({placeholders})
+           AND NOT ({known_pred})
+         ORDER BY COALESCE(wsc.lookup_count, 0) DESC, COALESCE(wsc.occurrence_count, 0) ASC, w.headword ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let vals: Vec<Value> = uids.iter().cloned().map(Value::Text).collect();
+    let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            SentenceWordHint {
+                headword: r.get(1)?,
+                reading: r.get(2)?,
+                pos: r.get(3)?,
+                lookup_count: r.get(4)?,
+                occurrence_count: r.get(5)?,
+            },
+        ))
+    })?;
+    for r in rows {
+        let (uid, hint) = r?;
+        let entry = map.entry(uid).or_default();
+        if entry.len() < 12 {
+            entry.push(hint);
+        }
+    }
+    Ok(map)
+}
+
+pub fn search_sentences(
+    conn: &Connection,
+    req: &SentenceSearchRequest,
+) -> Result<SentenceSearchResponse, DbError> {
+    let known_pred = known_word_predicate(req.familiarity_min_occurrences);
+
+    let mut where_clauses: Vec<String> = vec!["length(trim(re.raw_text)) > 0".to_string()];
+    let mut bind_values: Vec<Value> = Vec::new();
+    let mut next_param = |val: Value| -> String {
+        bind_values.push(val);
+        format!("?{}", bind_values.len())
+    };
+
+    if let Some(ref cat) = req.category {
+        let trimmed = cat.trim();
+        if !trimmed.is_empty() && trimmed != "all" {
+            let p = next_param(Value::Text(trimmed.to_string()));
+            where_clauses.push(format!("wk.category = {p}"));
+        }
+    }
+
+    if let Some(ref sub) = req.subcategory {
+        let trimmed = sub.trim();
+        if !trimmed.is_empty() && trimmed != "all" {
+            let p = next_param(Value::Text(trimmed.to_string()));
+            where_clauses.push(format!("lower(wk.subcategory) = lower({p})"));
+        }
+    }
+
+    if let Some(ref wuid) = req.work_uid {
+        let trimmed = wuid.trim();
+        if !trimmed.is_empty() {
+            let p = next_param(Value::Text(trimmed.to_string()));
+            where_clauses.push(format!("wk.uid = {p}"));
+        }
+    }
+
+    if let Some(ref uuid) = req.unit_uid {
+        let trimmed = uuid.trim();
+        if !trimmed.is_empty() {
+            let p = next_param(Value::Text(trimmed.to_string()));
+            where_clauses.push(format!("u.uid = {p}"));
+        }
+    }
+
+    if let Some(ref src) = req.source {
+        let trimmed = src.trim();
+        if !trimmed.is_empty() && trimmed != "all" {
+            let p = next_param(Value::Text(trimmed.to_string()));
+            where_clauses.push(format!("re.source = {p}"));
+        }
+    }
+
+    if let Some(ref df) = req.date_from {
+        let trimmed = df.trim();
+        if !trimmed.is_empty() {
+            let p = next_param(Value::Text(trimmed.to_string()));
+            where_clauses.push(format!("re.logical_date >= {p}"));
+        }
+    }
+
+    if let Some(ref dt) = req.date_to {
+        let trimmed = dt.trim();
+        if !trimmed.is_empty() {
+            let p = next_param(Value::Text(trimmed.to_string()));
+            where_clauses.push(format!("re.logical_date <= {p}"));
+        }
+    }
+
+    // Hybrid multi-term Japanese full-text query:
+    // - 3+ chars -> SQLite FTS5 trigram index match
+    // - 1 char CJK kanji -> kanji_occurrences index match
+    // - 1–2 chars other -> INSTR fallback + word_occurrences lemma match
+    let mut used_fts5 = false;
+    let mut used_kanji = false;
+    let mut used_substring = false;
+    if let Some(ref q) = req.query {
+        let terms: Vec<&str> = q
+            .split(|c: char| c.is_whitespace() || c == '\u{3000}')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        for term in terms {
+            let char_len = term.chars().count();
+            if char_len >= 3 {
+                used_fts5 = true;
+                let p = next_param(Value::Text(escape_fts5_phrase(term)));
+                where_clauses.push(format!(
+                    "re.id IN (SELECT rowid FROM reading_events_fts WHERE reading_events_fts MATCH {p})"
+                ));
+            } else if char_len == 1
+                && term
+                    .chars()
+                    .next()
+                    .is_some_and(super::tokenizer::is_cjk_kanji)
+            {
+                used_kanji = true;
+                let p1 = next_param(Value::Text(term.to_string()));
+                let p2 = next_param(Value::Text(term.to_string()));
+                where_clauses.push(format!(
+                    "(EXISTS (SELECT 1 FROM kanji_occurrences ko JOIN kanji k ON k.id = ko.kanji_id WHERE ko.reading_event_uid = re.uid AND k.character = {p1}) OR INSTR(re.raw_text, {p2}) > 0)"
+                ));
+            } else {
+                used_substring = true;
+                let p1 = next_param(Value::Text(term.to_string()));
+                let p2 = next_param(Value::Text(term.to_string()));
+                where_clauses.push(format!(
+                    "(INSTR(re.raw_text, {p1}) > 0 OR EXISTS (SELECT 1 FROM word_occurrences wo JOIN words w ON w.id = wo.word_id WHERE wo.reading_event_uid = re.uid AND (w.headword = {p2} OR w.reading = {p2})))"
+                ));
+            }
+        }
+    }
+    let search_mode = match (used_fts5, used_kanji, used_substring) {
+        (true, false, false) => "fts5_trigram",
+        (false, true, false) => "kanji_index",
+        (false, false, true) => "substring_word",
+        (false, false, false) => "browse",
+        _ => "hybrid",
+    }
+    .to_string();
+
+    if let Some(ref kch) = req.kanji_char {
+        let trimmed = kch.trim();
+        if !trimmed.is_empty() {
+            let p1 = next_param(Value::Text(trimmed.to_string()));
+            let p2 = next_param(Value::Text(trimmed.to_string()));
+            where_clauses.push(format!(
+                "(EXISTS (SELECT 1 FROM kanji_occurrences ko JOIN kanji k ON k.id = ko.kanji_id WHERE ko.reading_event_uid = re.uid AND k.character = {p1}) OR INSTR(re.raw_text, {p2}) > 0)"
+            ));
+        }
+    }
+
+    if let Some(ref headword) = req.word_headword {
+        let hw = headword.trim();
+        if !hw.is_empty() {
+            if let Some(ref reading) = req.word_reading {
+                let rd = reading.trim();
+                if !rd.is_empty() {
+                    let p1 = next_param(Value::Text(hw.to_string()));
+                    let p2 = next_param(Value::Text(rd.to_string()));
+                    where_clauses.push(format!(
+                        "EXISTS (SELECT 1 FROM word_occurrences wo JOIN words w ON w.id = wo.word_id WHERE wo.reading_event_uid = re.uid AND w.headword = {p1} AND (w.reading = {p2} OR w.reading = ''))"
+                    ));
+                } else {
+                    let p1 = next_param(Value::Text(hw.to_string()));
+                    where_clauses.push(format!(
+                        "EXISTS (SELECT 1 FROM word_occurrences wo JOIN words w ON w.id = wo.word_id WHERE wo.reading_event_uid = re.uid AND w.headword = {p1})"
+                    ));
+                }
+            } else {
+                let p1 = next_param(Value::Text(hw.to_string()));
+                where_clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM word_occurrences wo JOIN words w ON w.id = wo.word_id WHERE wo.reading_event_uid = re.uid AND w.headword = {p1})"
+                ));
+            }
+        }
+    }
+
+    let mined_expr = "(re.anki_note_id IS NOT NULL OR EXISTS (SELECT 1 FROM mining_events me WHERE me.reading_event_uid = re.uid))";
+    match req.mined_filter.as_deref() {
+        Some("mined") => where_clauses.push(mined_expr.to_string()),
+        Some("unmined") => where_clauses.push(format!("NOT {mined_expr}")),
+        _ => {}
+    }
+
+    let known_count_expr = format!(
+        "COALESCE((SELECT COUNT(DISTINCT wo.word_id) FROM word_occurrences wo JOIN words w ON w.id = wo.word_id WHERE wo.reading_event_uid = re.uid AND ({known_pred})), 0)"
+    );
+    let unknown_count_expr = format!("MAX(0, re.unique_word_count - ({known_count_expr}))");
+
+    match req.readability_bucket.as_deref() {
+        Some("i0") => {
+            where_clauses.push("re.tokenized = 1".to_string());
+            where_clauses.push(format!("({unknown_count_expr}) = 0"));
+        }
+        Some("i1") => {
+            where_clauses.push("re.tokenized = 1".to_string());
+            where_clauses.push(format!("({unknown_count_expr}) = 1"));
+        }
+        Some("i2_3") => {
+            where_clauses.push("re.tokenized = 1".to_string());
+            where_clauses.push(format!("({unknown_count_expr}) BETWEEN 2 AND 3"));
+        }
+        Some("i4_plus") => {
+            where_clauses.push("re.tokenized = 1".to_string());
+            where_clauses.push(format!("({unknown_count_expr}) >= 4"));
+        }
+        Some("untokenized") => {
+            where_clauses.push("re.tokenized = 0".to_string());
+        }
+        _ => {}
+    }
+
+    let where_sql = where_clauses.join(" AND ");
+
+    let summary_sql = format!(
+        "SELECT
+            COUNT(*) AS total_cnt,
+            COALESCE(SUM(re.cleaned_char_count), 0) AS total_chars,
+            COALESCE(SUM(CASE WHEN {mined_expr} THEN 1 ELSE 0 END), 0) AS mined_cnt,
+            COALESCE(SUM(CASE WHEN re.tokenized = 1 AND ({unknown_count_expr}) = 1 THEN 1 ELSE 0 END), 0) AS i1_cnt
+         FROM reading_events re
+         JOIN works wk ON wk.id = re.work_id
+         LEFT JOIN units u ON u.id = re.unit_id
+         WHERE {where_sql}"
+    );
+    let (total_count, total_chars, mined_count, i1_count): (i64, i64, i64, i64) = conn.query_row(
+        &summary_sql,
+        rusqlite::params_from_iter(bind_values.clone()),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+
+    let order_sql = match req.sort_by.as_deref() {
+        Some("oldest") => "re.timestamp_ms ASC, re.id ASC",
+        Some("easiest") => "CASE WHEN re.tokenized = 1 THEN 0 ELSE 1 END ASC, unknown_cnt ASC, re.timestamp_ms DESC",
+        Some("i1_first") => "CASE WHEN re.tokenized = 1 AND unknown_cnt = 1 THEN 0 WHEN re.tokenized = 1 AND unknown_cnt = 0 THEN 1 WHEN re.tokenized = 1 THEN 2 ELSE 3 END ASC, unknown_cnt ASC, re.timestamp_ms DESC",
+        Some("longest") => "re.cleaned_char_count DESC, re.timestamp_ms DESC",
+        _ => "re.timestamp_ms DESC, re.id DESC",
+    };
+
+    let limit = req.limit.unwrap_or(100).clamp(1, 500) as i64;
+    let offset = req.offset.unwrap_or(0) as i64;
+    let p_limit = format!("?{}", bind_values.len() + 1);
+    let p_offset = format!("?{}", bind_values.len() + 2);
+    let mut page_binds = bind_values;
+    page_binds.push(Value::Integer(limit));
+    page_binds.push(Value::Integer(offset));
+
+    let page_sql = format!(
+        "SELECT
+            re.uid,
+            re.session_uid,
+            wk.uid,
+            wk.title,
+            wk.category,
+            wk.subcategory,
+            u.uid,
+            CASE WHEN u.id IS NOT NULL THEN COALESCE(NULLIF(u.number_label, ''), u.title) ELSE NULL END,
+            re.timestamp_ms,
+            re.logical_date,
+            re.raw_text,
+            re.cleaned_char_count,
+            re.source,
+            re.tokenized,
+            re.unique_word_count,
+            ({known_count_expr}) AS known_cnt,
+            ({unknown_count_expr}) AS unknown_cnt,
+            CASE WHEN {mined_expr} THEN 1 ELSE 0 END AS is_mined,
+            re.anki_note_id
+         FROM reading_events re
+         JOIN works wk ON wk.id = re.work_id
+         LEFT JOIN units u ON u.id = re.unit_id
+         WHERE {where_sql}
+         ORDER BY {order_sql}
+         LIMIT {p_limit} OFFSET {p_offset}"
+    );
+
+    let mut stmt = conn.prepare(&page_sql)?;
+    let mut direct_notes: HashMap<String, Option<i64>> = HashMap::new();
+    let mut items: Vec<SentenceRecord> = Vec::new();
+    let rows = stmt.query_map(rusqlite::params_from_iter(page_binds), |r| {
+        let uid: String = r.get(0)?;
+        let tokenized = r.get::<_, i64>(13)? == 1;
+        let unique_word_count: i64 = r.get(14)?;
+        let known_word_count: i64 = r.get(15)?;
+        let unknown_word_count: i64 = r.get(16)?;
+        let is_mined = r.get::<_, i64>(17)? == 1;
+        let direct_anki: Option<i64> = r.get(18)?;
+        Ok((
+            SentenceRecord {
+                uid,
+                session_uid: r.get(1)?,
+                work_uid: r.get(2)?,
+                work_title: r.get(3)?,
+                work_category: r.get(4)?,
+                work_subcategory: r.get(5)?,
+                unit_uid: r.get(6)?,
+                unit_label: r.get(7)?,
+                timestamp_ms: r.get(8)?,
+                logical_date: r.get(9)?,
+                raw_text: r.get(10)?,
+                cleaned_char_count: r.get(11)?,
+                source: r.get(12)?,
+                tokenized,
+                unique_word_count,
+                known_word_count,
+                unknown_word_count,
+                readability_bucket: classify_readability_bucket(tokenized, unknown_word_count)
+                    .to_string(),
+                is_mined,
+                anki_note_ids: Vec::new(),
+                unknown_words: Vec::new(),
+            },
+            direct_anki,
+        ))
+    })?;
+
+    for row in rows {
+        let (rec, direct_anki) = row?;
+        direct_notes.insert(rec.uid.clone(), direct_anki);
+        items.push(rec);
+    }
+
+    let uids: Vec<String> = items.iter().map(|i| i.uid.clone()).collect();
+    let mut note_map = load_anki_note_ids_for_uids(conn, &uids, &direct_notes)?;
+    let mut unknown_map =
+        load_unknown_words_for_uids(conn, &uids, req.familiarity_min_occurrences)?;
+
+    for item in &mut items {
+        if let Some(nids) = note_map.remove(&item.uid) {
+            item.anki_note_ids = nids;
+        }
+        if let Some(unk) = unknown_map.remove(&item.uid) {
+            item.unknown_words = unk;
+        }
+    }
+
+    Ok(SentenceSearchResponse {
+        total_count,
+        total_chars,
+        mined_count,
+        i1_count,
+        search_mode,
+        items,
+    })
+}
+
+pub fn get_sentence_context(
+    conn: &Connection,
+    reading_event_uid: &str,
+    radius: usize,
+    familiarity_min_occurrences: Option<i64>,
+) -> Result<SentenceContextResponse, DbError> {
+    let uid = reading_event_uid.trim();
+    if uid.is_empty() {
+        return Err(DbError::Validation("Sentence UID is required".into()));
+    }
+    let rad = radius.clamp(1, 5) as i64;
+    let known_pred = known_word_predicate(familiarity_min_occurrences);
+    let known_count_expr = format!(
+        "COALESCE((SELECT COUNT(DISTINCT wo.word_id) FROM word_occurrences wo JOIN words w ON w.id = wo.word_id WHERE wo.reading_event_uid = re.uid AND ({known_pred})), 0)"
+    );
+    let unknown_count_expr = format!("MAX(0, re.unique_word_count - ({known_count_expr}))");
+    let mined_expr = "(re.anki_note_id IS NOT NULL OR EXISTS (SELECT 1 FROM mining_events me WHERE me.reading_event_uid = re.uid))";
+
+    let target_sql = format!(
+        "SELECT
+            re.id,
+            re.uid,
+            re.session_uid,
+            wk.uid,
+            wk.title,
+            wk.category,
+            wk.subcategory,
+            u.uid,
+            CASE WHEN u.id IS NOT NULL THEN COALESCE(NULLIF(u.number_label, ''), u.title) ELSE NULL END,
+            re.timestamp_ms,
+            re.logical_date,
+            re.raw_text,
+            re.cleaned_char_count,
+            re.source,
+            re.tokenized,
+            re.unique_word_count,
+            ({known_count_expr}),
+            ({unknown_count_expr}),
+            CASE WHEN {mined_expr} THEN 1 ELSE 0 END,
+            re.anki_note_id
+         FROM reading_events re
+         JOIN works wk ON wk.id = re.work_id
+         LEFT JOIN units u ON u.id = re.unit_id
+         WHERE re.uid = ?1"
+    );
+
+    let target_row: Option<(i64, SentenceRecord, Option<i64>)> = conn
+        .query_row(&target_sql, params![uid], |r| {
+            let tokenized = r.get::<_, i64>(14)? == 1;
+            let unknown_word_count: i64 = r.get(17)?;
+            Ok((
+                r.get(0)?,
+                SentenceRecord {
+                    uid: r.get(1)?,
+                    session_uid: r.get(2)?,
+                    work_uid: r.get(3)?,
+                    work_title: r.get(4)?,
+                    work_category: r.get(5)?,
+                    work_subcategory: r.get(6)?,
+                    unit_uid: r.get(7)?,
+                    unit_label: r.get(8)?,
+                    timestamp_ms: r.get(9)?,
+                    logical_date: r.get(10)?,
+                    raw_text: r.get(11)?,
+                    cleaned_char_count: r.get(12)?,
+                    source: r.get(13)?,
+                    tokenized,
+                    unique_word_count: r.get(15)?,
+                    known_word_count: r.get(16)?,
+                    unknown_word_count,
+                    readability_bucket: classify_readability_bucket(tokenized, unknown_word_count)
+                        .to_string(),
+                    is_mined: r.get::<_, i64>(18)? == 1,
+                    anki_note_ids: Vec::new(),
+                    unknown_words: Vec::new(),
+                },
+                r.get(19)?,
+            ))
+        })
+        .optional()?;
+
+    let Some((target_id, mut target, direct_anki)) = target_row else {
+        return Err(DbError::NotFound(format!("Sentence '{uid}' not found")));
+    };
+
+    let uid_vec = vec![target.uid.clone()];
+    let mut direct_map = HashMap::new();
+    direct_map.insert(target.uid.clone(), direct_anki);
+    if let Some(nids) = load_anki_note_ids_for_uids(conn, &uid_vec, &direct_map)?.remove(&target.uid)
+    {
+        target.anki_note_ids = nids;
+    }
+    if let Some(unk) =
+        load_unknown_words_for_uids(conn, &uid_vec, familiarity_min_occurrences)?
+            .remove(&target.uid)
+    {
+        target.unknown_words = unk;
+    }
+
+    let mut before_stmt = conn.prepare(&format!(
+        "SELECT re.uid, re.timestamp_ms, re.logical_date, re.raw_text, re.cleaned_char_count,
+                CASE WHEN {mined_expr} THEN 1 ELSE 0 END
+         FROM reading_events re
+         WHERE re.session_uid = ?1
+           AND (re.timestamp_ms < ?2 OR (re.timestamp_ms = ?2 AND re.id < ?3))
+           AND length(trim(re.raw_text)) > 0
+         ORDER BY re.timestamp_ms DESC, re.id DESC
+         LIMIT ?4"
+    ))?;
+    let mut before: Vec<SentenceContextLine> = before_stmt
+        .query_map(
+            params![target.session_uid, target.timestamp_ms, target_id, rad],
+            |r| {
+                Ok(SentenceContextLine {
+                    uid: r.get(0)?,
+                    timestamp_ms: r.get(1)?,
+                    logical_date: r.get(2)?,
+                    raw_text: r.get(3)?,
+                    cleaned_char_count: r.get(4)?,
+                    is_mined: r.get::<_, i64>(5)? == 1,
+                })
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    before.reverse();
+
+    let mut after_stmt = conn.prepare(&format!(
+        "SELECT re.uid, re.timestamp_ms, re.logical_date, re.raw_text, re.cleaned_char_count,
+                CASE WHEN {mined_expr} THEN 1 ELSE 0 END
+         FROM reading_events re
+         WHERE re.session_uid = ?1
+           AND (re.timestamp_ms > ?2 OR (re.timestamp_ms = ?2 AND re.id > ?3))
+           AND length(trim(re.raw_text)) > 0
+         ORDER BY re.timestamp_ms ASC, re.id ASC
+         LIMIT ?4"
+    ))?;
+    let after: Vec<SentenceContextLine> = after_stmt
+        .query_map(
+            params![target.session_uid, target.timestamp_ms, target_id, rad],
+            |r| {
+                Ok(SentenceContextLine {
+                    uid: r.get(0)?,
+                    timestamp_ms: r.get(1)?,
+                    logical_date: r.get(2)?,
+                    raw_text: r.get(3)?,
+                    cleaned_char_count: r.get(4)?,
+                    is_mined: r.get::<_, i64>(5)? == 1,
+                })
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(SentenceContextResponse {
+        target,
+        before,
+        after,
+    })
+}
+
+pub fn get_comprehension_summary(
+    conn: &Connection,
+    req: &ComprehensionQueryRequest,
+) -> Result<ComprehensionSummary, DbError> {
+    let work_filter_id: Option<i64> = req
+        .work_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|uid| {
+            conn.query_row("SELECT id FROM works WHERE uid = ?1", params![uid], |r| r.get(0))
+                .ok()
+        });
+
+    let known_pred = known_word_predicate(req.familiarity_min_occurrences);
+    let base_where = if work_filter_id.is_some() {
+        "length(trim(re.raw_text)) > 0 AND re.work_id = ?1"
+    } else {
+        "length(trim(re.raw_text)) > 0"
+    };
+
+    let sql = format!(
+        "WITH known_per_ev AS (
+            SELECT wo.reading_event_uid AS uid, COUNT(DISTINCT wo.word_id) AS known_cnt
+            FROM word_occurrences wo
+            JOIN words w ON w.id = wo.word_id
+            WHERE {known_pred}
+            GROUP BY wo.reading_event_uid
+         )
+         SELECT
+            re.work_id,
+            wk.uid,
+            wk.title,
+            wk.subcategory,
+            re.logical_date,
+            re.tokenized,
+            MAX(0, re.unique_word_count - COALESCE(kpe.known_cnt, 0)) AS unknown_cnt
+         FROM reading_events re
+         JOIN works wk ON wk.id = re.work_id
+         LEFT JOIN known_per_ev kpe ON kpe.uid = re.uid
+         WHERE {base_where}"
+    );
+
+    let mut total_sentences = 0i64;
+    let mut tokenized_sentences = 0i64;
+    let mut untokenized_sentences = 0i64;
+    let mut i0_count = 0i64;
+    let mut i1_count = 0i64;
+    let mut i2_3_count = 0i64;
+    let mut i4_plus_count = 0i64;
+    let mut sum_unknown = 0i64;
+
+    // work_uid -> (title, subcategory, tok, i0, i1, i2_3, i4p, sum_unk)
+    let mut by_work_map: HashMap<String, (String, String, i64, i64, i64, i64, i64, i64)> =
+        HashMap::new();
+    // logical_date -> (tok, i0, i1)
+    let mut by_date_map: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
+
+    let mut stmt = conn.prepare(&sql)?;
+    let mut process_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+        let wuid: String = r.get(1)?;
+        let wtitle: String = r.get(2)?;
+        let subcat: String = r.get(3)?;
+        let ldate: String = r.get(4)?;
+        let tok: i64 = r.get(5)?;
+        let unk: i64 = r.get(6)?;
+
+        total_sentences += 1;
+        if tok == 0 {
+            untokenized_sentences += 1;
+            return Ok(());
+        }
+
+        tokenized_sentences += 1;
+        sum_unknown += unk;
+
+        let w_entry = by_work_map
+            .entry(wuid)
+            .or_insert_with(|| (wtitle, subcat, 0, 0, 0, 0, 0, 0));
+        w_entry.2 += 1;
+        w_entry.7 += unk;
+
+        let d_entry = by_date_map.entry(ldate).or_insert((0, 0, 0));
+        d_entry.0 += 1;
+
+        match unk {
+            0 => {
+                i0_count += 1;
+                w_entry.3 += 1;
+                d_entry.1 += 1;
+            }
+            1 => {
+                i1_count += 1;
+                w_entry.4 += 1;
+                d_entry.2 += 1;
+            }
+            2 | 3 => {
+                i2_3_count += 1;
+                w_entry.5 += 1;
+            }
+            _ => {
+                i4_plus_count += 1;
+                w_entry.6 += 1;
+            }
+        }
+        Ok(())
+    };
+
+    if let Some(wid) = work_filter_id {
+        let rows = stmt.query_map(params![wid], &mut process_row)?;
+        for r in rows {
+            r?;
+        }
+    } else {
+        let rows = stmt.query_map([], &mut process_row)?;
+        for r in rows {
+            r?;
+        }
+    }
+
+    let pct = |num: i64, den: i64| -> f64 {
+        if den > 0 {
+            (num as f64 / den as f64) * 100.0
+        } else {
+            0.0
+        }
+    };
+
+    let mut by_work: Vec<WorkComprehensionRow> = by_work_map
+        .into_iter()
+        .map(
+            |(work_uid, (work_title, subcategory, tok, i0, i1, i23, i4p, sum_u))| {
+                WorkComprehensionRow {
+                    work_uid,
+                    work_title,
+                    subcategory,
+                    tokenized_sentences: tok,
+                    i0_count: i0,
+                    i1_count: i1,
+                    i2_3_count: i23,
+                    i4_plus_count: i4p,
+                    comprehensible_pct: pct(i0 + i1, tok),
+                    avg_unknown_words: if tok > 0 {
+                        sum_u as f64 / tok as f64
+                    } else {
+                        0.0
+                    },
+                }
+            },
+        )
+        .collect();
+    by_work.sort_by(|a, b| {
+        b.tokenized_sentences
+            .cmp(&a.tokenized_sentences)
+            .then_with(|| a.work_title.cmp(&b.work_title))
+    });
+
+    let mut daily_trend: Vec<DailyComprehensionPoint> = by_date_map
+        .into_iter()
+        .map(|(logical_date, (tok, i0, i1))| DailyComprehensionPoint {
+            logical_date,
+            tokenized_sentences: tok,
+            i0_count: i0,
+            i1_count: i1,
+            comprehensible_pct: pct(i0 + i1, tok),
+        })
+        .collect();
+    if daily_trend.len() > 60 {
+        daily_trend = daily_trend.split_off(daily_trend.len() - 60);
+    }
+
+    Ok(ComprehensionSummary {
+        total_sentences,
+        tokenized_sentences,
+        untokenized_sentences,
+        i0_count,
+        i1_count,
+        i2_3_count,
+        i4_plus_count,
+        i0_pct: pct(i0_count, tokenized_sentences),
+        i1_pct: pct(i1_count, tokenized_sentences),
+        comprehensible_pct: pct(i0_count + i1_count, tokenized_sentences),
+        avg_unknown_words: if tokenized_sentences > 0 {
+            sum_unknown as f64 / tokenized_sentences as f64
+        } else {
+            0.0
+        },
+        by_work,
+        daily_trend,
+    })
+}
+
+pub fn preview_sentence_cleanup(
+    conn: &Connection,
+    req: &SentenceCleanupPreviewRequest,
+) -> Result<SentenceCleanupPreviewResponse, DbError> {
+    let work_filter_id: Option<i64> = req
+        .work_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|uid| {
+            conn.query_row("SELECT id FROM works WHERE uid = ?1", params![uid], |r| r.get(0))
+                .ok()
+        });
+
+    let preset = req.preset.trim().to_string();
+    let max_chars = req.max_chars.unwrap_or(2).clamp(0, 20);
+    let window_ms = req.window_seconds.unwrap_or(60).clamp(1, 3600) * 1000;
+
+    let sql = if work_filter_id.is_some() {
+        "SELECT re.uid, re.session_uid, wk.title, re.logical_date, re.timestamp_ms,
+                re.raw_text, re.cleaned_char_count, re.normalized_hash
+         FROM reading_events re
+         JOIN works wk ON wk.id = re.work_id
+         WHERE re.work_id = ?1
+         ORDER BY re.session_uid ASC, re.timestamp_ms ASC, re.id ASC"
+    } else {
+        "SELECT re.uid, re.session_uid, wk.title, re.logical_date, re.timestamp_ms,
+                re.raw_text, re.cleaned_char_count, re.normalized_hash
+         FROM reading_events re
+         JOIN works wk ON wk.id = re.work_id
+         ORDER BY re.session_uid ASC, re.timestamp_ms ASC, re.id ASC"
+    };
+
+    struct RowInfo {
+        uid: String,
+        session_uid: String,
+        work_title: String,
+        logical_date: String,
+        timestamp_ms: i64,
+        raw_text: String,
+        cleaned_char_count: i64,
+        normalized_hash: String,
+    }
+
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows_vec: Vec<RowInfo> = Vec::new();
+    let mut collect_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+        rows_vec.push(RowInfo {
+            uid: r.get(0)?,
+            session_uid: r.get(1)?,
+            work_title: r.get(2)?,
+            logical_date: r.get(3)?,
+            timestamp_ms: r.get(4)?,
+            raw_text: r.get(5)?,
+            cleaned_char_count: r.get(6)?,
+            normalized_hash: r.get(7)?,
+        });
+        Ok(())
+    };
+    if let Some(wid) = work_filter_id {
+        let rows = stmt.query_map(params![wid], &mut collect_row)?;
+        for r in rows {
+            r?;
+        }
+    } else {
+        let rows = stmt.query_map([], &mut collect_row)?;
+        for r in rows {
+            r?;
+        }
+    }
+
+    let mut matching_uids: Vec<String> = Vec::new();
+    let mut samples: Vec<SentenceCleanupSample> = Vec::new();
+    let mut affected_sessions: HashSet<String> = HashSet::new();
+    let mut total_chars_removed = 0i64;
+
+    let mut seen_hashes: HashSet<String> = HashSet::new();
+    let mut prev_in_session: Option<(String, String, i64)> = None; // (session_uid, hash, ts)
+
+    for row in rows_vec {
+        let eff_hash = if !row.normalized_hash.is_empty() {
+            row.normalized_hash.clone()
+        } else {
+            crate::telemetry::text_cleaner::sentence_normalized_hash(&row.raw_text)
+        };
+
+        let reason: Option<&'static str> = match preset.as_str() {
+            "consecutive_duplicates" => {
+                let is_dup = !eff_hash.is_empty()
+                    && prev_in_session.as_ref().is_some_and(|(s, h, ts)| {
+                        *s == row.session_uid
+                            && *h == eff_hash
+                            && (row.timestamp_ms - *ts).abs() <= window_ms
+                    });
+                prev_in_session = Some((row.session_uid.clone(), eff_hash, row.timestamp_ms));
+                if is_dup {
+                    Some("Consecutive duplicate within window")
+                } else {
+                    None
+                }
+            }
+            "exact_duplicates" => {
+                if !eff_hash.is_empty() && !seen_hashes.insert(eff_hash) {
+                    Some("Duplicate sentence text")
+                } else {
+                    None
+                }
+            }
+            "short_noise" => {
+                if row.cleaned_char_count <= max_chars {
+                    Some("Ultra-short line")
+                } else {
+                    None
+                }
+            }
+            "punctuation_only" => {
+                if row.cleaned_char_count == 0 {
+                    Some("Punctuation / symbols only")
+                } else {
+                    None
+                }
+            }
+            _ => {
+                return Err(DbError::Validation(format!(
+                    "Unknown cleanup preset '{preset}'"
+                )));
+            }
+        };
+
+        if let Some(reason_str) = reason {
+            total_chars_removed += row.cleaned_char_count;
+            affected_sessions.insert(row.session_uid);
+            matching_uids.push(row.uid.clone());
+            if samples.len() < 25 {
+                samples.push(SentenceCleanupSample {
+                    uid: row.uid,
+                    work_title: row.work_title,
+                    logical_date: row.logical_date,
+                    raw_text: row.raw_text,
+                    cleaned_char_count: row.cleaned_char_count,
+                    reason: reason_str.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(SentenceCleanupPreviewResponse {
+        preset,
+        matching_count: matching_uids.len(),
+        total_chars_removed,
+        affected_sessions: affected_sessions.len(),
+        matching_uids,
+        samples,
+    })
+}
+
+pub fn bulk_modify_sentences_conn(
+    conn: &mut Connection,
+    device_id: &str,
+    req: &BulkSentenceActionRequest,
+) -> Result<BulkSentenceActionResult, DbError> {
+    if req.sentence_uids.is_empty() {
+        return Ok(BulkSentenceActionResult {
+            affected_sentences: 0,
+            affected_sessions: 0,
+            invalidated_dates: Vec::new(),
+        });
+    }
+
+    let action = req.action.trim();
+    if action != "delete" && action != "reassign_work" {
+        return Err(DbError::Validation(format!(
+            "Unsupported bulk action '{action}'"
+        )));
+    }
+
+    let target_work: Option<(i64, String, Option<i64>, Option<String>)> =
+        if action == "reassign_work" {
+            let wuid = req
+                .target_work_uid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DbError::Validation("targetWorkUid is required for reassign_work".into())
+                })?;
+            let wid: i64 = conn
+                .query_row("SELECT id FROM works WHERE uid = ?1", params![wuid], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| DbError::NotFound(format!("Target work '{wuid}' not found")))?;
+
+            let (unit_id, unit_uid) = if let Some(ref uuid) = req.target_unit_uid {
+                let u_trimmed = uuid.trim();
+                if u_trimmed.is_empty() {
+                    (None, None)
+                } else {
+                    let uid_id: i64 = conn
+                        .query_row(
+                            "SELECT id FROM units WHERE uid = ?1 AND work_id = ?2",
+                            params![u_trimmed, wid],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .ok_or_else(|| {
+                            DbError::NotFound(format!("Target unit '{u_trimmed}' not found"))
+                        })?;
+                    (Some(uid_id), Some(u_trimmed.to_string()))
+                }
+            } else {
+                (None, None)
+            };
+            Some((wid, wuid.to_string(), unit_id, unit_uid))
+        } else {
+            None
+        };
+
+    let tx = conn.transaction()?;
+    let mut affected_sentences = 0usize;
+    let mut affected_sessions: HashSet<String> = HashSet::new();
+    let mut invalidated_dates: HashSet<String> = HashSet::new();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    for uid in &req.sentence_uids {
+        let info: Option<(String, String)> = tx
+            .query_row(
+                "SELECT session_uid, logical_date FROM reading_events WHERE uid = ?1",
+                params![uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((sess_uid, logical_date)) = info else {
+            continue;
+        };
+
+        if action == "delete" {
+            let deleted = tx.execute("DELETE FROM reading_events WHERE uid = ?1", params![uid])?;
+            if deleted > 0 {
+                affected_sentences += deleted;
+                affected_sessions.insert(sess_uid);
+                invalidated_dates.insert(logical_date);
+            }
+        } else if let Some((wid, _, unit_id, _)) = &target_work {
+            let updated = tx.execute(
+                "UPDATE reading_events SET work_id = ?2, unit_id = ?3 WHERE uid = ?1",
+                params![uid, wid, unit_id],
+            )?;
+            if updated > 0 {
+                affected_sentences += updated;
+                affected_sessions.insert(sess_uid);
+                invalidated_dates.insert(logical_date);
+            }
+        }
+    }
+
+    // Recompute affected event-backed sessions so characters_read & lines_count stay exact.
+    for sess_uid in &affected_sessions {
+        let (chars_sum, lines_cnt): (i64, i64) = tx.query_row(
+            "SELECT COALESCE(SUM(cleaned_char_count), 0), COUNT(*)
+             FROM reading_events WHERE session_uid = ?1",
+            params![sess_uid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if let Some((wid, ref wuid, unit_id, ref uuid)) = target_work {
+            // If all remaining events in this session now belong to the target work, update the session too.
+            let other_works: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM reading_events WHERE session_uid = ?1 AND work_id != ?2",
+                params![sess_uid, wid],
+                |r| r.get(0),
+            )?;
+            if other_works == 0 {
+                tx.execute(
+                    "UPDATE sessions
+                     SET work_id = ?2, work_uid = ?3, unit_id = ?4, unit_uid = ?5,
+                         characters_read = ?6, lines_count = ?7,
+                         updated_at = ?8, updated_by_device_id = ?9
+                     WHERE uid = ?1 AND is_event_backed = 1",
+                    params![
+                        sess_uid,
+                        wid,
+                        wuid,
+                        unit_id,
+                        uuid,
+                        chars_sum,
+                        lines_cnt,
+                        now,
+                        device_id
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE sessions
+                     SET characters_read = ?2, lines_count = ?3,
+                         updated_at = ?4, updated_by_device_id = ?5
+                     WHERE uid = ?1 AND is_event_backed = 1",
+                    params![sess_uid, chars_sum, lines_cnt, now, device_id],
+                )?;
+            }
+        } else {
+            tx.execute(
+                "UPDATE sessions
+                 SET characters_read = ?2, lines_count = ?3,
+                     updated_at = ?4, updated_by_device_id = ?5
+                 WHERE uid = ?1 AND is_event_backed = 1",
+                params![sess_uid, chars_sum, lines_cnt, now, device_id],
+            )?;
+        }
+    }
+
+    let mut dates_vec: Vec<String> = invalidated_dates.into_iter().collect();
+    dates_vec.sort();
+    for d in &dates_vec {
+        invalidate_rollup_date(&tx, d)?;
+    }
+
+    tx.commit()?;
+
+    Ok(BulkSentenceActionResult {
+        affected_sentences,
+        affected_sessions: affected_sessions.len(),
+        invalidated_dates: dates_vec,
+    })
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn tsv_sanitize(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
+pub fn export_sentences(
+    conn: &Connection,
+    req: &SentenceExportRequest,
+) -> Result<SentenceExportResponse, DbError> {
+    let items: Vec<SentenceRecord> = if let Some(ref selected) = req.selected_uids {
+        if selected.is_empty() {
+            Vec::new()
+        } else {
+            let mut out = Vec::new();
+            for uid in selected {
+                if let Ok(ctx) =
+                    get_sentence_context(conn, uid, 1, req.filter.familiarity_min_occurrences)
+                {
+                    out.push(ctx.target);
+                }
+            }
+            out
+        }
+    } else {
+        let mut all_req = req.filter.clone();
+        all_req.limit = Some(500);
+        all_req.offset = Some(0);
+        let mut collected = Vec::new();
+        loop {
+            let page = search_sentences(conn, &all_req)?;
+            let count = page.items.len();
+            collected.extend(page.items);
+            if count < 500 || collected.len() >= 20_000 {
+                break;
+            }
+            all_req.offset = Some(collected.len());
+        }
+        collected
+    };
+
+    let format = req.format.trim().to_ascii_lowercase();
+    let date_stamp = chrono::Utc::now().format("%Y%m%d").to_string();
+
+    let (filename, mime_type, content) = match format.as_str() {
+        "jsonl" => {
+            let mut lines = Vec::with_capacity(items.len());
+            for item in &items {
+                let line = serde_json::to_string(item)
+                    .map_err(|e| DbError::Validation(e.to_string()))?;
+                lines.push(line);
+            }
+            (
+                format!("kyaru-sentences-{date_stamp}.jsonl"),
+                "application/x-ndjson".to_string(),
+                lines.join("\n"),
+            )
+        }
+        "anki_tsv" => {
+            let mut out = String::from("Sentence\tTargetWord\tWorkTitle\tDate\tReadability\n");
+            for item in &items {
+                let target_word = item
+                    .unknown_words
+                    .first()
+                    .map(|w| w.headword.as_str())
+                    .unwrap_or("");
+                out.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\n",
+                    tsv_sanitize(&item.raw_text),
+                    tsv_sanitize(target_word),
+                    tsv_sanitize(&item.work_title),
+                    tsv_sanitize(&item.logical_date),
+                    tsv_sanitize(&item.readability_bucket),
+                ));
+            }
+            (
+                format!("kyaru-anki-sentences-{date_stamp}.tsv"),
+                "text/tab-separated-values".to_string(),
+                out,
+            )
+        }
+        _ => {
+            let mut out = String::from(
+                "uid,logical_date,timestamp_ms,work_title,unit_label,chars,readability,unknown_words,is_mined,anki_note_ids,source,sentence\n",
+            );
+            for item in &items {
+                let notes = item
+                    .anki_note_ids
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(";");
+                out.push_str(&format!(
+                    "{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    csv_escape(&item.uid),
+                    csv_escape(&item.logical_date),
+                    item.timestamp_ms,
+                    csv_escape(&item.work_title),
+                    csv_escape(item.unit_label.as_deref().unwrap_or("")),
+                    item.cleaned_char_count,
+                    csv_escape(&item.readability_bucket),
+                    item.unknown_word_count,
+                    if item.is_mined { "true" } else { "false" },
+                    csv_escape(&notes),
+                    csv_escape(&item.source),
+                    csv_escape(&item.raw_text),
+                ));
+            }
+            (
+                format!("kyaru-sentences-{date_stamp}.csv"),
+                "text/csv;charset=utf-8".to_string(),
+                out,
+            )
+        }
+    };
+
+    Ok(SentenceExportResponse {
+        filename,
+        mime_type,
+        row_count: items.len(),
+        content,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::schema::initialize_or_migrate;
+    use crate::nlp::tokenizer::tokenize_reading_event_conn;
+
+    fn setup_db() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        initialize_or_migrate(&mut conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO works (uid, title, variant, category, subcategory, status, tracking_status, language, description, created_at, updated_at, updated_by_device_id)
+             VALUES ('w1', 'Steins;Gate', '', 'Playing', 'Visual Novel', 'Active', 'Ongoing', 'Japanese', '', 1, 1, 'dev')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (uid, work_id, work_uid, source, category, anchor_date, date_precision, is_event_backed, characters_read, lines_count, updated_at, updated_by_device_id)
+             VALUES ('s1', 1, 'w1', 'live', 'Playing', '2026-12-12', 'day', 1, 30, 3, 1, 'dev')",
+            [],
+        )
+        .unwrap();
+        let lines = [
+            ("ev1", 1000i64, "猫が走る。", 5i64),
+            ("ev2", 2000, "魔法少女が異世界を冒険する。", 13),
+            ("ev3", 3000, "猫が走る。", 5),
+        ];
+        for (uid, ts, txt, chars) in lines {
+            let hash = crate::telemetry::text_cleaner::sentence_normalized_hash(txt);
+            conn.execute(
+                "INSERT INTO reading_events (uid, session_uid, work_id, timestamp_ms, logical_date, raw_text, cleaned_char_count, tokenized, source, normalized_hash)
+                 VALUES (?1, 's1', 1, ?2, '2026-12-12', ?3, ?4, 0, 'live', ?5)",
+                params![uid, ts, txt, chars, hash],
+            )
+            .unwrap();
+            tokenize_reading_event_conn(&mut conn, uid).unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn hybrid_search_and_i1_comprehension_work_end_to_end() {
+        let conn = setup_db();
+
+        // Mark '猫' as known in Anki -> '猫が走る。' has 2 words (猫, 走る) => 1 unknown => i+1!
+        conn.execute("UPDATE words SET in_anki = 1 WHERE headword = '猫'", [])
+            .unwrap();
+
+        // 3+ char query hits FTS5 trigram and respects media category filter
+        let res_fts = search_sentences(
+            &conn,
+            &SentenceSearchRequest {
+                query: Some("異世界 魔法少女".into()),
+                category: Some("Playing".into()),
+                subcategory: Some("Visual Novel".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res_fts.total_count, 1);
+        assert_eq!(res_fts.search_mode, "fts5_trigram");
+        assert_eq!(res_fts.items[0].uid, "ev2");
+        assert_eq!(res_fts.items[0].work_category, "Playing");
+        assert_eq!(res_fts.items[0].work_subcategory, "Visual Novel");
+
+        // Mismatched media category excludes rows
+        let res_other_cat = search_sentences(
+            &conn,
+            &SentenceSearchRequest {
+                query: Some("異世界".into()),
+                category: Some("Reading".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res_other_cat.total_count, 0);
+
+        // 1-char kanji query routes via kanji_occurrences index
+        let res_kanji = search_sentences(
+            &conn,
+            &SentenceSearchRequest {
+                query: Some("猫".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res_kanji.total_count, 2);
+        assert_eq!(res_kanji.search_mode, "kanji_index");
+        assert_eq!(res_kanji.items[0].readability_bucket, "i1");
+
+        // Context query around ev2 returns ev1 before and ev3 after
+        let ctx = get_sentence_context(&conn, "ev2", 2, None).unwrap();
+        assert_eq!(ctx.before.len(), 1);
+        assert_eq!(ctx.before[0].uid, "ev1");
+        assert_eq!(ctx.after.len(), 1);
+        assert_eq!(ctx.after[0].uid, "ev3");
+
+        // Comprehension summary counts two i+1 sentences
+        let comp = get_comprehension_summary(&conn, &ComprehensionQueryRequest::default()).unwrap();
+        assert_eq!(comp.tokenized_sentences, 3);
+        assert_eq!(comp.i1_count, 2);
+        assert_eq!(comp.by_work.len(), 1);
+    }
+
+    #[test]
+    fn cleanup_preview_and_bulk_delete_recalculate_session_totals() {
+        let mut conn = setup_db();
+        let preview = preview_sentence_cleanup(
+            &conn,
+            &SentenceCleanupPreviewRequest {
+                preset: "exact_duplicates".into(),
+                work_uid: None,
+                max_chars: None,
+                window_seconds: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(preview.matching_count, 1);
+        assert_eq!(preview.matching_uids, vec!["ev3".to_string()]);
+
+        let res = bulk_modify_sentences_conn(
+            &mut conn,
+            "dev",
+            &BulkSentenceActionRequest {
+                action: "delete".into(),
+                sentence_uids: preview.matching_uids,
+                target_work_uid: None,
+                target_unit_uid: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.affected_sentences, 1);
+
+        let lines_left: i64 = conn
+            .query_row("SELECT lines_count FROM sessions WHERE uid = 's1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(lines_left, 2);
+
+        // Tombstone recorded automatically via SQLite AFTER DELETE trigger
+        let tomb: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_tombstones WHERE entity_kind = 'reading_event' AND entity_uid = 'ev3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tomb, 1);
+    }
+}

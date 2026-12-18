@@ -152,7 +152,7 @@ export function LibraryView({
   const rowVirtualizer = useVirtualizer({
     count: rowCount,
     getScrollElement: () => scrollParentRef.current,
-    estimateSize: () => (viewMode === "list" ? 80 : 210),
+    estimateSize: () => (viewMode === "list" ? 96 : 244),
     overscan: 6,
   });
 
@@ -503,6 +503,9 @@ export function LibraryView({
               {rowVirtualizer.getVirtualItems().map((virtualRow) => {
                 if (viewMode === "list") {
                   const work = displayedWorks[virtualRow.index];
+                  const resolvedTags = work.tagUids
+                    .map((tUid) => tagsByUid.get(tUid))
+                    .filter((t): t is Tag => Boolean(t));
                   return (
                     <div
                       key={work.uid}
@@ -541,15 +544,33 @@ export function LibraryView({
                               </span>
                             )}
                           </div>
-                          <div className="mt-0.5 flex items-center gap-2 text-xs text-[var(--text-muted)]">
-                            <span>{work.category}</span>
-                            <span>•</span>
-                            <span>{work.subcategory}</span>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
+                            <span className="font-medium text-[var(--m3-primary)]">
+                              {work.category}
+                            </span>
+                            {work.subcategory && (
+                              <>
+                                <span>•</span>
+                                <span>{work.subcategory}</span>
+                              </>
+                            )}
                             <span>•</span>
                             <span>{work.trackingStatus}</span>
                           </div>
+                          {resolvedTags.length > 0 && (
+                            <div className="mt-1.5 inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-2 py-0.5">
+                              {resolvedTags.map((t) => (
+                                <span
+                                  key={t.uid}
+                                  className="rounded bg-[var(--m3-surface-high)] px-1.5 py-0.5 text-[10px] text-[var(--m3-on-surface-variant)]"
+                                >
+                                  {t.name}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
-                        <div className="text-right text-xs text-[var(--text-secondary)]">
+                        <div className="shrink-0 text-right text-xs text-[var(--text-secondary)]">
                           <div>
                             {work.completedUnitCount}/{work.unitCount || work.unitCountTarget} units
                           </div>
@@ -578,78 +599,85 @@ export function LibraryView({
                     }}
                     className="grid gap-3 pb-3"
                   >
-                    {rowWorks.map((work) => (
-                      <button
-                        key={work.uid}
-                        type="button"
-                        onClick={() => {
-                          setLatestEditedDetail(null);
-                          setSelectedWorkUid(work.uid);
-                        }}
-                        className="m3-card-28 m3-interactive-card flex h-full flex-col justify-between p-4 text-left cursor-pointer"
-                      >
-                        <div className="flex items-start gap-3">
-                          <CoverImage
-                            services={services}
-                            sha256={work.coverBlobSha256}
-                            title={work.title}
-                            className="h-20 w-14"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-start justify-between gap-2">
-                              <h3 className="line-clamp-2 text-sm font-semibold text-[var(--text-primary)]">
-                                {work.title}
-                              </h3>
-                              {work.variant && (
-                                <span className="shrink-0 rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-                                  {work.variant}
-                                </span>
-                              )}
-                            </div>
-                            <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
-                              <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 font-medium text-[var(--accent)]">
-                                {work.category}
-                              </span>
-                              {work.subcategory && (
-                                <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[var(--text-secondary)]">
-                                  {work.subcategory}
-                                </span>
-                              )}
-                              <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[var(--text-secondary)]">
-                                {work.trackingStatus}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="space-y-2">
-                          {work.tagUids.length > 0 && (
-                            <div className="flex max-h-6 flex-wrap gap-1 overflow-hidden">
-                              {work.tagUids.slice(0, 3).map((tUid) => {
-                                const t = tagsByUid.get(tUid);
-                                if (!t) return null;
-                                return (
-                                  <span
-                                    key={tUid}
-                                    className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]"
-                                  >
-                                    {t.name}
+                    {rowWorks.map((work) => {
+                      const resolvedTags = work.tagUids
+                        .map((tUid) => tagsByUid.get(tUid))
+                        .filter((t): t is Tag => Boolean(t));
+                      return (
+                        <button
+                          key={work.uid}
+                          type="button"
+                          onClick={() => {
+                            setLatestEditedDetail(null);
+                            setSelectedWorkUid(work.uid);
+                          }}
+                          className="m3-card-28 m3-interactive-card flex h-full flex-col justify-between gap-2.5 p-4 text-left cursor-pointer"
+                        >
+                          <div className="flex items-start gap-3">
+                            <CoverImage
+                              services={services}
+                              sha256={work.coverBlobSha256}
+                              title={work.title}
+                              className="h-20 w-14 shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-start justify-between gap-2">
+                                <h3 className="line-clamp-2 text-sm font-semibold text-[var(--text-primary)]">
+                                  {work.title}
+                                </h3>
+                                {work.variant && (
+                                  <span className="shrink-0 rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                                    {work.variant}
                                   </span>
-                                );
-                              })}
+                                )}
+                              </div>
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                                <span className="font-medium text-[var(--m3-primary)]">
+                                  {work.category}
+                                </span>
+                                {work.subcategory && (
+                                  <>
+                                    <span className="text-[var(--text-muted)]">·</span>
+                                    <span>{work.subcategory}</span>
+                                  </>
+                                )}
+                                <span className="text-[var(--text-muted)]">·</span>
+                                <span>{work.trackingStatus}</span>
+                              </div>
                             </div>
-                          )}
-                          <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-xs text-[var(--text-secondary)]">
-                            <span>
-                              {work.completedUnitCount}/{work.unitCount || work.unitCountTarget} units
-                            </span>
-                            <span className="tabular-nums text-[var(--text-muted)]">
-                              {(work.totalUnitChars || work.characterCountTarget).toLocaleString()} chars
-                            </span>
                           </div>
-                        </div>
-                      </button>
-                    ))}
+
+                          <div className="space-y-2">
+                            <div className="max-h-[68px] overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5">
+                              {resolvedTags.length > 0 ? (
+                                <div className="flex flex-wrap gap-1">
+                                  {resolvedTags.map((t) => (
+                                    <span
+                                      key={t.uid}
+                                      className="rounded-md bg-[var(--m3-surface-high)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--m3-on-surface-variant)]"
+                                    >
+                                      {t.name}
+                                    </span>
+                                  ))}
+                                </div>
+                              ) : (
+                                <span className="text-[10px] text-[var(--text-muted)]">
+                                  No tags
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-xs text-[var(--text-secondary)]">
+                              <span>
+                                {work.completedUnitCount}/{work.unitCount || work.unitCountTarget} units
+                              </span>
+                              <span className="tabular-nums text-[var(--text-muted)]">
+                                {(work.totalUnitChars || work.characterCountTarget).toLocaleString()} chars
+                              </span>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 );
               })}

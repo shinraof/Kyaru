@@ -90,7 +90,7 @@ export function RecentSessionsCard({
                     {s.category} · {s.subcategory} · {s.source}
                   </span>
                   {s.workCategory !== s.category && (
-                    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-400">
+                    <span className="rounded-full bg-[var(--m3-warning)]/15 px-2 py-0.5 text-[10px] font-medium text-[var(--m3-warning)]">
                       Override ({s.workCategory} → {s.category})
                     </span>
                   )}

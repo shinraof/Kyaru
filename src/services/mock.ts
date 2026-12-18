@@ -9,6 +9,10 @@ import type {
   AnkiSyncResult,
   AppServices,
   ApplyMetadataImportInput,
+  BulkSentenceActionRequest,
+  BulkSentenceActionResult,
+  ComprehensionQueryRequest,
+  ComprehensionSummary,
   CreateTagInput,
   CreateWorkInput,
   DailyLookupDensityPoint,
@@ -19,6 +23,9 @@ import type {
   DashboardSnapshot,
   GoalInput,
   GoalWithProgress,
+  GsmImportApplyRequest,
+  GsmImportPreview,
+  GsmImportResult,
   HeatmapCell,
   HourlyRhythmBin,
   KanjiDetailResponse,
@@ -34,6 +41,15 @@ import type {
   NlpBackfillResult,
   NoveltyBucketPoint,
   RangeBucketSeriesPoint,
+  SentenceCleanupPreviewRequest,
+  SentenceCleanupPreviewResponse,
+  SentenceContextResponse,
+  SentenceExportRequest,
+  SentenceExportResponse,
+  SentenceReadabilityBucket,
+  SentenceRecord,
+  SentenceSearchRequest,
+  SentenceSearchResponse,
   SessionSummary,
   StreakSummary,
   SystemThemePalette,
@@ -312,7 +328,7 @@ export function createMockServices(): AppServices {
         title: "ペルソナ5 ザ・ロイヤル",
         variant: "",
         category: "Playing",
-        subcategory: "JRPG",
+        subcategory: "Game",
         status: "Active",
         trackingStatus: "Ongoing",
         language: "Japanese",
@@ -1019,6 +1035,453 @@ export function createMockServices(): AppServices {
     { character: "瞑", frequency: 6, zipfIntensity: 0.18, ankiMaturity: "none", linkedWordsCount: 1, jlptLevel: null, joyoGrade: null },
     { character: "儚", frequency: 4, zipfIntensity: 0.14, ankiMaturity: "none", linkedWordsCount: 1, jlptLevel: null, joyoGrade: null },
   ];
+
+  const classifyBucket = (
+    tokenized: boolean,
+    unknownCount: number,
+  ): SentenceReadabilityBucket => {
+    if (!tokenized) return "untokenized";
+    if (unknownCount <= 0) return "i0";
+    if (unknownCount === 1) return "i1";
+    if (unknownCount <= 3) return "i2_3";
+    return "i4_plus";
+  };
+
+  let mockSentences: SentenceRecord[] = [
+    {
+      uid: "sent-bk-1",
+      sessionUid: "sess-today-bk",
+      workUid: "work-bookworm",
+      workTitle: "本好きの下剋上",
+      unitUid: "unit-bk-1",
+      unitLabel: "#1",
+      timestampMs: nowMs - 3_900_000,
+      logicalDate: today,
+      rawText: "本を読むためには、まず紙を手に入れなければならない。",
+      cleanedCharCount: 23,
+      source: "live",
+      tokenized: true,
+      uniqueWordCount: 7,
+      knownWordCount: 7,
+      unknownWordCount: 0,
+      readabilityBucket: "i0",
+      isMined: false,
+      ankiNoteIds: [],
+      unknownWords: [],
+    },
+    {
+      uid: "sent-bk-2",
+      sessionUid: "sess-today-bk",
+      workUid: "work-bookworm",
+      workTitle: "本好きの下剋上",
+      unitUid: "unit-bk-1",
+      unitLabel: "#1",
+      timestampMs: nowMs - 3_860_000,
+      logicalDate: today,
+      rawText: "羊皮紙はとても高価なので、粘土板で代用することにした。",
+      cleanedCharCount: 24,
+      source: "live",
+      tokenized: true,
+      uniqueWordCount: 7,
+      knownWordCount: 6,
+      unknownWordCount: 1,
+      readabilityBucket: "i1",
+      isMined: true,
+      ankiNoteIds: [1734011200001],
+      unknownWords: [
+        { headword: "羊皮紙", reading: "ようひし", pos: "名詞", lookupCount: 8, occurrenceCount: 27 },
+      ],
+    },
+    {
+      uid: "sent-bk-3",
+      sessionUid: "sess-today-bk",
+      workUid: "work-bookworm",
+      workTitle: "本好きの下剋上",
+      unitUid: "unit-bk-1",
+      unitLabel: "#1",
+      timestampMs: nowMs - 3_820_000,
+      logicalDate: today,
+      rawText: "身食いの熱は体内の魔力が暴走することで引き起こされる。",
+      cleanedCharCount: 25,
+      source: "live",
+      tokenized: true,
+      uniqueWordCount: 8,
+      knownWordCount: 7,
+      unknownWordCount: 1,
+      readabilityBucket: "i1",
+      isMined: false,
+      ankiNoteIds: [],
+      unknownWords: [
+        { headword: "魔力", reading: "まりょく", pos: "名詞", lookupCount: 5, occurrenceCount: 64 },
+      ],
+    },
+    {
+      uid: "sent-bk-4",
+      sessionUid: "sess-today-bk",
+      workUid: "work-bookworm",
+      workTitle: "本好きの下剋上",
+      unitUid: "unit-bk-1",
+      unitLabel: "#1",
+      timestampMs: nowMs - 3_780_000,
+      logicalDate: today,
+      rawText: "貴族街の図書館には数えきれないほどの蔵書が並んでいるらしい。",
+      cleanedCharCount: 28,
+      source: "live",
+      tokenized: true,
+      uniqueWordCount: 9,
+      knownWordCount: 7,
+      unknownWordCount: 2,
+      readabilityBucket: "i2_3",
+      isMined: false,
+      ankiNoteIds: [],
+      unknownWords: [
+        { headword: "貴族街", reading: "きぞくがい", pos: "名詞", lookupCount: 2, occurrenceCount: 8 },
+        { headword: "蔵書", reading: "ぞうしょ", pos: "名詞", lookupCount: 2, occurrenceCount: 5 },
+      ],
+    },
+    {
+      uid: "sent-bk-5",
+      sessionUid: "sess-today-bk",
+      workUid: "work-bookworm",
+      workTitle: "本好きの下剋上",
+      unitUid: "unit-bk-1",
+      unitLabel: "#1",
+      timestampMs: nowMs - 3_740_000,
+      logicalDate: today,
+      rawText: "主従の契りを交わした者は裏切ることを許されない。",
+      cleanedCharCount: 22,
+      source: "live",
+      tokenized: true,
+      uniqueWordCount: 7,
+      knownWordCount: 6,
+      unknownWordCount: 1,
+      readabilityBucket: "i1",
+      isMined: true,
+      ankiNoteIds: [1734011200008],
+      unknownWords: [
+        { headword: "契り", reading: "ちぎり", pos: "名詞", lookupCount: 6, occurrenceCount: 11 },
+      ],
+    },
+    {
+      uid: "sent-fr-1",
+      sessionUid: "sess-today-fr",
+      workUid: "work-frieren",
+      workTitle: "葬送のフリーレン",
+      unitUid: "unit-fr-1",
+      unitLabel: "#1",
+      timestampMs: nowMs - 1_900_000,
+      logicalDate: today,
+      rawText: "たった十年の冒険だったのに、どうしてこんなに覚えているんだろう。",
+      cleanedCharCount: 29,
+      source: "live",
+      tokenized: true,
+      uniqueWordCount: 8,
+      knownWordCount: 8,
+      unknownWordCount: 0,
+      readabilityBucket: "i0",
+      isMined: false,
+      ankiNoteIds: [],
+      unknownWords: [],
+    },
+    {
+      uid: "sent-fr-2",
+      sessionUid: "sess-today-fr",
+      workUid: "work-frieren",
+      workTitle: "葬送のフリーレン",
+      unitUid: "unit-fr-1",
+      unitLabel: "#1",
+      timestampMs: nowMs - 1_860_000,
+      logicalDate: today,
+      rawText: "魔族からは「葬送のフリーレン」と呼ばれ恐れられている。",
+      cleanedCharCount: 23,
+      source: "live",
+      tokenized: true,
+      uniqueWordCount: 7,
+      knownWordCount: 6,
+      unknownWordCount: 1,
+      readabilityBucket: "i1",
+      isMined: true,
+      ankiNoteIds: [1734014800012],
+      unknownWords: [
+        { headword: "葬送", reading: "そうそう", pos: "名詞", lookupCount: 3, occurrenceCount: 15 },
+      ],
+    },
+    {
+      uid: "sent-fr-3",
+      sessionUid: "sess-today-fr",
+      workUid: "work-frieren",
+      workTitle: "葬送のフリーレン",
+      unitUid: "unit-fr-1",
+      unitLabel: "#1",
+      timestampMs: nowMs - 1_820_000,
+      logicalDate: today,
+      rawText: "人間を知るための旅が、ここから静かに始まる。",
+      cleanedCharCount: 20,
+      source: "live",
+      tokenized: true,
+      uniqueWordCount: 7,
+      knownWordCount: 7,
+      unknownWordCount: 0,
+      readabilityBucket: "i0",
+      isMined: false,
+      ankiNoteIds: [],
+      unknownWords: [],
+    },
+    {
+      uid: "sent-sg-1",
+      sessionUid: "sess-h-sg-5",
+      workUid: "work-steinsgate",
+      workTitle: "STEINS;GATE",
+      unitUid: "unit-sg-1",
+      unitLabel: "#Ch.1",
+      timestampMs: nowMs - 86_400_000 * 2 - 40_000,
+      logicalDate: shiftIsoDate(today, -2),
+      rawText: "過去を改変すれば、未来の因果律が書き換わる。",
+      cleanedCharCount: 20,
+      source: "gsm_import",
+      tokenized: true,
+      uniqueWordCount: 7,
+      knownWordCount: 5,
+      unknownWordCount: 2,
+      readabilityBucket: "i2_3",
+      isMined: false,
+      ankiNoteIds: [],
+      unknownWords: [
+        { headword: "改変", reading: "かいへん", pos: "名詞", lookupCount: 2, occurrenceCount: 9 },
+        { headword: "因果律", reading: "いんがりつ", pos: "名詞", lookupCount: 3, occurrenceCount: 6 },
+      ],
+    },
+    {
+      uid: "sent-sg-2",
+      sessionUid: "sess-h-sg-5",
+      workUid: "work-steinsgate",
+      workTitle: "STEINS;GATE",
+      unitUid: "unit-sg-1",
+      unitLabel: "#Ch.1",
+      timestampMs: nowMs - 86_400_000 * 2 - 20_000,
+      logicalDate: shiftIsoDate(today, -2),
+      rawText: "ダイバージェンスメーターの数値が示す世界線の変動。",
+      cleanedCharCount: 24,
+      source: "gsm_import",
+      tokenized: true,
+      uniqueWordCount: 6,
+      knownWordCount: 5,
+      unknownWordCount: 1,
+      readabilityBucket: "i1",
+      isMined: true,
+      ankiNoteIds: [1733920000441],
+      unknownWords: [
+        { headword: "世界線", reading: "せかいせん", pos: "名詞", lookupCount: 4, occurrenceCount: 39 },
+      ],
+    },
+    {
+      uid: "sent-sg-2-dup",
+      sessionUid: "sess-h-sg-5",
+      workUid: "work-steinsgate",
+      workTitle: "STEINS;GATE",
+      unitUid: "unit-sg-1",
+      unitLabel: "#Ch.1",
+      timestampMs: nowMs - 86_400_000 * 2 - 15_000,
+      logicalDate: shiftIsoDate(today, -2),
+      rawText: "ダイバージェンスメーターの数値が示す世界線の変動。",
+      cleanedCharCount: 24,
+      source: "gsm_import",
+      tokenized: true,
+      uniqueWordCount: 6,
+      knownWordCount: 5,
+      unknownWordCount: 1,
+      readabilityBucket: "i1",
+      isMined: false,
+      ankiNoteIds: [],
+      unknownWords: [
+        { headword: "世界線", reading: "せかいせん", pos: "名詞", lookupCount: 4, occurrenceCount: 39 },
+      ],
+    },
+    {
+      uid: "sent-sg-3",
+      sessionUid: "sess-h-sg-5",
+      workUid: "work-steinsgate",
+      workTitle: "STEINS;GATE",
+      unitUid: "unit-sg-1",
+      unitLabel: "#Ch.1",
+      timestampMs: nowMs - 86_400_000 * 2 - 10_000,
+      logicalDate: shiftIsoDate(today, -2),
+      rawText: "……！？",
+      cleanedCharCount: 0,
+      source: "gsm_import",
+      tokenized: true,
+      uniqueWordCount: 0,
+      knownWordCount: 0,
+      unknownWordCount: 0,
+      readabilityBucket: "i0",
+      isMined: false,
+      ankiNoteIds: [],
+      unknownWords: [],
+    },
+    {
+      uid: "sent-sg-4",
+      sessionUid: "sess-h-sg-5",
+      workUid: "work-steinsgate",
+      workTitle: "STEINS;GATE",
+      unitUid: "unit-sg-1",
+      unitLabel: "#Ch.1",
+      timestampMs: nowMs - 86_400_000 * 2,
+      logicalDate: shiftIsoDate(today, -2),
+      rawText: "量子力学的な観測問題と並行世界の収束点が交錯する瞬間を目撃した。",
+      cleanedCharCount: 31,
+      source: "gsm_import",
+      tokenized: true,
+      uniqueWordCount: 10,
+      knownWordCount: 5,
+      unknownWordCount: 5,
+      readabilityBucket: "i4_plus",
+      isMined: false,
+      ankiNoteIds: [],
+      unknownWords: [
+        { headword: "量子力学", reading: "りょうしりきがく", pos: "名詞", lookupCount: 2, occurrenceCount: 4 },
+        { headword: "並行世界", reading: "へいこうせかい", pos: "名詞", lookupCount: 2, occurrenceCount: 7 },
+        { headword: "収束点", reading: "しゅうそくてん", pos: "名詞", lookupCount: 1, occurrenceCount: 3 },
+        { headword: "交錯", reading: "こうさく", pos: "名詞", lookupCount: 1, occurrenceCount: 2 },
+        { headword: "目撃", reading: "もくげき", pos: "名詞", lookupCount: 1, occurrenceCount: 5 },
+      ],
+    },
+    {
+      uid: "sent-yt-1",
+      sessionUid: "sess-h-yt-3",
+      workUid: "work-yotsuba",
+      workTitle: "よつばと!",
+      unitUid: "unit-yt-1",
+      unitLabel: "#1",
+      timestampMs: nowMs - 86_400_000 * 3 - 30_000,
+      logicalDate: shiftIsoDate(today, -3),
+      rawText: "きょうはいつでもたのしい日だ！",
+      cleanedCharCount: 14,
+      source: "live",
+      tokenized: true,
+      uniqueWordCount: 5,
+      knownWordCount: 5,
+      unknownWordCount: 0,
+      readabilityBucket: "i0",
+      isMined: false,
+      ankiNoteIds: [],
+      unknownWords: [],
+    },
+    {
+      uid: "sent-yt-2",
+      sessionUid: "sess-h-yt-3",
+      workUid: "work-yotsuba",
+      workTitle: "よつばと!",
+      unitUid: "unit-yt-1",
+      unitLabel: "#1",
+      timestampMs: nowMs - 86_400_000 * 3,
+      logicalDate: shiftIsoDate(today, -3),
+      rawText: "とーちゃん、ぶらんこに乗ろうよ！",
+      cleanedCharCount: 14,
+      source: "live",
+      tokenized: true,
+      uniqueWordCount: 4,
+      knownWordCount: 4,
+      unknownWordCount: 0,
+      readabilityBucket: "i0",
+      isMined: false,
+      ankiNoteIds: [],
+      unknownWords: [],
+    },
+  ];
+
+  const splitSearchTerms = (q: string): string[] =>
+    q
+      .split(/[\s\u3000]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const inferSearchMode = (
+    q: string,
+  ): "browse" | "fts5_trigram" | "kanji_index" | "substring_word" | "hybrid" => {
+    const terms = splitSearchTerms(q);
+    if (terms.length === 0) return "browse";
+    let usedFts5 = false;
+    let usedKanji = false;
+    let usedSub = false;
+    for (const t of terms) {
+      const len = Array.from(t).length;
+      if (len >= 3) usedFts5 = true;
+      else if (len === 1 && /[\u4e00-\u9fff]/.test(t)) usedKanji = true;
+      else usedSub = true;
+    }
+    if (usedFts5 && !usedKanji && !usedSub) return "fts5_trigram";
+    if (!usedFts5 && usedKanji && !usedSub) return "kanji_index";
+    if (!usedFts5 && !usedKanji && usedSub) return "substring_word";
+    return "hybrid";
+  };
+
+  const enrichSentenceWorkMeta = (s: SentenceRecord): SentenceRecord => {
+    const w = works.get(s.workUid);
+    return {
+      ...s,
+      workCategory: s.workCategory ?? w?.category,
+      workSubcategory: s.workSubcategory ?? w?.subcategory,
+    };
+  };
+
+  const filterMockSentences = (req?: SentenceSearchRequest): SentenceRecord[] => {
+    const terms = splitSearchTerms(req?.query?.trim() ?? "");
+    const kch = req?.kanjiChar?.trim() ?? "";
+    const wh = req?.wordHeadword?.trim() ?? "";
+    const fam = req?.familiarityMinOccurrences ?? 0;
+    const cat = req?.category && req.category !== "all" ? req.category : null;
+    const sub = req?.subcategory && req.subcategory !== "all" ? req.subcategory.trim().toLowerCase() : null;
+    const src = req?.source && req.source !== "all" ? req.source : null;
+
+    return mockSentences
+      .map(enrichSentenceWorkMeta)
+      .map((s) => {
+        if (fam > 0 && s.tokenized) {
+          const remainingUnknown = s.unknownWords.filter(
+            (w) => !(w.occurrenceCount >= fam && w.lookupCount === 0),
+          );
+          const unk = remainingUnknown.length;
+          return {
+            ...s,
+            unknownWordCount: unk,
+            knownWordCount: Math.max(0, s.uniqueWordCount - unk),
+            readabilityBucket: classifyBucket(true, unk),
+            unknownWords: remainingUnknown,
+          };
+        }
+        return s;
+      })
+      .filter((s) => {
+        if (cat && s.workCategory !== cat) return false;
+        if (sub && (s.workSubcategory ?? "").toLowerCase() !== sub) return false;
+        if (req?.workUid && s.workUid !== req.workUid) return false;
+        if (req?.unitUid && s.unitUid !== req.unitUid) return false;
+        if (src && s.source !== src) return false;
+        if (req?.dateFrom && s.logicalDate < req.dateFrom) return false;
+        if (req?.dateTo && s.logicalDate > req.dateTo) return false;
+        if (req?.minedFilter === "mined" && !s.isMined) return false;
+        if (req?.minedFilter === "unmined" && s.isMined) return false;
+        if (
+          req?.readabilityBucket &&
+          req.readabilityBucket !== "all" &&
+          s.readabilityBucket !== req.readabilityBucket
+        ) {
+          return false;
+        }
+        for (const term of terms) {
+          const hitText = s.rawText.includes(term);
+          const hitWord = s.unknownWords.some(
+            (w) => w.headword.includes(term) || w.reading.includes(term),
+          );
+          if (!hitText && !hitWord) return false;
+        }
+        if (kch && !s.rawText.includes(kch)) return false;
+        if (wh && !s.rawText.includes(wh) && !s.unknownWords.some((w) => w.headword === wh)) {
+          return false;
+        }
+        return true;
+      });
+  };
 
   return {
     async getLibrarySnapshot(req?: LibrarySnapshotRequest): Promise<LibrarySnapshot> {
@@ -1931,6 +2394,431 @@ export function createMockServices(): AppServices {
         surface: null,
         onSurface: null,
         error: null,
+      };
+    },
+
+    async searchSentences(
+      req?: SentenceSearchRequest,
+    ): Promise<SentenceSearchResponse> {
+      const matched = filterMockSentences(req);
+      const sortBy = req?.sortBy ?? "newest";
+      const sorted = [...matched].sort((a, b) => {
+        switch (sortBy) {
+          case "oldest":
+            return a.timestampMs - b.timestampMs;
+          case "easiest":
+            return a.unknownWordCount - b.unknownWordCount || b.timestampMs - a.timestampMs;
+          case "i1_first": {
+            const rank = (s: SentenceRecord) =>
+              !s.tokenized ? 3 : s.unknownWordCount === 1 ? 0 : s.unknownWordCount === 0 ? 1 : 2;
+            return (
+              rank(a) - rank(b) ||
+              a.unknownWordCount - b.unknownWordCount ||
+              b.timestampMs - a.timestampMs
+            );
+          }
+          case "longest":
+            return b.cleanedCharCount - a.cleanedCharCount;
+          default:
+            return b.timestampMs - a.timestampMs;
+        }
+      });
+
+      const offset = req?.offset ?? 0;
+      const limit = req?.limit ?? 100;
+      return {
+        totalCount: sorted.length,
+        totalChars: sorted.reduce((acc, s) => acc + s.cleanedCharCount, 0),
+        minedCount: sorted.filter((s) => s.isMined).length,
+        i1Count: sorted.filter((s) => s.readabilityBucket === "i1").length,
+        searchMode: inferSearchMode(req?.query?.trim() ?? ""),
+        items: sorted.slice(offset, offset + limit),
+      };
+    },
+
+    async getSentenceContext(
+      uid: string,
+      radius = 2,
+    ): Promise<SentenceContextResponse> {
+      const target = mockSentences.find((s) => s.uid === uid);
+      if (!target) {
+        throw new Error(`Sentence not found: ${uid}`);
+      }
+      const sameSession = mockSentences
+        .filter((s) => s.sessionUid === target.sessionUid)
+        .sort((a, b) => a.timestampMs - b.timestampMs);
+      const idx = sameSession.findIndex((s) => s.uid === uid);
+      const toCtx = (s: SentenceRecord) => ({
+        uid: s.uid,
+        timestampMs: s.timestampMs,
+        logicalDate: s.logicalDate,
+        rawText: s.rawText,
+        cleanedCharCount: s.cleanedCharCount,
+        isMined: s.isMined,
+      });
+      return {
+        target,
+        before: sameSession.slice(Math.max(0, idx - radius), idx).map(toCtx),
+        after: sameSession.slice(idx + 1, idx + 1 + radius).map(toCtx),
+      };
+    },
+
+    async getComprehensionSummary(
+      req?: ComprehensionQueryRequest,
+    ): Promise<ComprehensionSummary> {
+      const rows = filterMockSentences({
+        workUid: req?.workUid,
+        familiarityMinOccurrences: req?.familiarityMinOccurrences,
+      });
+      const tokenized = rows.filter((s) => s.tokenized);
+      const i0 = tokenized.filter((s) => s.readabilityBucket === "i0").length;
+      const i1 = tokenized.filter((s) => s.readabilityBucket === "i1").length;
+      const i23 = tokenized.filter((s) => s.readabilityBucket === "i2_3").length;
+      const i4p = tokenized.filter((s) => s.readabilityBucket === "i4_plus").length;
+      const tokLen = tokenized.length;
+      const pct = (n: number, d: number) => (d > 0 ? (n / d) * 100 : 0);
+
+      const workMap = new Map<string, SentenceRecord[]>();
+      const dayMap = new Map<string, SentenceRecord[]>();
+      for (const s of tokenized) {
+        const wList = workMap.get(s.workUid) ?? [];
+        wList.push(s);
+        workMap.set(s.workUid, wList);
+        const dList = dayMap.get(s.logicalDate) ?? [];
+        dList.push(s);
+        dayMap.set(s.logicalDate, dList);
+      }
+
+      const byWork = Array.from(workMap.entries()).map(([wuid, list]) => {
+        const w = works.get(wuid);
+        const wi0 = list.filter((s) => s.readabilityBucket === "i0").length;
+        const wi1 = list.filter((s) => s.readabilityBucket === "i1").length;
+        const wi23 = list.filter((s) => s.readabilityBucket === "i2_3").length;
+        const wi4p = list.filter((s) => s.readabilityBucket === "i4_plus").length;
+        const avgU = list.reduce((a, s) => a + s.unknownWordCount, 0) / list.length;
+        return {
+          workUid: wuid,
+          workTitle: w?.title ?? list[0].workTitle,
+          subcategory: w?.subcategory ?? "Unknown",
+          tokenizedSentences: list.length,
+          i0Count: wi0,
+          i1Count: wi1,
+          i23Count: wi23,
+          i4PlusCount: wi4p,
+          comprehensiblePct: pct(wi0 + wi1, list.length),
+          avgUnknownWords: avgU,
+        };
+      });
+
+      const dailyTrend = Array.from(dayMap.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([logicalDate, list]) => {
+          const di0 = list.filter((s) => s.readabilityBucket === "i0").length;
+          const di1 = list.filter((s) => s.readabilityBucket === "i1").length;
+          return {
+            logicalDate,
+            tokenizedSentences: list.length,
+            i0Count: di0,
+            i1Count: di1,
+            comprehensiblePct: pct(di0 + di1, list.length),
+          };
+        });
+
+      return {
+        totalSentences: rows.length,
+        tokenizedSentences: tokLen,
+        untokenizedSentences: rows.length - tokLen,
+        i0Count: i0,
+        i1Count: i1,
+        i23Count: i23,
+        i4PlusCount: i4p,
+        i0Pct: pct(i0, tokLen),
+        i1Pct: pct(i1, tokLen),
+        comprehensiblePct: pct(i0 + i1, tokLen),
+        avgUnknownWords:
+          tokLen > 0
+            ? tokenized.reduce((a, s) => a + s.unknownWordCount, 0) / tokLen
+            : 0,
+        byWork,
+        dailyTrend,
+      };
+    },
+
+    async previewSentenceCleanup(
+      req: SentenceCleanupPreviewRequest,
+    ): Promise<SentenceCleanupPreviewResponse> {
+      const scoped = [...mockSentences]
+        .filter((s) => !req.workUid || s.workUid === req.workUid)
+        .sort((a, b) => a.timestampMs - b.timestampMs);
+      const maxChars = req.maxChars ?? 2;
+      const winMs = (req.windowSeconds ?? 60) * 1000;
+      const seen = new Set<string>();
+      let prev: SentenceRecord | null = null;
+      const matching: SentenceRecord[] = [];
+      const reasons = new Map<string, string>();
+
+      for (const s of scoped) {
+        const norm = s.rawText.trim().replace(/\s+/g, " ");
+        let hit: string | null = null;
+        if (req.preset === "consecutive_duplicates") {
+          if (
+            prev &&
+            prev.sessionUid === s.sessionUid &&
+            prev.rawText.trim().replace(/\s+/g, " ") === norm &&
+            Math.abs(s.timestampMs - prev.timestampMs) <= winMs
+          ) {
+            hit = "Consecutive duplicate within window";
+          }
+          prev = s;
+        } else if (req.preset === "exact_duplicates") {
+          if (seen.has(norm)) hit = "Duplicate sentence text";
+          else seen.add(norm);
+        } else if (req.preset === "short_noise") {
+          if (s.cleanedCharCount <= maxChars) hit = "Ultra-short line";
+        } else if (req.preset === "punctuation_only") {
+          if (s.cleanedCharCount === 0) hit = "Punctuation / symbols only";
+        }
+        if (hit) {
+          matching.push(s);
+          reasons.set(s.uid, hit);
+        }
+      }
+
+      return {
+        preset: req.preset,
+        matchingCount: matching.length,
+        totalCharsRemoved: matching.reduce((a, s) => a + s.cleanedCharCount, 0),
+        affectedSessions: new Set(matching.map((s) => s.sessionUid)).size,
+        matchingUids: matching.map((s) => s.uid),
+        samples: matching.slice(0, 25).map((s) => ({
+          uid: s.uid,
+          workTitle: s.workTitle,
+          logicalDate: s.logicalDate,
+          rawText: s.rawText,
+          cleanedCharCount: s.cleanedCharCount,
+          reason: reasons.get(s.uid) ?? "",
+        })),
+      };
+    },
+
+    async bulkModifySentences(
+      req: BulkSentenceActionRequest,
+    ): Promise<BulkSentenceActionResult> {
+      const uidSet = new Set(req.sentenceUids);
+      const affectedSess = new Set<string>();
+      const dates = new Set<string>();
+      let affected = 0;
+
+      if (req.action === "delete") {
+        mockSentences = mockSentences.filter((s) => {
+          if (uidSet.has(s.uid)) {
+            affected += 1;
+            affectedSess.add(s.sessionUid);
+            dates.add(s.logicalDate);
+            return false;
+          }
+          return true;
+        });
+      } else if (req.action === "reassign_work" && req.targetWorkUid) {
+        const target = works.get(req.targetWorkUid);
+        const unit = req.targetUnitUid ? units.get(req.targetUnitUid) ?? null : null;
+        if (target) {
+          mockSentences = mockSentences.map((s) => {
+            if (!uidSet.has(s.uid)) return s;
+            affected += 1;
+            affectedSess.add(s.sessionUid);
+            dates.add(s.logicalDate);
+            return {
+              ...s,
+              workUid: target.uid,
+              workTitle: target.title,
+              unitUid: unit?.uid ?? null,
+              unitLabel: unit ? `#${unit.numberLabel}` : null,
+            };
+          });
+        }
+      }
+
+      return {
+        affectedSentences: affected,
+        affectedSessions: affectedSess.size,
+        invalidatedDates: Array.from(dates).sort(),
+      };
+    },
+
+    async exportSentences(
+      req: SentenceExportRequest,
+    ): Promise<SentenceExportResponse> {
+      const rows =
+        req.selectedUids && req.selectedUids.length > 0
+          ? mockSentences.filter((s) => req.selectedUids!.includes(s.uid))
+          : filterMockSentences(req.filter);
+      const stamp = today.replace(/-/g, "");
+      if (req.format === "jsonl") {
+        return {
+          filename: `kyaru-sentences-${stamp}.jsonl`,
+          mimeType: "application/x-ndjson",
+          rowCount: rows.length,
+          content: rows.map((r) => JSON.stringify(r)).join("\n"),
+        };
+      }
+      if (req.format === "anki_tsv") {
+        const lines = [
+          "Sentence\tTargetWord\tWorkTitle\tDate\tReadability",
+          ...rows.map(
+            (r) =>
+              `${r.rawText.replace(/\t/g, " ")}\t${r.unknownWords[0]?.headword ?? ""}\t${r.workTitle}\t${r.logicalDate}\t${r.readabilityBucket}`,
+          ),
+        ];
+        return {
+          filename: `kyaru-anki-sentences-${stamp}.tsv`,
+          mimeType: "text/tab-separated-values",
+          rowCount: rows.length,
+          content: lines.join("\n"),
+        };
+      }
+      const esc = (v: string) =>
+        /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+      const csvLines = [
+        "uid,logical_date,timestamp_ms,work_title,unit_label,chars,readability,unknown_words,is_mined,anki_note_ids,source,sentence",
+        ...rows.map((r) =>
+          [
+            esc(r.uid),
+            esc(r.logicalDate),
+            r.timestampMs,
+            esc(r.workTitle),
+            esc(r.unitLabel ?? ""),
+            r.cleanedCharCount,
+            r.readabilityBucket,
+            r.unknownWordCount,
+            r.isMined ? "true" : "false",
+            esc(r.ankiNoteIds.join(";")),
+            esc(r.source),
+            esc(r.rawText),
+          ].join(","),
+        ),
+      ];
+      return {
+        filename: `kyaru-sentences-${stamp}.csv`,
+        mimeType: "text/csv;charset=utf-8",
+        rowCount: rows.length,
+        content: csvLines.join("\n"),
+      };
+    },
+
+    async previewGsmImport(): Promise<GsmImportPreview> {
+      return {
+        totalLines: 3,
+        newLines: 3,
+        alreadyImportedLines: 0,
+        minedLines: 1,
+        firstDate: shiftIsoDate(today, -1),
+        lastDate: today,
+        works: [
+          {
+            gameName: "STEINS;GATE",
+            lineCount: 2,
+            alreadyImportedCount: 0,
+            minedLineCount: 1,
+            totalChars: 42,
+            firstDate: shiftIsoDate(today, -1),
+            lastDate: today,
+            matchedWorkUid: "work-steinsgate",
+            matchedWorkTitle: "STEINS;GATE",
+            suggestedCategory: "Playing",
+            suggestedSubcategory: "Visual Novel",
+          },
+          {
+            gameName: "Persona 5 Royal",
+            lineCount: 1,
+            alreadyImportedCount: 0,
+            minedLineCount: 0,
+            totalChars: 18,
+            firstDate: today,
+            lastDate: today,
+            matchedWorkUid: null,
+            matchedWorkTitle: null,
+            suggestedCategory: "Playing",
+            suggestedSubcategory: "Game",
+          },
+        ],
+      };
+    },
+
+    async applyGsmImport(req: GsmImportApplyRequest): Promise<GsmImportResult> {
+      let worksCreated = 0;
+      let sentencesImported = 0;
+      for (const m of req.mappings) {
+        if (m.skip) continue;
+        let wUid = m.targetWorkUid ?? null;
+        let wTitle = m.createTitle || m.gameName;
+        if (!wUid || !works.has(wUid)) {
+          wUid = nextUid("work");
+          works.set(wUid, {
+            uid: wUid,
+            title: wTitle,
+            variant: "",
+            category: m.category ?? "Playing",
+            subcategory: m.subcategory ?? "Game",
+            status: "Active",
+            trackingStatus: "Ongoing",
+            language: "Japanese",
+            description: "",
+            coverBlobSha256: null,
+            characterCountTarget: 0,
+            unitCountTarget: 0,
+            extraData: {},
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            updatedByDeviceId: "mock-device",
+          });
+          workTags.set(wUid, []);
+          worksCreated += 1;
+        } else {
+          wTitle = works.get(wUid)!.title;
+        }
+        const uid = nextUid("sent-gsm");
+        mockSentences.unshift({
+          uid,
+          sessionUid: "sess-gsm-mock",
+          workUid: wUid,
+          workTitle: wTitle,
+          unitUid: null,
+          unitLabel: null,
+          timestampMs: Date.now(),
+          logicalDate: today,
+          rawText:
+            m.gameName === "Persona 5 Royal"
+              ? "怪盗団の予告状が今夜ついに届いた。"
+              : "ラボメン全員でタイムリープマシンの実験を再開した。",
+          cleanedCharCount: 18,
+          source: "gsm_import",
+          tokenized: true,
+          uniqueWordCount: 6,
+          knownWordCount: 5,
+          unknownWordCount: 1,
+          readabilityBucket: "i1",
+          isMined: m.gameName !== "Persona 5 Royal",
+          ankiNoteIds: m.gameName !== "Persona 5 Royal" ? [1734099900001] : [],
+          unknownWords: [
+            {
+              headword: m.gameName === "Persona 5 Royal" ? "予告状" : "実験",
+              reading: m.gameName === "Persona 5 Royal" ? "よこくじょう" : "じっけん",
+              pos: "名詞",
+              lookupCount: 1,
+              occurrenceCount: 2,
+            },
+          ],
+        });
+        sentencesImported += 1;
+      }
+      return {
+        worksCreated,
+        sessionsCreated: sentencesImported > 0 ? 1 : 0,
+        sentencesImported,
+        duplicatesSkipped: 0,
+        miningLinksCreated: sentencesImported > 0 ? 1 : 0,
+        invalidatedDates: sentencesImported > 0 ? [today] : [],
       };
     },
   };

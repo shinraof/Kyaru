@@ -10,7 +10,7 @@ use crate::db::{DbError, DbHandle, DbPriority};
 
 use super::config::{load_telemetry_config, TelemetryConfig};
 use super::speed_engine::{BreakKind, SessionAccumulator};
-use super::text_cleaner::clean_text_for_stats;
+use super::text_cleaner::{clean_text_for_stats, sentence_normalized_hash};
 use super::time::{logical_stats_date_str, parse_tz};
 
 fn now_ms() -> i64 {
@@ -56,6 +56,12 @@ pub struct ReadingEventInput {
     pub timestamp_ms: Option<i64>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
+    pub external_line_id: Option<String>,
+    #[serde(default)]
+    pub anki_note_id: Option<i64>,
+    #[serde(default)]
+    pub dedupe_consecutive: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -339,6 +345,56 @@ impl TelemetryRuntime {
 
                     let (cleaned, char_count) =
                         clean_text_for_stats(&ev.raw_text, cfg.clamp_repetitions, extra_re.as_ref());
+                    let norm_hash = sentence_normalized_hash(&ev.raw_text);
+                    let ext_line_id = ev
+                        .external_line_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let event_source = ev
+                        .source
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("live");
+
+                    // Optional consecutive-duplicate suppression for noisy OCR/texthooker frames.
+                    if ev.dedupe_consecutive.unwrap_or(false) && !norm_hash.is_empty() && ev.event_uid.is_none() {
+                        let recent_same: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM reading_events
+                                    WHERE session_uid = ?1
+                                      AND normalized_hash = ?2
+                                      AND ABS(timestamp_ms - ?3) <= 10000
+                                )",
+                                params![session.session_uid, norm_hash, ts],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(false);
+                        if recent_same {
+                            continue;
+                        }
+                    }
+
+                    // Idempotent deduplication by (source, external_line_id) when supplied.
+                    if let Some(ref ext_id) = ext_line_id {
+                        let exists: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM reading_events
+                                    WHERE source = ?1 AND external_line_id = ?2
+                                )",
+                                params![event_source, ext_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(false);
+                        if exists && ev.event_uid.is_none() {
+                            continue;
+                        }
+                    }
+
                     let revision = ev.revision.max(1);
                     let pages_delta = ev.pages_delta.max(0);
 
@@ -358,8 +414,9 @@ impl TelemetryRuntime {
                         tx.execute(
                             "INSERT INTO reading_events (
                                 uid, session_uid, work_id, unit_id, timestamp_ms, logical_date,
-                                raw_text, cleaned_char_count, pages_delta, media_position_ms, revision, tokenized
-                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                                raw_text, cleaned_char_count, pages_delta, media_position_ms, revision, tokenized,
+                                source, external_line_id, normalized_hash, anki_note_id
+                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                             ON CONFLICT(uid) DO UPDATE SET
                                 timestamp_ms = excluded.timestamp_ms,
                                 logical_date = excluded.logical_date,
@@ -368,6 +425,8 @@ impl TelemetryRuntime {
                                 pages_delta = excluded.pages_delta,
                                 media_position_ms = excluded.media_position_ms,
                                 revision = excluded.revision,
+                                normalized_hash = excluded.normalized_hash,
+                                anki_note_id = COALESCE(excluded.anki_note_id, reading_events.anki_note_id),
                                 tokenized = CASE WHEN reading_events.raw_text = excluded.raw_text THEN reading_events.tokenized ELSE excluded.tokenized END",
                             params![
                                 event_uid,
@@ -382,6 +441,10 @@ impl TelemetryRuntime {
                                 ev.media_position_ms,
                                 revision,
                                 tokenized_flag,
+                                event_source,
+                                ext_line_id,
+                                norm_hash,
+                                ev.anki_note_id,
                             ],
                         )?;
                         session.last_activity_ms = session.last_activity_ms.max(ts);

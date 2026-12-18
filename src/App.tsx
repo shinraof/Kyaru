@@ -10,6 +10,8 @@ import {
   Sun,
   Target,
 } from "lucide-react";
+import { KyaruLogo } from "./components/KyaruLogo";
+import { LogoStudioModal } from "./components/LogoStudioModal";
 import { DashboardView } from "./dashboard/DashboardView";
 import { formatDuration } from "./dashboard/formatters";
 import { QuickLogModal } from "./dashboard/QuickLogModal";
@@ -39,7 +41,7 @@ const TABS: Array<{
 export default function App() {
   const services = useMemo(() => initServices(), []);
   return (
-    <ThemeProvider services={services}>
+    <ThemeProvider>
       <AppShell services={services} />
     </ThemeProvider>
   );
@@ -50,6 +52,7 @@ function AppShell({ services }: { services: AppServices }) {
   const [activeTab, setActiveTab] = useState<AppTab>("collection");
   const [showSettings, setShowSettings] = useState(false);
   const [showQuickLog, setShowQuickLog] = useState(false);
+  const [showLogoStudio, setShowLogoStudio] = useState(false);
   const [quickLogWorks, setQuickLogWorks] = useState<WorkSummary[]>([]);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [externalOpenWorkUid, setExternalOpenWorkUid] = useState<string | null>(null);
@@ -134,14 +137,19 @@ function AppShell({ services }: { services: AppServices }) {
       <aside className="hidden w-[92px] shrink-0 flex-col items-center justify-between bg-[var(--m3-surface-lowest)] py-5 md:flex">
         <div className="flex flex-col items-center gap-5">
           {/* Brand Crest */}
-          <div className="flex flex-col items-center gap-1">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--m3-primary)] text-base font-bold text-[var(--m3-on-primary)] shadow-sm">
-              K
+          <button
+            type="button"
+            onClick={() => setShowLogoStudio(true)}
+            title="Kyaru Vector Logo — Click to inspect & export SVG"
+            className="group flex flex-col items-center gap-1 cursor-pointer"
+          >
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl transition-transform duration-200 group-hover:scale-105 group-active:scale-95">
+              <KyaruLogo badge className="h-12 w-12 drop-shadow-sm" />
             </div>
-            <span className="text-[11px] font-semibold tracking-tight text-[var(--m3-on-surface-variant)]">
+            <span className="text-[11px] font-semibold tracking-tight text-[var(--m3-on-surface-variant)] group-hover:text-[var(--m3-on-surface)]">
               Kyaru
             </span>
-          </div>
+          </button>
 
           {/* Primary FAB */}
           <button
@@ -211,7 +219,11 @@ function AppShell({ services }: { services: AppServices }) {
           <button
             type="button"
             onClick={toggleMode}
-            title={`Switch to ${mode === "dark" ? "light" : "dark"} mode`}
+            title={
+              mode === "dark"
+                ? "Switch to kyaru-light"
+                : "Switch to kyaru-dark"
+            }
             className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--m3-surface-low)] text-[var(--m3-on-surface-variant)] transition hover:bg-[var(--m3-surface-high)] hover:text-[var(--m3-on-surface)] cursor-pointer"
           >
             {mode === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -272,6 +284,14 @@ function AppShell({ services }: { services: AppServices }) {
         {/* Mobile / Narrow Split Floating Bottom Capsule Navigation */}
         <div className="pointer-events-none fixed inset-x-0 bottom-3 z-30 flex items-center justify-center px-3 md:hidden">
           <div className="pointer-events-auto flex items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)]/95 px-2.5 py-1.5 shadow-xl backdrop-blur-md">
+            <button
+              type="button"
+              onClick={() => setShowLogoStudio(true)}
+              title="Kyaru Vector Logo"
+              className="flex h-9 w-9 items-center justify-center rounded-full transition hover:scale-105 cursor-pointer"
+            >
+              <KyaruLogo badge className="h-8 w-8" />
+            </button>
             {TABS.map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
@@ -298,6 +318,18 @@ function AppShell({ services }: { services: AppServices }) {
               className="m3-fab flex h-9 w-9 items-center justify-center cursor-pointer"
             >
               <Plus className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleMode}
+              title={
+                mode === "dark"
+                  ? "Switch to kyaru-light"
+                  : "Switch to kyaru-dark"
+              }
+              className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+            >
+              {mode === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
             <button
               type="button"
@@ -329,6 +361,9 @@ function AppShell({ services }: { services: AppServices }) {
           }}
           onClose={() => setShowQuickLog(false)}
         />
+      )}
+      {showLogoStudio && (
+        <LogoStudioModal onClose={() => setShowLogoStudio(false)} />
       )}
     </div>
   );

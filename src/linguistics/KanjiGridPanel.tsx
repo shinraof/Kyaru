@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Loader2, X } from "lucide-react";
+import { ArrowUpRight, Loader2, X } from "lucide-react";
 import type {
   AppServices,
   KanjiDetailResponse,
@@ -14,6 +14,8 @@ interface KanjiGridPanelProps {
   cells: KanjiGridCell[];
   sortPreset: KanjiSortPreset;
   onSortChange: (sort: KanjiSortPreset) => void;
+  onInspectKanjiSentences?: (character: string) => void;
+  onInspectWordSentences?: (headword: string, reading?: string) => void;
 }
 
 const COLS = 10;
@@ -24,6 +26,8 @@ export function KanjiGridPanel({
   cells,
   sortPreset,
   onSortChange,
+  onInspectKanjiSentences,
+  onInspectWordSentences,
 }: KanjiGridPanelProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const requestSeqRef = useRef(0);
@@ -217,34 +221,73 @@ export function KanjiGridPanel({
 
                 <div className="mt-2 min-h-0 flex-1 space-y-3 overflow-y-auto pr-1 text-xs">
                   <div>
-                    <div className="mb-1 font-medium text-[var(--text-secondary)]">
-                      Top Words
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="font-medium text-[var(--text-secondary)]">Top Words</span>
+                      {onInspectWordSentences && (
+                        <span className="text-[10px] text-[var(--text-muted)]">
+                          Click word for sentences
+                        </span>
+                      )}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
-                      {detail.words.slice(0, 12).map((w) => (
-                        <span
-                          key={`${w.headword}:${w.reading}`}
-                          className={`rounded-md border px-2 py-0.5 ${
-                            w.inAnki
-                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                              : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-primary)]"
-                          }`}
-                        >
-                          {w.headword} ({w.occurrenceCount})
-                        </span>
-                      ))}
+                      {detail.words.slice(0, 12).map((w) =>
+                        onInspectWordSentences ? (
+                          <button
+                            key={`${w.headword}:${w.reading}`}
+                            type="button"
+                            onClick={() => onInspectWordSentences(w.headword, w.reading)}
+                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition-colors cursor-pointer ${
+                              w.inAnki
+                                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+                                : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-primary)] hover:border-[var(--accent)]"
+                            }`}
+                          >
+                            <span>
+                              {w.headword} ({w.occurrenceCount})
+                            </span>
+                          </button>
+                        ) : (
+                          <span
+                            key={`${w.headword}:${w.reading}`}
+                            className={`rounded-md border px-2 py-0.5 ${
+                              w.inAnki
+                                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                                : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-primary)]"
+                            }`}
+                          >
+                            {w.headword} ({w.occurrenceCount})
+                          </span>
+                        ),
+                      )}
                     </div>
                   </div>
 
                   <div>
-                    <div className="mb-1 font-medium text-[var(--text-secondary)]">
-                      Source Sentences
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <span className="font-medium text-[var(--text-secondary)]">
+                        Source Sentences
+                      </span>
+                      {onInspectKanjiSentences && (
+                        <button
+                          type="button"
+                          onClick={() => onInspectKanjiSentences(detail.character)}
+                          className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                        >
+                          View all
+                          <ArrowUpRight className="h-3 w-3" />
+                        </button>
+                      )}
                     </div>
                     <div className="space-y-1.5">
                       {detail.samples.slice(0, 8).map((s, idx) => (
                         <div
                           key={`${s.workUid}-${idx}`}
-                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-2"
+                          onClick={() => onInspectKanjiSentences?.(detail.character)}
+                          className={`rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-2 ${
+                            onInspectKanjiSentences
+                              ? "cursor-pointer transition-colors hover:border-[var(--accent)]/60 hover:bg-[var(--surface-hover)]"
+                              : ""
+                          }`}
                         >
                           <div className="text-[11px] text-[var(--text-muted)]">
                             {s.workTitle} · {s.logicalDate}

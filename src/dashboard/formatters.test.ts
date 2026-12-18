@@ -19,7 +19,7 @@ describe("dashboard formatters", () => {
     expect(formatWorkSpeed("Watching", "Anime", 0, 0, 1.284)).toBe("1.28x study/runtime");
     expect(formatWorkSpeed("Listening", "Podcast", 0, 0, 1.05)).toBe("1.05x study/runtime");
     expect(formatWorkSpeed("Playing", "Visual Novel", 11500, 0, 0)).toBe("11,500 cph");
-    expect(formatWorkSpeed("Playing", "JRPG", 0, 0, 0)).toBe("—");
+    expect(formatWorkSpeed("Playing", "Game", 0, 0, 0)).toBe("—");
   });
 
   it("formats precision dates and shifts ISO dates", () => {

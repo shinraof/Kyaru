@@ -82,6 +82,101 @@ describe("createMockServices", () => {
     expect(kanji.character).toBe("本");
     expect(kanji.words.length).toBeGreaterThan(0);
   });
+
+  it("supports sentence corpus search, context, i+1 comprehension, cleanup, export, and GSM import", async () => {
+    const services = createMockServices();
+
+    const all = await services.searchSentences({});
+    expect(all.totalCount).toBeGreaterThanOrEqual(8);
+    expect(all.items.length).toBe(all.totalCount);
+    expect(all.searchMode).toBe("browse");
+    expect(all.items.every((s) => Boolean(s.workCategory))).toBe(true);
+
+    // Media category & subcategory filters
+    const readingOnly = await services.searchSentences({ category: "Reading" });
+    expect(readingOnly.items.length).toBeGreaterThan(0);
+    expect(readingOnly.items.every((s) => s.workCategory === "Reading")).toBe(true);
+
+    const lnOnly = await services.searchSentences({
+      category: "Reading",
+      subcategory: "Light Novel",
+    });
+    expect(lnOnly.items.length).toBeGreaterThan(0);
+    expect(lnOnly.items.every((s) => s.workSubcategory === "Light Novel")).toBe(true);
+
+    // Multi-term FTS5 + kanji search modes
+    const ftsHit = await services.searchSentences({ query: "羊皮紙 粘土板" });
+    expect(ftsHit.searchMode).toBe("fts5_trigram");
+    expect(ftsHit.totalCount).toBe(1);
+
+    const kanjiHit = await services.searchSentences({ query: "本" });
+    expect(kanjiHit.searchMode).toBe("kanji_index");
+    expect(kanjiHit.totalCount).toBeGreaterThanOrEqual(1);
+
+    // Kanji & i+1 filtering
+    const i1Only = await services.searchSentences({ readabilityBucket: "i1" });
+    expect(i1Only.items.length).toBeGreaterThan(0);
+    expect(i1Only.items.every((s) => s.readabilityBucket === "i1")).toBe(true);
+
+    // Surrounding context inside a multi-line session
+    const target = all.items.find((s) => s.uid === "sent-vn-2") ?? all.items[0];
+    const ctx = await services.getSentenceContext(target.uid, 2);
+    expect(ctx.target.uid).toBe(target.uid);
+    expect(ctx.before.length + ctx.after.length).toBeGreaterThan(0);
+
+    // Comprehension summary responds to familiarity threshold
+    const compStrict = await services.getComprehensionSummary({});
+    expect(compStrict.totalSentences).toBe(all.totalCount);
+    expect(compStrict.byWork.length).toBeGreaterThan(0);
+    expect(compStrict.dailyTrend.length).toBeGreaterThan(0);
+
+    const compRelaxed = await services.getComprehensionSummary({
+      familiarityMinOccurrences: 3,
+    });
+    expect(compRelaxed.comprehensiblePct).toBeGreaterThanOrEqual(compStrict.comprehensiblePct);
+
+    // Cleanup dry-run + bulk delete
+    const dupPreview = await services.previewSentenceCleanup({
+      preset: "consecutive_duplicates",
+      windowSeconds: 60,
+    });
+    expect(dupPreview.matchingCount).toBeGreaterThanOrEqual(1);
+
+    const delRes = await services.bulkModifySentences({
+      action: "delete",
+      sentenceUids: dupPreview.matchingUids,
+    });
+    expect(delRes.affectedSentences).toBe(dupPreview.matchingCount);
+
+    const afterDel = await services.searchSentences({});
+    expect(afterDel.totalCount).toBe(all.totalCount - dupPreview.matchingCount);
+
+    // Export in CSV, JSONL, and Anki TSV
+    const tsv = await services.exportSentences({ format: "anki_tsv" });
+    expect(tsv.rowCount).toBe(afterDel.totalCount);
+    expect(tsv.filename.endsWith(".tsv")).toBe(true);
+    expect(tsv.content.length).toBeGreaterThan(0);
+
+    const jsonl = await services.exportSentences({ format: "jsonl" });
+    expect(jsonl.content.trim().split("\n").length).toBe(afterDel.totalCount);
+
+    // GSM preview & apply
+    const gsmPrev = await services.previewGsmImport({ dbPath: "/tmp/gsm.db" });
+    expect(gsmPrev.works.length).toBeGreaterThan(0);
+    const gsmApplied = await services.applyGsmImport({
+      dbPath: "/tmp/gsm.db",
+      mappings: gsmPrev.works.map((g) => ({
+        gameName: g.gameName,
+        targetWorkUid: g.matchedWorkUid,
+        createTitle: g.matchedWorkUid ? null : g.gameName,
+        category: g.suggestedCategory,
+        subcategory: g.suggestedSubcategory,
+      })),
+    });
+    expect(gsmApplied.sentencesImported).toBeGreaterThan(0);
+    const afterGsm = await services.searchSentences({});
+    expect(afterGsm.totalCount).toBe(afterDel.totalCount + gsmApplied.sentencesImported);
+  });
 });
 
 describe("createAutoWebServices", () => {

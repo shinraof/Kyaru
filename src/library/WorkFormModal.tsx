@@ -28,7 +28,7 @@ const CATEGORIES: Array<{ value: MediaCategory; label: string; presets: string[]
     label: "Reading",
     presets: ["Light Novel", "Novel", "Web Novel", "Manga", "Article"],
   },
-  { value: "Playing", label: "Playing", presets: ["Visual Novel", "JRPG", "Videogame"] },
+  { value: "Playing", label: "Playing", presets: ["Visual Novel", "Game", "Videogame"] },
 ];
 const WORK_STATUSES: WorkStatus[] = ["Active", "Archived"];
 const TRACKING_STATUSES: TrackingStatus[] = [

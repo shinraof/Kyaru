@@ -276,5 +276,59 @@ export function createWebServices(baseUrl = ""): AppServices {
     getSystemThemePalette() {
       return requestJson(api("/theme/system"));
     },
+    searchSentences(req) {
+      return requestJson(api("/sentences/search"), {
+        method: "POST",
+        body: JSON.stringify(req ?? {}),
+      });
+    },
+    getSentenceContext(uid, radius, familiarityMinOccurrences) {
+      const qs = new URLSearchParams();
+      if (radius !== undefined) qs.set("radius", String(radius));
+      if (familiarityMinOccurrences) {
+        qs.set("familiarityMinOccurrences", String(familiarityMinOccurrences));
+      }
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return requestJson(api(`/sentences/${encodeURIComponent(uid)}/context${suffix}`));
+    },
+    getComprehensionSummary(req) {
+      return requestJson(api("/sentences/comprehension"), {
+        method: "POST",
+        body: JSON.stringify(req ?? {}),
+      });
+    },
+    previewSentenceCleanup(req) {
+      return requestJson(api("/sentences/cleanup/preview"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    bulkModifySentences(req) {
+      return requestJson(api("/sentences/bulk"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    exportSentences(req) {
+      return requestJson(api("/sentences/export"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    previewGsmImport(input) {
+      return requestJson(api("/sentences/gsm/preview"), {
+        method: "POST",
+        body: JSON.stringify({
+          dbPath: input.dbPath ?? null,
+          dbBase64: input.dbBase64 ?? null,
+        }),
+      });
+    },
+    applyGsmImport(req) {
+      return requestJson(api("/sentences/gsm/import"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
   };
 }

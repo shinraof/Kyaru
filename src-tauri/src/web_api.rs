@@ -222,6 +222,7 @@ pub fn build_router_with_runtime(
         .route("/api/v1/works/{uid}/tags", put(set_work_tags))
         .route("/api/v1/covers/{sha256}", get(get_cover))
         .route("/api/v1/events/reading", post(ingest_reading))
+        .route("/api/v1/events/reading/batch", post(ingest_reading_batch))
         .route("/api/v1/events/heartbeat", post(ingest_heartbeat))
         .route("/api/v1/events/break", post(ingest_break))
         .route("/api/v1/events/lookup", post(ingest_lookup))
@@ -236,6 +237,9 @@ pub fn build_router_with_runtime(
         .route("/api/v1/telemetry/config", telemetry_config_route)
         .route("/api/v1/linguistics/snapshot", post(get_linguistics_snapshot_handler))
         .route("/api/v1/linguistics/kanji/{character}", get(get_kanji_detail_handler))
+        .route("/api/v1/sentences/search", post(search_sentences_handler))
+        .route("/api/v1/sentences/{uid}/context", get(get_sentence_context_handler))
+        .route("/api/v1/sentences/comprehension", post(get_comprehension_summary_handler))
         .route("/api/v1/anki/config", anki_config_route)
         .route("/api/v1/goals", goals_route)
         .merge(kechimochi_api::router(opts.scope));
@@ -247,6 +251,17 @@ pub fn build_router_with_runtime(
             .route("/api/v1/covers/preview", post(preview_cover))
             .route("/api/v1/nlp/backfill", post(run_nlp_backfill_handler))
             .route("/api/v1/anki/sync", post(sync_anki_mirror_handler))
+            .route("/api/v1/sentences/cleanup/preview", post(preview_sentence_cleanup_handler))
+            .route("/api/v1/sentences/bulk", post(bulk_modify_sentences_handler))
+            .route("/api/v1/sentences/export", post(export_sentences_handler))
+            .route(
+                "/api/v1/sentences/gsm/preview",
+                post(preview_gsm_import_handler).layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+            )
+            .route(
+                "/api/v1/sentences/gsm/import",
+                post(apply_gsm_import_handler).layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+            )
             .route(
                 "/api/v1/goals/{uid}",
                 put(update_goal_handler).delete(delete_goal_handler),
@@ -1013,6 +1028,162 @@ async fn update_telemetry_config_handler(
         },
         config,
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BatchReadingBody {
+    Array(Vec<ReadingEventInput>),
+    Wrapped { events: Vec<ReadingEventInput> },
+}
+
+async fn ingest_reading_batch(
+    State(state): State<AppState>,
+    Json(body): Json<BatchReadingBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let events = match body {
+        BatchReadingBody::Array(v) => v,
+        BatchReadingBody::Wrapped { events } => events,
+    };
+    let snap = state.telemetry.ingest_reading_events(events).await?;
+    Ok(Json(snap))
+}
+
+async fn search_sentences_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::nlp::SentenceSearchRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = state
+        .db
+        .read(move |conn| crate::nlp::search_sentences(conn, &req))
+        .await?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SentenceContextQuery {
+    #[serde(default)]
+    radius: Option<usize>,
+    #[serde(default)]
+    familiarity_min_occurrences: Option<i64>,
+}
+
+async fn get_sentence_context_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Query(q): Query<SentenceContextQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let rad = q.radius.unwrap_or(2);
+    let fam = q.familiarity_min_occurrences;
+    let res = state
+        .db
+        .read(move |conn| crate::nlp::get_sentence_context(conn, &uid, rad, fam))
+        .await?;
+    Ok(Json(res))
+}
+
+async fn get_comprehension_summary_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::nlp::ComprehensionQueryRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = state
+        .db
+        .read(move |conn| crate::nlp::get_comprehension_summary(conn, &req))
+        .await?;
+    Ok(Json(res))
+}
+
+async fn preview_sentence_cleanup_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::nlp::SentenceCleanupPreviewRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = state
+        .db
+        .read(move |conn| crate::nlp::preview_sentence_cleanup(conn, &req))
+        .await?;
+    Ok(Json(res))
+}
+
+async fn bulk_modify_sentences_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::nlp::BulkSentenceActionRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    if req.action.trim() == "delete" && !req.sentence_uids.is_empty() {
+        let db_path = state.db.path().to_path_buf();
+        let ts = chrono::Utc::now().timestamp();
+        let bak_path = db_path.with_file_name(format!("kyaru.pre-cleanup-{ts}.bak"));
+        let _ = std::fs::copy(&db_path, &bak_path);
+    }
+    let device_id = state.db.device_id().to_string();
+    let res = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            crate::nlp::bulk_modify_sentences_conn(conn, &device_id, &req)
+        })
+        .await?;
+    state.telemetry.reset_cache();
+    let db_bg = state.db.clone();
+    tokio::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(Json(res))
+}
+
+async fn export_sentences_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::nlp::SentenceExportRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = state
+        .db
+        .read(move |conn| crate::nlp::export_sentences(conn, &req))
+        .await?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GsmPreviewBody {
+    #[serde(default)]
+    db_path: Option<String>,
+    #[serde(default)]
+    db_base64: Option<String>,
+}
+
+async fn preview_gsm_import_handler(
+    State(state): State<AppState>,
+    Json(body): Json<GsmPreviewBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = state
+        .db
+        .read(move |conn| {
+            crate::nlp::preview_gsm_import(conn, body.db_path.as_deref(), body.db_base64.as_deref())
+        })
+        .await?;
+    Ok(Json(res))
+}
+
+async fn apply_gsm_import_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::nlp::GsmImportApplyRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let (res, to_tokenize) = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            crate::nlp::apply_gsm_import_conn(conn, &device_id, &req)
+        })
+        .await?;
+    if let Some(worker) = state.telemetry.nlp_worker() {
+        for uid in to_tokenize.into_iter().take(2000) {
+            worker.enqueue(uid);
+        }
+    }
+    let db_bg = state.db.clone();
+    tokio::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(Json(res))
 }
 
 #[cfg(test)]

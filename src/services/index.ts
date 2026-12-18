@@ -103,6 +103,20 @@ export function createAutoWebServices(options?: {
     deleteGoal: (uid) => resolveBackend().then((s) => s.deleteGoal(uid)),
     getSystemThemePalette: () =>
       resolveBackend().then((s) => s.getSystemThemePalette()),
+    searchSentences: (req) => resolveBackend().then((s) => s.searchSentences(req)),
+    getSentenceContext: (uid, radius, familiarityMinOccurrences) =>
+      resolveBackend().then((s) =>
+        s.getSentenceContext(uid, radius, familiarityMinOccurrences),
+      ),
+    getComprehensionSummary: (req) =>
+      resolveBackend().then((s) => s.getComprehensionSummary(req)),
+    previewSentenceCleanup: (req) =>
+      resolveBackend().then((s) => s.previewSentenceCleanup(req)),
+    bulkModifySentences: (req) =>
+      resolveBackend().then((s) => s.bulkModifySentences(req)),
+    exportSentences: (req) => resolveBackend().then((s) => s.exportSentences(req)),
+    previewGsmImport: (req) => resolveBackend().then((s) => s.previewGsmImport(req)),
+    applyGsmImport: (req) => resolveBackend().then((s) => s.applyGsmImport(req)),
   };
 }
 

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Loader2, RefreshCw } from "lucide-react";
+import { ArrowUpRight, Loader2, RefreshCw } from "lucide-react";
 import type {
   AnkiRelookupLeech,
   AnkiSyncConfig,
@@ -14,6 +14,7 @@ interface AnkiAnalyticsPanelProps {
   retentionByWork: AnkiWorkRetention[];
   retentionByTag: AnkiTagRetention[];
   onSynced: () => void;
+  onInspectWord?: (headword: string, reading?: string) => void;
 }
 
 export function AnkiAnalyticsPanel({
@@ -22,6 +23,7 @@ export function AnkiAnalyticsPanel({
   retentionByWork,
   retentionByTag,
   onSynced,
+  onInspectWord,
 }: AnkiAnalyticsPanelProps) {
   const [cfg, setCfg] = useState<AnkiSyncConfig | null>(null);
   const [retentionTab, setRetentionTab] = useState<"work" | "tag">("work");
@@ -124,9 +126,22 @@ export function AnkiAnalyticsPanel({
                   </thead>
                   <tbody className="divide-y divide-[var(--border-subtle)]">
                     {relookupLeeches.map((r) => (
-                      <tr key={`${r.headword}:${r.reading}`}>
+                      <tr
+                        key={`${r.headword}:${r.reading}`}
+                        onClick={() => onInspectWord?.(r.headword, r.reading)}
+                        className={
+                          onInspectWord
+                            ? "group cursor-pointer hover:bg-[var(--surface-hover)]"
+                            : undefined
+                        }
+                      >
                         <td className="py-2 pr-3 font-medium text-[var(--text-primary)]">
-                          {r.headword}
+                          <span className="inline-flex items-center gap-1 group-hover:text-[var(--accent)]">
+                            <span>{r.headword}</span>
+                            {onInspectWord && (
+                              <ArrowUpRight className="h-3 w-3 opacity-0 transition-opacity group-hover:opacity-100" />
+                            )}
+                          </span>
                         </td>
                         <td className="py-2 pr-3 text-right tabular-nums text-rose-400">
                           {r.relookupCount}

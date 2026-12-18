@@ -7,25 +7,23 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { AppServices, SystemThemePalette } from "../services/types";
 import {
-  SEED_PRESETS,
+  KYARU_THEMES,
   generateM3Tokens,
-  type SeedPreset,
+  getKyaruThemeTokens,
+  type KyaruThemeId,
   type ThemeMode,
 } from "./colorEngine";
 import { extractSeedFromCoverUrl } from "./coverSeed";
 
-const MODE_STORAGE_KEY = "kyaru-theme";
-const PRESET_STORAGE_KEY = "kyaru-seed-preset";
+const THEME_STORAGE_KEY = "kyaru-theme";
 
 interface ThemeContextValue {
+  themeId: KyaruThemeId;
+  setTheme: (themeId: KyaruThemeId) => void;
   mode: ThemeMode;
   setMode: (mode: ThemeMode) => void;
   toggleMode: () => void;
-  preset: SeedPreset;
-  setPreset: (preset: SeedPreset) => void;
-  systemPalette: SystemThemePalette | null;
   activeSeedHex: string;
   activeCoverUid: string | null;
   activateWorkCover: (workUid: string, coverUrl: string | null) => void;
@@ -34,59 +32,36 @@ interface ThemeContextValue {
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
-export function ThemeProvider({
-  services,
-  children,
-}: {
-  services: AppServices;
-  children: ReactNode;
-}) {
-  const [mode, setModeState] = useState<ThemeMode>(() => {
-    const saved = localStorage.getItem(MODE_STORAGE_KEY);
-    return saved === "light" ? "light" : "dark";
-  });
+function readInitialTheme(): KyaruThemeId {
+  const saved = localStorage.getItem(THEME_STORAGE_KEY);
+  if (saved === "kyaru-light" || saved === "light") {
+    return "kyaru-light";
+  }
+  return "kyaru-dark";
+}
 
-  const [preset, setPresetState] = useState<SeedPreset>(() => {
-    const saved = localStorage.getItem(PRESET_STORAGE_KEY);
-    if (saved === "noctalia" || saved === "indigo" || saved === "sakura" || saved === "matcha") {
-      return saved;
-    }
-    return "noctalia";
-  });
-
-  const [systemPalette, setSystemPalette] = useState<SystemThemePalette | null>(null);
+export function ThemeProvider({ children }: { children: ReactNode }) {
+  const [themeId, setThemeState] = useState<KyaruThemeId>(readInitialTheme);
   const [activeCoverUid, setActiveCoverUid] = useState<string | null>(null);
   const [coverSeedHex, setCoverSeedHex] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    services
-      .getSystemThemePalette()
-      .then((palette) => {
-        if (!active) return;
-        setSystemPalette(palette);
-      })
-      .catch(() => {
-        // Non-fatal fallback to built-in seed presets.
-      });
-    return () => {
-      active = false;
-    };
-  }, [services]);
-
-  const setMode = useCallback((next: ThemeMode) => {
-    setModeState(next);
-    localStorage.setItem(MODE_STORAGE_KEY, next);
+  const setTheme = useCallback((next: KyaruThemeId) => {
+    setThemeState(next);
+    localStorage.setItem(THEME_STORAGE_KEY, next);
   }, []);
+
+  const mode: ThemeMode = KYARU_THEMES[themeId].mode;
+
+  const setMode = useCallback(
+    (nextMode: ThemeMode) => {
+      setTheme(nextMode === "light" ? "kyaru-light" : "kyaru-dark");
+    },
+    [setTheme],
+  );
 
   const toggleMode = useCallback(() => {
-    setMode(mode === "dark" ? "light" : "dark");
-  }, [mode, setMode]);
-
-  const setPreset = useCallback((next: SeedPreset) => {
-    setPresetState(next);
-    localStorage.setItem(PRESET_STORAGE_KEY, next);
-  }, []);
+    setTheme(themeId === "kyaru-dark" ? "kyaru-light" : "kyaru-dark");
+  }, [themeId, setTheme]);
 
   const activateWorkCover = useCallback((workUid: string, coverUrl: string | null) => {
     setActiveCoverUid(workUid);
@@ -110,60 +85,42 @@ export function ThemeProvider({
     setCoverSeedHex(null);
   }, []);
 
-  const baseSeed = useMemo(() => {
-    if (preset === "noctalia") {
-      return {
-        hex: systemPalette?.primary ?? SEED_PRESETS.indigo.hex,
-        secondaryHex: systemPalette?.secondary ?? SEED_PRESETS.indigo.secondaryHex,
-        useSystemSurface: systemPalette?.source === "noctalia",
-      };
-    }
-    const chosen = SEED_PRESETS[preset];
-    return {
-      hex: chosen.hex,
-      secondaryHex: chosen.secondaryHex,
-      useSystemSurface: false,
-    };
-  }, [preset, systemPalette]);
-
-  const activeSeedHex = coverSeedHex ?? baseSeed.hex;
+  const activeSeedHex = coverSeedHex ?? KYARU_THEMES[themeId].seedHex;
 
   useEffect(() => {
-    const tokens = generateM3Tokens({
-      seedHex: activeSeedHex,
-      secondaryHex: coverSeedHex ? null : baseSeed.secondaryHex,
-      mode,
-      systemPalette,
-      useSystemSurface: !coverSeedHex && baseSeed.useSystemSurface,
-    });
+    const tokens = coverSeedHex
+      ? generateM3Tokens({
+          seedHex: coverSeedHex,
+          secondaryHex: null,
+          mode,
+        })
+      : getKyaruThemeTokens(themeId);
 
     const root = document.documentElement;
-    root.dataset.theme = mode;
+    root.dataset.theme = themeId;
     for (const [key, value] of Object.entries(tokens)) {
       root.style.setProperty(key, value);
     }
-  }, [activeSeedHex, baseSeed, coverSeedHex, mode, systemPalette]);
+  }, [coverSeedHex, mode, themeId]);
 
   const value = useMemo<ThemeContextValue>(
     () => ({
+      themeId,
+      setTheme,
       mode,
       setMode,
       toggleMode,
-      preset,
-      setPreset,
-      systemPalette,
       activeSeedHex,
       activeCoverUid,
       activateWorkCover,
       clearWorkCover,
     }),
     [
+      themeId,
+      setTheme,
       mode,
       setMode,
       toggleMode,
-      preset,
-      setPreset,
-      systemPalette,
       activeSeedHex,
       activeCoverUid,
       activateWorkCover,

@@ -450,6 +450,29 @@ export interface AppServices {
   updateGoal(uid: string, input: GoalInput): Promise<GoalWithProgress[]>;
   deleteGoal(uid: string): Promise<void>;
   getSystemThemePalette(): Promise<SystemThemePalette>;
+
+  // Full-Sentence Corpus, Comprehension & GameSentenceMiner Import
+  searchSentences(req?: SentenceSearchRequest): Promise<SentenceSearchResponse>;
+  getSentenceContext(
+    uid: string,
+    radius?: number,
+    familiarityMinOccurrences?: number | null,
+  ): Promise<SentenceContextResponse>;
+  getComprehensionSummary(
+    req?: ComprehensionQueryRequest,
+  ): Promise<ComprehensionSummary>;
+  previewSentenceCleanup(
+    req: SentenceCleanupPreviewRequest,
+  ): Promise<SentenceCleanupPreviewResponse>;
+  bulkModifySentences(
+    req: BulkSentenceActionRequest,
+  ): Promise<BulkSentenceActionResult>;
+  exportSentences(req: SentenceExportRequest): Promise<SentenceExportResponse>;
+  previewGsmImport(input: {
+    dbPath?: string | null;
+    dbBase64?: string | null;
+  }): Promise<GsmImportPreview>;
+  applyGsmImport(req: GsmImportApplyRequest): Promise<GsmImportResult>;
 }
 
 export interface SystemThemePalette {
@@ -664,4 +687,252 @@ export interface GoalWithProgress {
   projectedCompletionDate: string | null;
   daysAheadOrBehind: number | null;
   updatedAt: number;
+}
+
+export type SentenceReadabilityBucket =
+  | "i0"
+  | "i1"
+  | "i2_3"
+  | "i4_plus"
+  | "untokenized";
+
+export type SentenceSortBy =
+  | "newest"
+  | "oldest"
+  | "easiest"
+  | "i1_first"
+  | "longest";
+
+export type SentenceSearchMode =
+  | "browse"
+  | "fts5_trigram"
+  | "kanji_index"
+  | "substring_word"
+  | "hybrid";
+
+export type SentenceSourceFilter = "all" | "live" | "gsm_import" | "manual";
+
+export interface SentenceSearchRequest {
+  query?: string | null;
+  category?: MediaCategory | "all" | null;
+  subcategory?: string | null;
+  workUid?: string | null;
+  unitUid?: string | null;
+  source?: SentenceSourceFilter | null;
+  dateFrom?: string | null;
+  dateTo?: string | null;
+  minedFilter?: "all" | "mined" | "unmined";
+  readabilityBucket?: "all" | SentenceReadabilityBucket;
+  kanjiChar?: string | null;
+  wordHeadword?: string | null;
+  wordReading?: string | null;
+  familiarityMinOccurrences?: number | null;
+  sortBy?: SentenceSortBy;
+  limit?: number;
+  offset?: number;
+}
+
+export interface SentenceWordHint {
+  headword: string;
+  reading: string;
+  pos: string;
+  lookupCount: number;
+  occurrenceCount: number;
+}
+
+export interface SentenceRecord {
+  uid: string;
+  sessionUid: string;
+  workUid: string;
+  workTitle: string;
+  workCategory?: MediaCategory;
+  workSubcategory?: string;
+  unitUid: string | null;
+  unitLabel: string | null;
+  timestampMs: number;
+  logicalDate: string;
+  rawText: string;
+  cleanedCharCount: number;
+  source: string;
+  tokenized: boolean;
+  uniqueWordCount: number;
+  knownWordCount: number;
+  unknownWordCount: number;
+  readabilityBucket: SentenceReadabilityBucket;
+  isMined: boolean;
+  ankiNoteIds: number[];
+  unknownWords: SentenceWordHint[];
+}
+
+export interface SentenceSearchResponse {
+  totalCount: number;
+  totalChars: number;
+  minedCount: number;
+  i1Count: number;
+  searchMode?: SentenceSearchMode;
+  items: SentenceRecord[];
+}
+
+export interface SentenceContextLine {
+  uid: string;
+  timestampMs: number;
+  logicalDate: string;
+  rawText: string;
+  cleanedCharCount: number;
+  isMined: boolean;
+}
+
+export interface SentenceContextResponse {
+  target: SentenceRecord;
+  before: SentenceContextLine[];
+  after: SentenceContextLine[];
+}
+
+export interface ComprehensionQueryRequest {
+  workUid?: string | null;
+  familiarityMinOccurrences?: number | null;
+}
+
+export interface WorkComprehensionRow {
+  workUid: string;
+  workTitle: string;
+  subcategory: string;
+  tokenizedSentences: number;
+  i0Count: number;
+  i1Count: number;
+  i23Count: number;
+  i4PlusCount: number;
+  comprehensiblePct: number;
+  avgUnknownWords: number;
+}
+
+export interface DailyComprehensionPoint {
+  logicalDate: string;
+  tokenizedSentences: number;
+  i0Count: number;
+  i1Count: number;
+  comprehensiblePct: number;
+}
+
+export interface ComprehensionSummary {
+  totalSentences: number;
+  tokenizedSentences: number;
+  untokenizedSentences: number;
+  i0Count: number;
+  i1Count: number;
+  i23Count: number;
+  i4PlusCount: number;
+  i0Pct: number;
+  i1Pct: number;
+  comprehensiblePct: number;
+  avgUnknownWords: number;
+  byWork: WorkComprehensionRow[];
+  dailyTrend: DailyComprehensionPoint[];
+}
+
+export type SentenceCleanupPreset =
+  | "consecutive_duplicates"
+  | "exact_duplicates"
+  | "short_noise"
+  | "punctuation_only";
+
+export interface SentenceCleanupPreviewRequest {
+  preset: SentenceCleanupPreset;
+  workUid?: string | null;
+  maxChars?: number;
+  windowSeconds?: number;
+}
+
+export interface SentenceCleanupSample {
+  uid: string;
+  workTitle: string;
+  logicalDate: string;
+  rawText: string;
+  cleanedCharCount: number;
+  reason: string;
+}
+
+export interface SentenceCleanupPreviewResponse {
+  preset: string;
+  matchingCount: number;
+  totalCharsRemoved: number;
+  affectedSessions: number;
+  matchingUids: string[];
+  samples: SentenceCleanupSample[];
+}
+
+export interface BulkSentenceActionRequest {
+  action: "delete" | "reassign_work";
+  sentenceUids: string[];
+  targetWorkUid?: string | null;
+  targetUnitUid?: string | null;
+}
+
+export interface BulkSentenceActionResult {
+  affectedSentences: number;
+  affectedSessions: number;
+  invalidatedDates: string[];
+}
+
+export type SentenceExportFormat = "csv" | "jsonl" | "anki_tsv";
+
+export interface SentenceExportRequest {
+  filter?: SentenceSearchRequest;
+  selectedUids?: string[] | null;
+  format: SentenceExportFormat;
+}
+
+export interface SentenceExportResponse {
+  filename: string;
+  mimeType: string;
+  rowCount: number;
+  content: string;
+}
+
+export interface GsmWorkCandidate {
+  gameName: string;
+  lineCount: number;
+  alreadyImportedCount: number;
+  minedLineCount: number;
+  totalChars: number;
+  firstDate: string;
+  lastDate: string;
+  matchedWorkUid: string | null;
+  matchedWorkTitle: string | null;
+  suggestedCategory: MediaCategory;
+  suggestedSubcategory: string;
+}
+
+export interface GsmImportPreview {
+  totalLines: number;
+  newLines: number;
+  alreadyImportedLines: number;
+  minedLines: number;
+  firstDate: string | null;
+  lastDate: string | null;
+  works: GsmWorkCandidate[];
+}
+
+export interface GsmWorkMappingInput {
+  gameName: string;
+  targetWorkUid?: string | null;
+  createTitle?: string | null;
+  category?: MediaCategory;
+  subcategory?: string;
+  skip?: boolean;
+}
+
+export interface GsmImportApplyRequest {
+  dbPath?: string | null;
+  dbBase64?: string | null;
+  mappings: GsmWorkMappingInput[];
+}
+
+export interface GsmImportResult {
+  worksCreated: number;
+  sessionsCreated: number;
+  sentencesImported: number;
+  duplicatesSkipped: number;
+  miningLinksCreated: number;
+  invalidatedDates: string[];
 }

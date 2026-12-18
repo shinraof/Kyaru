@@ -416,15 +416,20 @@ export function WorkDetailView({
           )}
 
           {tags.length > 0 && (
-            <div className="mt-4 flex flex-wrap gap-1.5">
-              {tags.map((tag) => (
-                <span
-                  key={tag.uid}
-                  className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-0.5 text-xs text-[var(--text-secondary)]"
-                >
-                  {tag.namespace}:{tag.name}
-                </span>
-              ))}
+            <div className="mt-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] p-3">
+              <div className="mb-2 text-[11px] font-medium text-[var(--m3-on-surface-variant)]">
+                Tags ({tags.length})
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {tags.map((tag) => (
+                  <span
+                    key={tag.uid}
+                    className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-high)] px-2.5 py-0.5 text-xs text-[var(--m3-on-surface-variant)]"
+                  >
+                    {tag.namespace}:{tag.name}
+                  </span>
+                ))}
+              </div>
             </div>
           )}
 

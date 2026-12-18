@@ -2,39 +2,62 @@ import { useCallback, useEffect, useState } from "react";
 import { Cpu, Loader2, RefreshCw } from "lucide-react";
 import type {
   AppServices,
+  ComprehensionSummary,
   KanjiSortPreset,
   LinguisticsSnapshot,
+  SentenceReadabilityBucket,
   WorkSummary,
 } from "../services/types";
 import { AnkiAnalyticsPanel } from "./AnkiAnalyticsPanel";
+import { ComprehensionPanel } from "./ComprehensionPanel";
+import { GsmImportModal } from "./GsmImportModal";
 import { KanjiGridPanel } from "./KanjiGridPanel";
 import { MiningCandidatesPanel } from "./MiningCandidatesPanel";
 import { NoveltyDensityPanel } from "./NoveltyDensityPanel";
+import { SentenceCleanupModal } from "./SentenceCleanupModal";
+import {
+  SentenceContextDrawer,
+  type SentenceDrawerFilter,
+} from "./SentenceContextDrawer";
+import {
+  SentenceCorpusBrowser,
+  type SentenceExplorerDeepLink,
+} from "./SentenceCorpusBrowser";
 
 interface LinguisticsViewProps {
   services: AppServices;
   refreshNonce?: number;
 }
 
-type LinguisticsTab = "all" | "leeches" | "kanji" | "novelty" | "anki";
+type LinguisticsTab = "all" | "sentences" | "leeches" | "kanji" | "novelty" | "anki";
 
 export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewProps) {
   const [snapshot, setSnapshot] = useState<LinguisticsSnapshot | null>(null);
+  const [comprehension, setComprehension] = useState<ComprehensionSummary | null>(null);
+  const [comprehensionLoading, setComprehensionLoading] = useState(true);
   const [works, setWorks] = useState<WorkSummary[]>([]);
   const [subTab, setSubTab] = useState<LinguisticsTab>("all");
   const [workUid, setWorkUid] = useState<string>("");
   const [minLookups, setMinLookups] = useState<number>(1);
   const [kanjiSort, setKanjiSort] = useState<KanjiSortPreset>("frequency");
   const [bucketChars, setBucketChars] = useState<10000 | 25000 | 50000 | 100000>(10000);
+  const [familiarityMinOccurrences, setFamiliarityMinOccurrences] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [backfilling, setBackfilling] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [corpusRefreshTick, setCorpusRefreshTick] = useState(0);
+  const [deepLink, setDeepLink] = useState<SentenceExplorerDeepLink | null>(null);
+  const [drawerFilter, setDrawerFilter] = useState<SentenceDrawerFilter | null>(null);
+  const [showGsmImport, setShowGsmImport] = useState(false);
+  const [showCleanup, setShowCleanup] = useState(false);
+
   const loadAll = useCallback(async () => {
     setError(null);
+    setComprehensionLoading(true);
     try {
-      const [snap, lib] = await Promise.all([
+      const [snap, lib, comp] = await Promise.all([
         services.getLinguisticsSnapshot({
           workUid: workUid || null,
           minLookups,
@@ -42,19 +65,30 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
           noveltyBucketChars: bucketChars,
         }),
         services.getLibrarySnapshot({ includeArchived: true }),
+        services.getComprehensionSummary({
+          workUid: workUid || null,
+          familiarityMinOccurrences,
+        }),
       ]);
       setSnapshot(snap);
       setWorks(lib.works);
+      setComprehension(comp);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
+      setComprehensionLoading(false);
     }
-  }, [services, workUid, minLookups, kanjiSort, bucketChars]);
+  }, [services, workUid, minLookups, kanjiSort, bucketChars, familiarityMinOccurrences]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll, refreshNonce]);
+
+  const handleCorpusChanged = useCallback(() => {
+    setCorpusRefreshTick((t) => t + 1);
+    void loadAll();
+  }, [loadAll]);
 
   const handleBackfill = async () => {
     setBackfilling(true);
@@ -65,6 +99,7 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
       setNotice(
         `Tokenized ${res.processedEvents} reading events (${res.remainingUntokenized} remaining).`,
       );
+      setCorpusRefreshTick((t) => t + 1);
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -72,6 +107,45 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
       setBackfilling(false);
     }
   };
+
+  const handleDrilldownBucket = useCallback(
+    (bucket: SentenceReadabilityBucket, targetWorkUid?: string | null) => {
+      if (targetWorkUid !== undefined) {
+        setWorkUid(targetWorkUid ?? "");
+      }
+      setDeepLink({
+        readabilityBucket: bucket,
+        nonce: Date.now(),
+      });
+      setSubTab("sentences");
+    },
+    [],
+  );
+
+  const handleInspectKanji = useCallback(
+    (character: string) => {
+      setDrawerFilter({
+        title: `Kanji 「${character}」`,
+        subtitle: "Stored immersion sentences containing this kanji",
+        kanjiChar: character,
+        workUid: workUid || null,
+      });
+    },
+    [workUid],
+  );
+
+  const handleInspectWord = useCallback(
+    (headword: string, reading?: string) => {
+      setDrawerFilter({
+        title: reading && reading !== headword ? `${headword} (${reading})` : headword,
+        subtitle: "Stored immersion sentences containing this word",
+        wordHeadword: headword,
+        wordReading: reading,
+        workUid: workUid || null,
+      });
+    },
+    [workUid],
+  );
 
   const selectedWorkCategory =
     works.find((w) => w.uid === workUid)?.category ?? null;
@@ -93,7 +167,7 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
               Vocabulary, Kanji &amp; Anki Intelligence
             </h1>
             <p className="text-xs text-[var(--m3-on-surface-variant)]">
-              Lindera morphological corpus, lookup leeches, kanji Zipf grid &amp; AnkiConnect mirror
+              Full-sentence corpus, i+1 comprehension, lookup leeches, kanji Zipf grid &amp; AnkiConnect mirror
             </p>
           </div>
 
@@ -102,6 +176,7 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
               {(
                 [
                   ["all", "Overview"],
+                  ["sentences", "Sentences"],
                   ["leeches", "Leeches"],
                   ["kanji", "Kanji Grid"],
                   ["novelty", "Novelty"],
@@ -149,7 +224,10 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
 
             <button
               type="button"
-              onClick={() => void loadAll()}
+              onClick={() => {
+                setCorpusRefreshTick((t) => t + 1);
+                void loadAll();
+              }}
               className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 py-1.5 text-xs text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -171,26 +249,63 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
 
         {snapshot && (
           <>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-              <KpiCard label="Unique Words" value={snapshot.totalUniqueWords.toLocaleString()} />
-              <KpiCard label="Unique Kanji" value={snapshot.totalUniqueKanji.toLocaleString()} />
-              <KpiCard label="Words in Anki" value={snapshot.wordsInAnki.toLocaleString()} />
-              <KpiCard label="Total Lookups" value={snapshot.totalLookups.toLocaleString()} />
-              <KpiCard
-                label="Lookup → Mined"
-                value={`${snapshot.lookupToMinedConversionPct.toFixed(1)}%`}
+            {subTab !== "sentences" && (
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                <KpiCard label="Unique Words" value={snapshot.totalUniqueWords.toLocaleString()} />
+                <KpiCard label="Unique Kanji" value={snapshot.totalUniqueKanji.toLocaleString()} />
+                <KpiCard label="Words in Anki" value={snapshot.wordsInAnki.toLocaleString()} />
+                <KpiCard label="Total Lookups" value={snapshot.totalLookups.toLocaleString()} />
+                <KpiCard
+                  label="Lookup → Mined"
+                  value={`${snapshot.lookupToMinedConversionPct.toFixed(1)}%`}
+                />
+                <KpiCard
+                  label="Post-Mine Relookup"
+                  value={`${snapshot.postMiningRelookupRatePct.toFixed(1)}%`}
+                />
+              </div>
+            )}
+
+            {subTab === "all" && (
+              <ComprehensionPanel
+                summary={comprehension}
+                loading={comprehensionLoading}
+                familiarityMinOccurrences={familiarityMinOccurrences}
+                onFamiliarityChange={setFamiliarityMinOccurrences}
+                onDrilldownBucket={handleDrilldownBucket}
               />
-              <KpiCard
-                label="Post-Mine Relookup"
-                value={`${snapshot.postMiningRelookupRatePct.toFixed(1)}%`}
+            )}
+
+            {subTab === "sentences" && (
+              <SentenceCorpusBrowser
+                services={services}
+                works={works}
+                selectedWorkUid={workUid}
+                onSelectWorkUid={setWorkUid}
+                familiarityMinOccurrences={familiarityMinOccurrences}
+                onFamiliarityChange={setFamiliarityMinOccurrences}
+                deepLink={deepLink}
+                refreshTick={corpusRefreshTick}
+                onOpenSentenceContext={(sentence) =>
+                  setDrawerFilter({
+                    title: sentence.workTitle,
+                    subtitle: `${sentence.logicalDate}${sentence.unitLabel ? ` · ${sentence.unitLabel}` : ""}`,
+                    sentenceUid: sentence.uid,
+                    workUid: sentence.workUid,
+                  })
+                }
+                onOpenGsmImport={() => setShowGsmImport(true)}
+                onOpenCleanup={() => setShowCleanup(true)}
+                onCorpusChanged={handleCorpusChanged}
               />
-            </div>
+            )}
 
             {(subTab === "all" || subTab === "leeches") && (
               <MiningCandidatesPanel
                 candidates={snapshot.miningCandidates}
                 minLookups={minLookups}
                 onMinLookupsChange={setMinLookups}
+                onInspectWord={handleInspectWord}
               />
             )}
 
@@ -201,6 +316,8 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
                 cells={snapshot.kanjiGrid}
                 sortPreset={kanjiSort}
                 onSortChange={setKanjiSort}
+                onInspectKanjiSentences={handleInspectKanji}
+                onInspectWordSentences={handleInspectWord}
               />
             )}
 
@@ -220,12 +337,52 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
                 relookupLeeches={snapshot.relookupLeeches}
                 retentionByWork={snapshot.ankiRetentionByWork}
                 retentionByTag={snapshot.ankiRetentionByTag}
-                onSynced={() => void loadAll()}
+                onSynced={handleCorpusChanged}
+                onInspectWord={handleInspectWord}
               />
             )}
           </>
         )}
       </div>
+
+      <SentenceContextDrawer
+        services={services}
+        filter={drawerFilter}
+        familiarityMinOccurrences={familiarityMinOccurrences}
+        onClose={() => setDrawerFilter(null)}
+        onOpenInExplorer={(opts) => {
+          setDrawerFilter(null);
+          setDeepLink({
+            ...opts,
+            nonce: Date.now(),
+          });
+          setSubTab("sentences");
+        }}
+      />
+
+      {showGsmImport && (
+        <GsmImportModal
+          services={services}
+          works={works}
+          onClose={() => setShowGsmImport(false)}
+          onImported={() => {
+            setNotice("Imported GameSentenceMiner history into Kyaru's sentence corpus.");
+            handleCorpusChanged();
+          }}
+        />
+      )}
+
+      {showCleanup && (
+        <SentenceCleanupModal
+          services={services}
+          workUid={workUid || null}
+          onClose={() => setShowCleanup(false)}
+          onCleaned={() => {
+            setNotice("Sentence cleanup completed and statistics were recalculated.");
+            handleCorpusChanged();
+          }}
+        />
+      )}
     </div>
   );
 }

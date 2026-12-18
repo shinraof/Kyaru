@@ -102,6 +102,14 @@ pub fn run() {
             commands::update_goal_cmd,
             commands::delete_goal_cmd,
             commands::get_system_theme_palette_cmd,
+            commands::search_sentences_cmd,
+            commands::get_sentence_context_cmd,
+            commands::get_comprehension_summary_cmd,
+            commands::preview_sentence_cleanup_cmd,
+            commands::bulk_modify_sentences_cmd,
+            commands::export_sentences_cmd,
+            commands::preview_gsm_import_cmd,
+            commands::apply_gsm_import_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kyaru");
