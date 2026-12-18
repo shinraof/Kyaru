@@ -14,8 +14,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-rusqlite = { version = "0.32", features = ["bundled", "functions"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
+rusqlite = { version = "0.32", features = ["bundled", "functions", "backup"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal", "time"] }
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.6", features = ["cors"] }
 serde = { version = "1", features = ["derive"] }
@@ -28,13 +28,18 @@ thiserror = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 url = "2"
 sha2 = "0.10"
+hex = "0.4"
+flate2 = "1"
+csv = "1"
+quick-xml = "0.42"
+tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 futures-util = "0.3"
 base64 = "0.22"
 lindera = { version = "7", features = ["embed-ipadic"] }
 
 [dev-dependencies]
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 proptest = "1"

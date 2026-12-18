@@ -2209,11 +2209,15 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
+ "csv",
+ "flate2",
  "futures-util",
+ "hex",
  "http-body-util",
  "image",
  "lindera",
  "proptest",
+ "quick-xml",
  "regex",
  "reqwest 0.12.28",
  "rusqlite",
@@ -2229,6 +2233,7 @@ dependencies = [
  "tower-http",
  "url",
  "uuid",
+ "zip",
 ]
 
 [[package]]

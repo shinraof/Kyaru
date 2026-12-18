@@ -8,9 +8,10 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::covers::CoverStore;
 use crate::db::DbHandle;
+use crate::sync::SyncController;
 use crate::telemetry::config::TelemetryConfig;
 use crate::telemetry::TelemetryRuntime;
-use crate::web_api::{build_router_with_runtime, ApiScope, WebApiOptions};
+use crate::web_api::{build_router_with_services, ApiScope, WebApiOptions};
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,16 +34,23 @@ pub struct HttpServerController {
     db: DbHandle,
     covers: CoverStore,
     telemetry: TelemetryRuntime,
+    sync: SyncController,
     inner: Arc<Mutex<Option<RunningHandle>>>,
     last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl HttpServerController {
-    pub fn new(db: DbHandle, covers: CoverStore, telemetry: TelemetryRuntime) -> Self {
+    pub fn new(
+        db: DbHandle,
+        covers: CoverStore,
+        telemetry: TelemetryRuntime,
+        sync: SyncController,
+    ) -> Self {
         Self {
             db,
             covers,
             telemetry,
+            sync,
             inner: Arc::new(Mutex::new(None)),
             last_error: Arc::new(Mutex::new(None)),
         }
@@ -144,10 +152,11 @@ impl HttpServerController {
                 HeaderName::from_static("x-kechimochi-api"),
             ]);
 
-        let router = build_router_with_runtime(
+        let router = build_router_with_services(
             self.db.clone(),
             self.covers.clone(),
             self.telemetry.clone(),
+            self.sync.clone(),
             WebApiOptions {
                 allow_lan: cfg.http_api_allow_lan,
                 scope,

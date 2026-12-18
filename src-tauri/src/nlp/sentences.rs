@@ -1506,7 +1506,7 @@ pub fn bulk_modify_sentences_conn(
 
             if moved.len() as i64 >= total_in_sess {
                 tx.execute(
-                    "UPDATE reading_events SET work_id = ?2, unit_id = ?3 WHERE session_uid = ?1",
+                    "UPDATE reading_events SET work_id = ?2, unit_id = ?3, revision = revision + 1 WHERE session_uid = ?1",
                     params![orig_sess_uid, target_wid, unit_id],
                 )?;
                 tx.execute(
@@ -1598,7 +1598,7 @@ pub fn bulk_modify_sentences_conn(
 
                 for (ev_uid, _) in moved {
                     tx.execute(
-                        "UPDATE reading_events SET session_uid = ?2, work_id = ?3, unit_id = ?4 WHERE uid = ?1",
+                        "UPDATE reading_events SET session_uid = ?2, work_id = ?3, unit_id = ?4, revision = revision + 1 WHERE uid = ?1",
                         params![ev_uid, new_sess_uid, target_wid, unit_id],
                     )?;
                     tx.execute(

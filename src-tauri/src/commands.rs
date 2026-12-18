@@ -58,10 +58,16 @@ pub async fn update_work(
     input: UpdateWorkInput,
 ) -> Result<WorkDetail, DbError> {
     let device_id = db.device_id().to_string();
-    db.write(DbPriority::High, move |conn| {
-        library::update_work(conn, &device_id, input)
-    })
-    .await
+    let updated = db
+        .write(DbPriority::High, move |conn| {
+            library::update_work(conn, &device_id, input)
+        })
+        .await?;
+    let db_bg = db.inner().clone();
+    tokio::spawn(async move {
+        let _ = crate::telemetry::rollups::rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -70,10 +76,16 @@ pub async fn apply_metadata_import(
     input: ApplyMetadataImportInput,
 ) -> Result<WorkDetail, DbError> {
     let device_id = db.device_id().to_string();
-    db.write(DbPriority::Normal, move |conn| {
-        library::apply_metadata_import(conn, &device_id, input)
-    })
-    .await
+    let detail = db
+        .write(DbPriority::Normal, move |conn| {
+            library::apply_metadata_import(conn, &device_id, input)
+        })
+        .await?;
+    let db_bg = db.inner().clone();
+    tokio::spawn(async move {
+        let _ = crate::telemetry::rollups::rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -88,6 +100,10 @@ pub async fn delete_work(
     })
     .await?;
     telemetry.notify_work_deleted(&work_uid);
+    let db_bg = db.inner().clone();
+    tokio::spawn(async move {
+        let _ = crate::telemetry::rollups::rebuild_stale_rollups(&db_bg).await;
+    });
     Ok(())
 }
 
@@ -130,7 +146,12 @@ pub async fn delete_tag(db: State<'_, DbHandle>, tag_uid: String) -> Result<(), 
     db.write(DbPriority::High, move |conn| {
         library::delete_tag(conn, &tag_uid)
     })
-    .await
+    .await?;
+    let db_bg = db.inner().clone();
+    tokio::spawn(async move {
+        let _ = crate::telemetry::rollups::rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -143,7 +164,12 @@ pub async fn set_work_tags(
     db.write(DbPriority::High, move |conn| {
         library::set_work_tags(conn, &device_id, &work_uid, &tag_uids)
     })
-    .await
+    .await?;
+    let db_bg = db.inner().clone();
+    tokio::spawn(async move {
+        let _ = crate::telemetry::rollups::rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -559,4 +585,128 @@ pub async fn apply_gsm_import_cmd(
         let _ = rebuild_stale_rollups(&db_bg).await;
     });
     Ok(res)
+}
+
+// ============================================================================
+// Milestone 5: Atomic ZIP Backup, Two-Phase OCC CSV & Multi-Device 3-Way Sync
+// ============================================================================
+
+#[tauri::command]
+pub async fn export_full_backup_cmd(
+    db: State<'_, DbHandle>,
+    covers: State<'_, CoverStore>,
+    sync: State<'_, crate::sync::SyncController>,
+) -> Result<crate::backup::FullBackupExportResponse, String> {
+    crate::backup::export_full_backup(db.inner(), covers.inner(), sync.app_data_dir())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn import_full_backup_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+    zip_base64: String,
+) -> Result<crate::backup::FullBackupRestoreResult, String> {
+    sync.restore_full_backup_base64(&zip_base64)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn export_media_csv_cmd(
+    db: State<'_, DbHandle>,
+) -> Result<crate::csv_import::CsvExportResponse, String> {
+    db.read(crate::csv_import::export_media_csv)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn analyze_media_csv_cmd(
+    db: State<'_, DbHandle>,
+    csv_content: String,
+) -> Result<crate::csv_import::MediaCsvAnalysis, String> {
+    db.read(move |conn| crate::csv_import::analyze_media_csv(conn, &csv_content))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn apply_media_csv_cmd(
+    db: State<'_, DbHandle>,
+    req: crate::csv_import::MediaCsvApplyRequest,
+) -> Result<crate::csv_import::MediaCsvApplyResult, String> {
+    let device_id = db.device_id().to_string();
+    let res = db
+        .write(DbPriority::High, move |conn| {
+            crate::csv_import::apply_media_csv(conn, &device_id, &req)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let db_bg = db.inner().clone();
+    tokio::spawn(async move {
+        let _ = crate::telemetry::rollups::rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn get_sync_status_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+) -> Result<crate::sync::SyncStatus, String> {
+    sync.get_status().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn update_sync_config_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+    config: crate::sync::SyncConfigUpdate,
+) -> Result<crate::sync::SyncStatus, String> {
+    sync.update_config(config).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn test_sync_connection_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+    config: Option<crate::sync::SyncConfigUpdate>,
+) -> Result<crate::sync::SyncConnectionTestResult, String> {
+    sync.test_connection(config).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn run_sync_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+) -> Result<crate::sync::SyncRunResult, String> {
+    sync.run_sync().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_sync_conflicts_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+) -> Result<Vec<crate::sync::SyncConflict>, String> {
+    sync.get_conflicts().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn resolve_sync_conflict_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+    req: crate::sync::SyncConflictResolveRequest,
+) -> Result<crate::sync::SyncRunResult, String> {
+    sync.resolve_conflict(req).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn replace_local_from_remote_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+) -> Result<crate::sync::SyncRunResult, String> {
+    sync.replace_local_from_remote()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn force_publish_local_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+) -> Result<crate::sync::SyncRunResult, String> {
+    sync.force_publish_local().await.map_err(|e| e.to_string())
 }

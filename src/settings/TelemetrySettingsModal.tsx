@@ -1,12 +1,15 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Loader2, Moon, Palette, Server, Sun, X } from "lucide-react";
+import { Archive, Cloud, Loader2, Moon, Palette, Server, SlidersHorizontal, Sun, X } from "lucide-react";
 import type {
   AppServices,
   HttpServerStatus,
+  SyncStatus,
   TelemetryConfig,
 } from "../services/types";
 import { KYARU_THEME_LIST } from "../theme/colorEngine";
 import { useTheme } from "../theme/ThemeContext";
+import { BackupCsvPanel } from "./BackupCsvPanel";
+import { SyncSettingsPanel } from "./SyncSettingsPanel";
 
 interface TelemetrySettingsModalProps {
   services: AppServices;
@@ -14,12 +17,16 @@ interface TelemetrySettingsModalProps {
   onSaved?: () => void;
 }
 
+type SettingsTab = "general" | "sync" | "backup";
+
 export function TelemetrySettingsModal({
   services,
   onClose,
   onSaved,
 }: TelemetrySettingsModalProps) {
   const { themeId, setTheme, systemPalette } = useTheme();
+  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [cfg, setCfg] = useState<TelemetryConfig | null>(null);
   const [rolloverInput, setRolloverInput] = useState("4");
   const [gapInput, setGapInput] = useState("1800");
@@ -54,6 +61,14 @@ export function TelemetrySettingsModal({
         if (!cancelled) {
           setError(err instanceof Error ? err.message : String(err));
         }
+      });
+    void services
+      .getSyncStatus()
+      .then((st) => {
+        if (!cancelled) setSyncStatus(st);
+      })
+      .catch(() => {
+        // Non-fatal on General tab if automation scope disables sync endpoints
       });
     return () => {
       cancelled = true;
@@ -95,14 +110,14 @@ export function TelemetrySettingsModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
-      <div className="animate-pop-spring m3-card-28 flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden bg-[var(--m3-surface-low)] shadow-2xl">
+      <div className="animate-pop-spring m3-card-28 flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden bg-[var(--m3-surface-low)] shadow-2xl">
         <div className="flex items-center justify-between px-6 pt-5 pb-3">
           <div>
             <h2 className="text-lg font-semibold text-[var(--m3-on-surface)]">
-              Settings &amp; Theme
+              Settings, Sync &amp; Backups
             </h2>
             <p className="text-xs text-[var(--m3-on-surface-variant)]">
-              Configure app theme, logical day rollover, adaptive speed math, and HTTP listener.
+              Configure app theme, telemetry rules, multi-device 3-way sync, ZIP backups, and OCC CSV import/export.
             </p>
           </div>
           <button
@@ -115,7 +130,97 @@ export function TelemetrySettingsModal({
           </button>
         </div>
 
-        {!cfg ? (
+        {/* Material 3 Segmented Navigation Tabs */}
+        <div className="flex gap-1.5 border-b border-[var(--border-subtle)] px-6 pb-3">
+          <button
+            type="button"
+            onClick={() => setActiveTab("general")}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+              activeTab === "general"
+                ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                : "text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)]"
+            }`}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            General &amp; Theme
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("sync")}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+              activeTab === "sync"
+                ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                : "text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)]"
+            }`}
+          >
+            <Cloud className="h-3.5 w-3.5" />
+            Multi-Device Sync
+            {syncStatus && syncStatus.pendingConflictsCount > 0 && (
+              <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-black">
+                {syncStatus.pendingConflictsCount}
+              </span>
+            )}
+            {syncStatus && syncStatus.pendingConflictsCount === 0 && syncStatus.dirty && (
+              <span
+                className="h-2 w-2 rounded-full bg-[var(--accent)]"
+                aria-label="Unsynced local changes"
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("backup")}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+              activeTab === "backup"
+                ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                : "text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)]"
+            }`}
+          >
+            <Archive className="h-3.5 w-3.5" />
+            Backups &amp; CSV
+          </button>
+        </div>
+
+        {activeTab === "sync" ? (
+          <div className="flex flex-1 flex-col overflow-hidden">
+            <div className="flex-1 overflow-y-auto p-6">
+              <SyncSettingsPanel
+                services={services}
+                onStatusChange={setSyncStatus}
+                onDataChanged={() => onSaved?.()}
+              />
+            </div>
+            <div className="flex items-center justify-end border-t border-[var(--border-subtle)] px-6 py-3">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-full px-4 py-2 text-xs font-medium text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : activeTab === "backup" ? (
+          <div className="flex flex-1 flex-col overflow-hidden">
+            <div className="flex-1 overflow-y-auto p-6">
+              <BackupCsvPanel
+                services={services}
+                onDataChanged={() => onSaved?.()}
+              />
+            </div>
+            <div className="flex items-center justify-end border-t border-[var(--border-subtle)] px-6 py-3">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-full px-4 py-2 text-xs font-medium text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : !cfg ? (
           <div className="flex items-center justify-center gap-2 p-8 text-xs text-[var(--text-secondary)]">
             <Loader2 className="h-4 w-4 animate-spin" />
             Loading settings...

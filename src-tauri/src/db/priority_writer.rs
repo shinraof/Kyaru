@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -17,6 +17,7 @@ const NORMAL_LANE_CAP: usize = 1024;
 const LOW_LANE_CAP: usize = 4096;
 const READER_POOL_SIZE: usize = 4;
 const STMT_CACHE_CAP: usize = 64;
+const SETTINGS_SYNC_DIRTY: &str = "__sync_dirty";
 
 /// Fairness budgets: guarantee progress for Normal/Low even under continuous High ingress.
 const HIGH_BURST_BUDGET: u32 = 8;
@@ -90,6 +91,7 @@ struct DbInner {
     path: PathBuf,
     device_id: String,
     sync_dirty: AtomicBool,
+    write_generation: AtomicU64,
     closed: AtomicBool,
     queue: Mutex<QueueState>,
     condvar: Condvar,
@@ -264,11 +266,13 @@ impl DbHandle {
 
         initialize_or_migrate(&mut writer_conn)?;
         let device_id = ensure_device_id(&writer_conn)?;
+        let initial_dirty = read_persisted_sync_dirty(&writer_conn);
 
         let inner = Arc::new(DbInner {
             path,
             device_id,
-            sync_dirty: AtomicBool::new(false),
+            sync_dirty: AtomicBool::new(initial_dirty),
+            write_generation: AtomicU64::new(if initial_dirty { 1 } else { 0 }),
             closed: AtomicBool::new(false),
             queue: Mutex::new(QueueState::default()),
             condvar: Condvar::new(),
@@ -336,8 +340,103 @@ impl DbHandle {
         self.inner.sync_dirty.load(AtomicOrdering::Acquire)
     }
 
+    pub fn write_generation(&self) -> u64 {
+        self.inner.write_generation.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn mark_sync_dirty(&self) {
+        self.inner
+            .write_generation
+            .fetch_add(1, AtomicOrdering::AcqRel);
+        self.inner.sync_dirty.store(true, AtomicOrdering::Release);
+    }
+
     pub fn clear_sync_dirty(&self) {
         self.inner.sync_dirty.store(false, AtomicOrdering::Release);
+    }
+
+    pub async fn set_sync_dirty_persisted(&self) -> Result<(), DbError> {
+        let inner_ref = self.inner.clone();
+        self.write_internal(DbPriority::High, move |conn| {
+            inner_ref.sync_dirty.store(true, AtomicOrdering::Release);
+            set_persisted_sync_dirty(conn, true)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn clear_sync_dirty_if_generation(&self, expected_gen: u64) -> Result<bool, DbError> {
+        let inner_ref = self.inner.clone();
+        self.write_internal(DbPriority::High, move |conn| {
+            if inner_ref.write_generation.load(AtomicOrdering::Acquire) == expected_gen {
+                inner_ref.sync_dirty.store(false, AtomicOrdering::Release);
+                set_persisted_sync_dirty(conn, false)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+        .await
+    }
+
+    /// Atomically replaces the live database contents from a validated staged SQLite file
+    /// while preserving this machine's local `device_id`.
+    pub async fn replace_database_from(&self, staged_db_path: &Path) -> Result<(), DbError> {
+        let reader_permits = self
+            .inner
+            .reader_sem
+            .clone()
+            .acquire_many_owned(READER_POOL_SIZE as u32)
+            .await
+            .map_err(|_| DbError::ChannelClosed)?;
+
+        let staged_path = staged_db_path.to_path_buf();
+        let inner_ref = self.inner.clone();
+        let device_id = self.inner.device_id.clone();
+
+        self.write_internal(DbPriority::High, move |conn| {
+            let _permits = reader_permits;
+            if let Ok(mut pool) = inner_ref.readers.lock() {
+                pool.clear();
+            }
+
+            let staged_conn = Connection::open_with_flags(
+                &staged_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+
+            conn.flush_prepared_statement_cache();
+            {
+                let backup = rusqlite::backup::Backup::new(&staged_conn, conn)?;
+                backup.run_to_completion(256, std::time::Duration::from_millis(0), None)?;
+            }
+            conn.flush_prepared_statement_cache();
+            conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(TRUNCATE);")?;
+
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
+                 VALUES ('device_id', ?1, ?2, ?1)
+                 ON CONFLICT(key) DO UPDATE SET
+                   value = excluded.value,
+                   updated_at = excluded.updated_at,
+                   updated_by_device_id = excluded.updated_by_device_id",
+                rusqlite::params![device_id, now_ms],
+            )?;
+            conn.execute(
+                "DELETE FROM settings WHERE key IN ('__sync_suppress_tombstones', '__sync_apply_commit_marker')",
+                [],
+            )?;
+            set_persisted_sync_dirty(conn, true)?;
+            inner_ref
+                .write_generation
+                .fetch_add(1, AtomicOrdering::AcqRel);
+            inner_ref.sync_dirty.store(true, AtomicOrdering::Release);
+            Ok(())
+        })
+        .await?;
+
+        Ok(())
     }
 
     /// Drains queued writes, checkpoints the WAL, and closes writer + pooled reader handles
@@ -394,7 +493,13 @@ impl DbHandle {
             let result = match outcome {
                 Ok(Ok(val)) => {
                     if marks_sync_dirty {
-                        inner_ref.sync_dirty.store(true, AtomicOrdering::Release);
+                        inner_ref
+                            .write_generation
+                            .fetch_add(1, AtomicOrdering::AcqRel);
+                        let was_dirty = inner_ref.sync_dirty.swap(true, AtomicOrdering::AcqRel);
+                        if !was_dirty {
+                            let _ = set_persisted_sync_dirty(conn, true);
+                        }
                     }
                     Ok(val)
                 }
@@ -469,6 +574,33 @@ fn ensure_device_id(conn: &Connection) -> Result<String, DbError> {
         rusqlite::params![new_id, now_ms],
     )?;
     Ok(new_id)
+}
+
+fn read_persisted_sync_dirty(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        rusqlite::params![SETTINGS_SYNC_DIRTY],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .is_some_and(|v| v == "1")
+}
+
+fn set_persisted_sync_dirty(conn: &Connection, dirty: bool) -> Result<(), rusqlite::Error> {
+    if dirty {
+        conn.execute(
+            "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
+             VALUES (?1, '1', 0, 'local')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+            rusqlite::params![SETTINGS_SYNC_DIRTY],
+        )?;
+    } else {
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            rusqlite::params![SETTINGS_SYNC_DIRTY],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -648,5 +780,72 @@ mod tests {
         assert!(db.is_sync_dirty());
         db.clear_sync_dirty();
         assert!(!db.is_sync_dirty());
+    }
+
+    #[tokio::test]
+    async fn sync_dirty_persists_across_reopen_and_respects_write_generation() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("dirty_persist.db");
+
+        {
+            let db = DbHandle::open(&db_path).expect("open db");
+            assert!(!db.is_sync_dirty());
+            db.write(DbPriority::High, |conn| {
+                conn.execute(
+                    "INSERT INTO tags (uid, namespace, name, color, updated_at, updated_by_device_id)
+                     VALUES ('t1', 'tag', 'DirtyTest', '', 1, 'dev')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("write succeeds");
+            assert!(db.is_sync_dirty());
+            assert!(db.write_generation() >= 1);
+            db.close();
+        }
+
+        // Reopen: dirty state must survive process/handle restart.
+        let reopened = DbHandle::open(&db_path).expect("reopen db");
+        assert!(
+            reopened.is_sync_dirty(),
+            "sync_dirty must persist in SQLite across reopen"
+        );
+        let stale_gen = reopened.write_generation();
+
+        // Concurrent write advances write_generation; clearing with stale_gen must be rejected.
+        reopened
+            .write(DbPriority::High, |conn| {
+                conn.execute(
+                    "UPDATE tags SET color = '#123456' WHERE uid = 't1'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("concurrent write succeeds");
+        let fresh_gen = reopened.write_generation();
+        assert!(fresh_gen > stale_gen);
+
+        let cleared_stale = reopened
+            .clear_sync_dirty_if_generation(stale_gen)
+            .await
+            .expect("stale clear returns Ok(false)");
+        assert!(!cleared_stale);
+        assert!(reopened.is_sync_dirty());
+        reopened.close();
+
+        let reopened_again = DbHandle::open(&db_path).expect("reopen again");
+        assert!(reopened_again.is_sync_dirty());
+        let cleared_fresh = reopened_again
+            .clear_sync_dirty_if_generation(reopened_again.write_generation())
+            .await
+            .expect("fresh clear returns Ok(true)");
+        assert!(cleared_fresh);
+        assert!(!reopened_again.is_sync_dirty());
+        reopened_again.close();
+
+        let reopened_clean = DbHandle::open(&db_path).expect("reopen clean");
+        assert!(!reopened_clean.is_sync_dirty());
     }
 }

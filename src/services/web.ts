@@ -330,5 +330,74 @@ export function createWebServices(baseUrl = ""): AppServices {
         body: JSON.stringify(req),
       });
     },
+    exportFullBackup() {
+      return requestJson(api("/backup/export"), {
+        method: "POST",
+        body: "{}",
+      });
+    },
+    importFullBackup(zipBase64) {
+      return requestJson(api("/backup/import"), {
+        method: "POST",
+        body: JSON.stringify({ zipBase64 }),
+      });
+    },
+    exportMediaCsv() {
+      return requestJson(api("/csv/media/export"));
+    },
+    analyzeMediaCsv(csvContent) {
+      return requestJson(api("/csv/media/analyze"), {
+        method: "POST",
+        body: JSON.stringify({ csvContent }),
+      });
+    },
+    applyMediaCsv(req) {
+      return requestJson(api("/csv/media/apply"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    getSyncStatus() {
+      return requestJson(api("/sync/status"));
+    },
+    updateSyncConfig(config) {
+      return requestJson(api("/sync/config"), {
+        method: "PUT",
+        body: JSON.stringify(config),
+      });
+    },
+    testSyncConnection(config) {
+      return requestJson(api("/sync/test"), {
+        method: "POST",
+        body: JSON.stringify(config ?? null),
+      });
+    },
+    runSync() {
+      return requestJson(api("/sync/run"), {
+        method: "POST",
+        body: "{}",
+      });
+    },
+    getSyncConflicts() {
+      return requestJson(api("/sync/conflicts"));
+    },
+    resolveSyncConflict(req) {
+      return requestJson(api("/sync/conflicts/resolve"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    replaceLocalFromRemote() {
+      return requestJson(api("/sync/recover/replace-local"), {
+        method: "POST",
+        body: "{}",
+      });
+    },
+    forcePublishLocal() {
+      return requestJson(api("/sync/recover/force-publish"), {
+        method: "POST",
+        body: "{}",
+      });
+    },
   };
 }

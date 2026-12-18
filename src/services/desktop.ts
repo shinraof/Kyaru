@@ -268,5 +268,62 @@ export function createDesktopServices(): AppServices {
     applyGsmImport(req) {
       return invoke("apply_gsm_import_cmd", { req });
     },
+    exportFullBackup() {
+      return invoke("export_full_backup_cmd");
+    },
+    async importFullBackup(zipBase64) {
+      const res = await invoke<Awaited<ReturnType<AppServices["importFullBackup"]>>>(
+        "import_full_backup_cmd",
+        { zipBase64 },
+      );
+      clearDesktopCoverCache();
+      return res;
+    },
+    exportMediaCsv() {
+      return invoke("export_media_csv_cmd");
+    },
+    analyzeMediaCsv(csvContent) {
+      return invoke("analyze_media_csv_cmd", { csvContent });
+    },
+    applyMediaCsv(req) {
+      return invoke("apply_media_csv_cmd", { req });
+    },
+    getSyncStatus() {
+      return invoke("get_sync_status_cmd");
+    },
+    updateSyncConfig(config) {
+      return invoke("update_sync_config_cmd", { config });
+    },
+    testSyncConnection(config) {
+      return invoke("test_sync_connection_cmd", { config: config ?? null });
+    },
+    async runSync() {
+      const res = await invoke<Awaited<ReturnType<AppServices["runSync"]>>>(
+        "run_sync_cmd",
+      );
+      clearDesktopCoverCache();
+      return res;
+    },
+    getSyncConflicts() {
+      return invoke("get_sync_conflicts_cmd");
+    },
+    async resolveSyncConflict(req) {
+      const res = await invoke<Awaited<ReturnType<AppServices["resolveSyncConflict"]>>>(
+        "resolve_sync_conflict_cmd",
+        { req },
+      );
+      clearDesktopCoverCache();
+      return res;
+    },
+    async replaceLocalFromRemote() {
+      const res = await invoke<Awaited<ReturnType<AppServices["replaceLocalFromRemote"]>>>(
+        "replace_local_from_remote_cmd",
+      );
+      clearDesktopCoverCache();
+      return res;
+    },
+    forcePublishLocal() {
+      return invoke("force_publish_local_cmd");
+    },
   };
 }

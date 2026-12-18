@@ -52,6 +52,7 @@ pub(crate) struct AppState {
     pub(crate) db: DbHandle,
     pub(crate) covers: CoverStore,
     pub(crate) telemetry: TelemetryRuntime,
+    pub(crate) sync: crate::sync::SyncController,
     pub(crate) http_client: reqwest::Client,
     pub(crate) scope: ApiScope,
     pub(crate) allow_lan: bool,
@@ -89,6 +90,40 @@ impl IntoResponse for ApiError {
             }),
         )
             .into_response()
+    }
+}
+
+pub(crate) struct SyncApiError(crate::sync::SyncError);
+
+impl From<crate::sync::SyncError> for SyncApiError {
+    fn from(value: crate::sync::SyncError) -> Self {
+        Self(value)
+    }
+}
+
+impl IntoResponse for SyncApiError {
+    fn into_response(self) -> Response {
+        match self.0 {
+            crate::sync::SyncError::Db(db_err) => ApiError(db_err).into_response(),
+            other => {
+                let status = match &other {
+                    crate::sync::SyncError::Validation(_) => StatusCode::BAD_REQUEST,
+                    crate::sync::SyncError::LostRace
+                    | crate::sync::SyncError::IncompatibleVersion { .. }
+                    | crate::sync::SyncError::IncompatibleDbSchema { .. } => StatusCode::CONFLICT,
+                    crate::sync::SyncError::CorruptPayload(_)
+                    | crate::sync::SyncError::Transport(_) => StatusCode::BAD_GATEWAY,
+                    crate::sync::SyncError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (
+                    status,
+                    Json(ErrorBody {
+                        error: other.to_string(),
+                    }),
+                )
+                    .into_response()
+            }
+        }
     }
 }
 
@@ -177,6 +212,28 @@ pub fn build_router_with_runtime(
     telemetry: TelemetryRuntime,
     opts: WebApiOptions,
 ) -> Router {
+    let app_data_dir = covers
+        .dir()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| FsPath::new("."))
+        .to_path_buf();
+    let sync = crate::sync::SyncController::new(
+        app_data_dir,
+        db.clone(),
+        covers.clone(),
+        telemetry.clone(),
+    );
+    build_router_with_services(db, covers, telemetry, sync, opts)
+}
+
+pub fn build_router_with_services(
+    db: DbHandle,
+    covers: CoverStore,
+    telemetry: TelemetryRuntime,
+    sync: crate::sync::SyncController,
+    opts: WebApiOptions,
+) -> Router {
     let http_client = reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(10))
@@ -186,6 +243,7 @@ pub fn build_router_with_runtime(
         db,
         covers,
         telemetry,
+        sync,
         http_client,
         scope: opts.scope,
         allow_lan: opts.allow_lan,
@@ -267,6 +325,31 @@ pub fn build_router_with_runtime(
             .route(
                 "/api/v1/goals/{uid}",
                 put(update_goal_handler).delete(delete_goal_handler),
+            )
+            .route("/api/v1/backup/export", post(export_full_backup_handler))
+            .route(
+                "/api/v1/backup/import",
+                post(import_full_backup_handler).layer(DefaultBodyLimit::max(360 * 1024 * 1024)),
+            )
+            .route("/api/v1/csv/media/export", get(export_media_csv_handler))
+            .route("/api/v1/csv/media/analyze", post(analyze_media_csv_handler))
+            .route("/api/v1/csv/media/apply", post(apply_media_csv_handler))
+            .route("/api/v1/sync/status", get(get_sync_status_handler))
+            .route("/api/v1/sync/config", put(update_sync_config_handler))
+            .route("/api/v1/sync/test", post(test_sync_connection_handler))
+            .route("/api/v1/sync/run", post(run_sync_handler))
+            .route("/api/v1/sync/conflicts", get(get_sync_conflicts_handler))
+            .route(
+                "/api/v1/sync/conflicts/resolve",
+                post(resolve_sync_conflict_handler),
+            )
+            .route(
+                "/api/v1/sync/recover/replace-local",
+                post(replace_local_from_remote_handler),
+            )
+            .route(
+                "/api/v1/sync/recover/force-publish",
+                post(force_publish_local_handler),
             );
     }
 
@@ -438,6 +521,10 @@ async fn update_work(
             library::update_work(conn, &device_id, input)
         })
         .await?;
+    let db_bg = state.db.clone();
+    tokio::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
     Ok(Json(updated))
 }
 
@@ -452,6 +539,10 @@ async fn apply_metadata_import(
             library::apply_metadata_import(conn, &device_id, input)
         })
         .await?;
+    let db_bg = state.db.clone();
+    tokio::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
     Ok(Json(detail))
 }
 
@@ -467,6 +558,10 @@ async fn delete_work(
         })
         .await?;
     state.telemetry.notify_work_deleted(&uid);
+    let db_bg = state.db.clone();
+    tokio::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -528,6 +623,10 @@ async fn delete_tag(
             library::delete_tag(conn, &uid)
         })
         .await?;
+    let db_bg = state.db.clone();
+    tokio::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -543,6 +642,10 @@ async fn set_work_tags(
             library::set_work_tags(conn, &device_id, &uid, &body.tag_uids)
         })
         .await?;
+    let db_bg = state.db.clone();
+    tokio::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1003,6 +1106,203 @@ async fn delete_goal_handler(
         .write(DbPriority::High, move |conn| crate::goals::delete_goal(conn, &uid))
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportBackupBody {
+    zip_base64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnalyzeCsvBody {
+    csv_content: String,
+}
+
+async fn export_full_backup_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = crate::backup::export_full_backup(
+        &state.db,
+        &state.covers,
+        state.sync.app_data_dir(),
+    )
+    .await?;
+    Ok(Json(res))
+}
+
+async fn import_full_backup_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ImportBackupBody>,
+) -> Result<Response, ApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Full database restore over HTTP is disabled when LAN access is enabled"
+                    .to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let res = state
+        .sync
+        .restore_full_backup_base64(&body.zip_base64)
+        .await?;
+    Ok(Json(res).into_response())
+}
+
+async fn export_media_csv_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = state
+        .db
+        .read(crate::csv_import::export_media_csv)
+        .await?;
+    Ok(Json(res))
+}
+
+async fn analyze_media_csv_handler(
+    State(state): State<AppState>,
+    Json(body): Json<AnalyzeCsvBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = state
+        .db
+        .read(move |conn| crate::csv_import::analyze_media_csv(conn, &body.csv_content))
+        .await?;
+    Ok(Json(res))
+}
+
+async fn apply_media_csv_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::csv_import::MediaCsvApplyRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let res = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            crate::csv_import::apply_media_csv(conn, &device_id, &req)
+        })
+        .await?;
+    let db_bg = state.db.clone();
+    tokio::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(Json(res))
+}
+
+async fn reject_local_folder_over_lan(state: &AppState) -> Result<Option<Response>, SyncApiError> {
+    if state.allow_lan
+        && state.sync.get_status().await?.config.transport_kind
+            == crate::sync::SyncTransportKind::LocalFolder
+    {
+        return Ok(Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: "Local folder sync operations over HTTP are disabled when LAN access is enabled"
+                        .to_string(),
+                }),
+            )
+                .into_response(),
+        ));
+    }
+    Ok(None)
+}
+
+async fn get_sync_status_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, SyncApiError> {
+    let mut status = state.sync.get_status().await?;
+    if state.allow_lan {
+        status.config.local_folder_path.clear();
+    }
+    Ok(Json(status))
+}
+
+async fn update_sync_config_handler(
+    State(state): State<AppState>,
+    Json(cfg): Json<crate::sync::SyncConfigUpdate>,
+) -> Result<Response, SyncApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Modifying sync configuration over HTTP is disabled when LAN access is enabled"
+                    .to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let status = state.sync.update_config(cfg).await?;
+    Ok(Json(status).into_response())
+}
+
+async fn test_sync_connection_handler(
+    State(state): State<AppState>,
+    Json(draft): Json<Option<crate::sync::SyncConfigUpdate>>,
+) -> Result<Response, SyncApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Testing sync connections over HTTP is disabled when LAN access is enabled"
+                    .to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let res = state.sync.test_connection(draft).await?;
+    Ok(Json(res).into_response())
+}
+
+async fn run_sync_handler(
+    State(state): State<AppState>,
+) -> Result<Response, SyncApiError> {
+    if let Some(resp) = reject_local_folder_over_lan(&state).await? {
+        return Ok(resp);
+    }
+    let res = state.sync.run_sync().await?;
+    Ok(Json(res).into_response())
+}
+
+async fn get_sync_conflicts_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, SyncApiError> {
+    let conflicts = state.sync.get_conflicts().await?;
+    Ok(Json(conflicts))
+}
+
+async fn resolve_sync_conflict_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::sync::SyncConflictResolveRequest>,
+) -> Result<Response, SyncApiError> {
+    if let Some(resp) = reject_local_folder_over_lan(&state).await? {
+        return Ok(resp);
+    }
+    let res = state.sync.resolve_conflict(req).await?;
+    Ok(Json(res).into_response())
+}
+
+async fn replace_local_from_remote_handler(
+    State(state): State<AppState>,
+) -> Result<Response, SyncApiError> {
+    if let Some(resp) = reject_local_folder_over_lan(&state).await? {
+        return Ok(resp);
+    }
+    let res = state.sync.replace_local_from_remote().await?;
+    Ok(Json(res).into_response())
+}
+
+async fn force_publish_local_handler(
+    State(state): State<AppState>,
+) -> Result<Response, SyncApiError> {
+    if let Some(resp) = reject_local_folder_over_lan(&state).await? {
+        return Ok(resp);
+    }
+    let res = state.sync.force_publish_local().await?;
+    Ok(Json(res).into_response())
 }
 
 async fn update_telemetry_config_handler(
@@ -2005,5 +2305,336 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn automation_scope_blocks_m5_sync_backup_and_csv_endpoints() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("auto_m5.db")).unwrap();
+        let app = build_router_with_options(
+            db,
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Automation,
+            },
+        );
+
+        let blocked = [
+            ("POST", "/api/v1/backup/export", "{}"),
+            ("POST", "/api/v1/backup/import", r#"{"zipBase64":"AA=="}"#),
+            ("GET", "/api/v1/csv/media/export", ""),
+            ("POST", "/api/v1/csv/media/analyze", r#"{"csvContent":""}"#),
+            ("GET", "/api/v1/sync/status", ""),
+            ("PUT", "/api/v1/sync/config", "{}"),
+            ("POST", "/api/v1/sync/run", "{}"),
+        ];
+        for (method, uri, body) in blocked {
+            let mut builder = Request::builder().method(method).uri(uri);
+            if method != "GET" {
+                builder = builder.header("content-type", "application/json");
+            }
+            let resp = app
+                .clone()
+                .oneshot(builder.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert!(
+                matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+                "expected 404/405 for {method} {uri} in Automation scope, got {}",
+                resp.status()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn allow_lan_rejects_local_folder_sync_config_and_test() {
+        let dir = tempdir().unwrap();
+        let folder = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("lan_sync.db")).unwrap();
+        let covers = CoverStore::new(dir.path().join("covers")).unwrap();
+        let telemetry = TelemetryRuntime::new(db.clone());
+        let sync = crate::sync::SyncController::new(
+            dir.path().to_path_buf(),
+            db.clone(),
+            covers.clone(),
+            telemetry.clone(),
+        );
+        let lan_app = build_router_with_services(
+            db.clone(),
+            covers.clone(),
+            telemetry.clone(),
+            sync.clone(),
+            WebApiOptions {
+                allow_lan: true,
+                scope: ApiScope::Full,
+            },
+        );
+        let local_payload = serde_json::json!({
+            "enabled": true,
+            "transportKind": "local_folder",
+            "profileId": "default",
+            "localFolderPath": folder.path().to_string_lossy().to_string(),
+        })
+        .to_string();
+        let webdav_payload = serde_json::json!({
+            "enabled": true,
+            "transportKind": "webdav",
+            "profileId": "default",
+            "endpointUrl": "https://dav.example.com/kyaru",
+            "username": "user",
+        })
+        .to_string();
+
+        for body in [&local_payload, &webdav_payload] {
+            let put_resp = lan_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/api/v1/sync/config")
+                        .header("host", "192.168.1.50:48721")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(put_resp.status(), StatusCode::FORBIDDEN);
+
+            let test_resp = lan_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sync/test")
+                        .header("host", "192.168.1.50:48721")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(test_resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        let backup_import_resp = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/backup/import")
+                    .header("host", "192.168.1.50:48721")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"zipBase64":"AA=="}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(backup_import_resp.status(), StatusCode::FORBIDDEN);
+
+        let local_app = build_router_with_services(
+            db,
+            covers,
+            telemetry,
+            sync,
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Full,
+            },
+        );
+        let ok_resp = local_app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/sync/config")
+                    .header("host", "127.0.0.1:48721")
+                    .header("content-type", "application/json")
+                    .body(Body::from(local_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let status_resp = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/sync/status")
+                    .header("host", "192.168.1.50:48721")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: serde_json::Value =
+            serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(status_json["config"]["localFolderPath"], "");
+
+        let lan_run_resp = lan_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync/run")
+                    .header("host", "192.168.1.50:48721")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lan_run_resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn http_csv_export_analyze_apply_and_stale_token_rejection() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("csv_http.db")).unwrap();
+        let app = build_router(db);
+
+        let created_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/works")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"title":"HTTP CSV Book","category":"Reading","subcategory":"Novel","description":"Initial"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), StatusCode::CREATED);
+        let created_bytes = created_resp.into_body().collect().await.unwrap().to_bytes();
+        let created_json: serde_json::Value = serde_json::from_slice(&created_bytes).unwrap();
+        let work_uid = created_json["work"]["uid"].as_str().unwrap().to_string();
+
+        let export_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/csv/media/export")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export_resp.status(), StatusCode::OK);
+        let export_bytes = export_resp.into_body().collect().await.unwrap().to_bytes();
+        let export_json: serde_json::Value = serde_json::from_slice(&export_bytes).unwrap();
+        let orig_csv = export_json["content"].as_str().unwrap().to_string();
+        assert!(!orig_csv.contains(&work_uid));
+
+        let edited_csv = orig_csv.replace(",Initial,", ",Updated From HTTP CSV,");
+        let analyze_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/csv/media/analyze")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "csvContent": edited_csv }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(analyze_resp.status(), StatusCode::OK);
+        let analyze_bytes = analyze_resp.into_body().collect().await.unwrap().to_bytes();
+        let analyze_json: serde_json::Value = serde_json::from_slice(&analyze_bytes).unwrap();
+        let stale_token = analyze_json["conflicts"][0]["reviewToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Concurrent UI/HTTP edit invalidates reviewToken
+        let mut updated_work = created_json["work"].clone();
+        updated_work["description"] = serde_json::Value::String("Concurrent edit".to_string());
+        let upd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/works/{work_uid}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(updated_work.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd_resp.status(), StatusCode::OK);
+
+        let stale_apply = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/csv/media/apply")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "csvContent": edited_csv,
+                            "selections": [{
+                                "title": "HTTP CSV Book",
+                                "variant": "",
+                                "reviewToken": stale_token,
+                                "action": "overwrite"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_apply.status(), StatusCode::CONFLICT);
+
+        // Re-analyze and apply succeeds with fresh reviewToken
+        let analyze2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/csv/media/analyze")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "csvContent": edited_csv }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let a2_json: serde_json::Value =
+            serde_json::from_slice(&analyze2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let fresh_token = a2_json["conflicts"][0]["reviewToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let fresh_apply = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/csv/media/apply")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "csvContent": edited_csv,
+                            "selections": [{
+                                "title": "HTTP CSV Book",
+                                "variant": "",
+                                "reviewToken": fresh_token,
+                                "action": "overwrite"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fresh_apply.status(), StatusCode::OK);
     }
 }

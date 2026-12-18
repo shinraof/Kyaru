@@ -125,6 +125,39 @@ impl CoverStore {
         Ok(None)
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn list_all_covers(&self) -> Result<Vec<(String, String, Vec<u8>)>, FetchError> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            let ext_lower = ext.to_ascii_lowercase();
+            let valid_ext = FORMAT_TABLE.iter().any(|(_, known_ext, _)| *known_ext == ext_lower);
+            if valid_ext && is_valid_sha256_hex(stem) && seen.insert(stem.to_string()) {
+                let bytes = std::fs::read(&path)?;
+                out.push((stem.to_string(), filename.to_string(), bytes));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
     pub fn read_cover_data_url(&self, sha256: &str) -> Result<Option<String>, FetchError> {
         let Some((bytes, mime)) = self.read_cover(sha256)? else {
             return Ok(None);

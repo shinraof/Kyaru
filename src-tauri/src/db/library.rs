@@ -505,16 +505,25 @@ pub fn update_work(
         replace_work_tags_tx(&tx, work_id, &tag_ids, now)?;
     }
 
+    invalidate_work_rollup_dates(&tx, work_id)?;
     let detail = get_work_detail(&tx, &input.uid)?;
     tx.commit()?;
     Ok(detail)
 }
 
 pub fn delete_work(conn: &mut Connection, work_uid: &str) -> Result<(), DbError> {
-    let deleted = conn.execute("DELETE FROM works WHERE uid = ?1", params![work_uid])?;
-    if deleted == 0 {
-        return Err(DbError::NotFound(format!("Work {work_uid} not found")));
-    }
+    let tx = conn.transaction()?;
+    let work_id: i64 = tx
+        .query_row(
+            "SELECT id FROM works WHERE uid = ?1",
+            params![work_uid],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("Work {work_uid} not found")))?;
+    invalidate_work_rollup_dates(&tx, work_id)?;
+    tx.execute("DELETE FROM works WHERE id = ?1", params![work_id])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -657,10 +666,34 @@ pub fn create_tag(
 }
 
 pub fn delete_tag(conn: &mut Connection, tag_uid: &str) -> Result<(), DbError> {
-    let deleted = conn.execute("DELETE FROM tags WHERE uid = ?1", params![tag_uid])?;
-    if deleted == 0 {
-        return Err(DbError::NotFound(format!("Tag {tag_uid} not found")));
+    let tx = conn.transaction()?;
+    let tag_id: i64 = tx
+        .query_row(
+            "SELECT id FROM tags WHERE uid = ?1",
+            params![tag_uid],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("Tag {tag_uid} not found")))?;
+
+    let dates: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT logical_date FROM tag_daily_rollups WHERE tag_id = ?1
+             UNION
+             SELECT DISTINCT s.anchor_date
+             FROM work_tags wt
+             JOIN sessions s ON s.work_id = wt.work_id
+             WHERE wt.tag_id = ?1 AND s.date_precision = 'day'",
+        )?;
+        let rows = stmt.query_map(params![tag_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    tx.execute("DELETE FROM tags WHERE id = ?1", params![tag_id])?;
+    for d in dates {
+        crate::telemetry::rollups::invalidate_rollup_date(&tx, &d)?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -687,7 +720,23 @@ pub fn set_work_tags(
         "UPDATE works SET updated_at = ?2, updated_by_device_id = ?3 WHERE id = ?1",
         params![work_id, now, device_id],
     )?;
+    invalidate_work_rollup_dates(&tx, work_id)?;
     tx.commit()?;
+    Ok(())
+}
+
+pub fn invalidate_work_rollup_dates(conn: &Connection, work_id: i64) -> Result<(), DbError> {
+    let dates: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT anchor_date FROM sessions
+             WHERE work_id = ?1 AND date_precision = 'day'",
+        )?;
+        let rows = stmt.query_map(params![work_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for d in dates {
+        crate::telemetry::rollups::invalidate_rollup_date(conn, &d)?;
+    }
     Ok(())
 }
 
@@ -1164,6 +1213,7 @@ pub fn apply_metadata_import(
         }
     }
 
+    invalidate_work_rollup_dates(&tx, work_id)?;
     let detail = get_work_detail(&tx, &work_uid)?;
     tx.commit()?;
     Ok(detail)

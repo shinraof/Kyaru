@@ -117,6 +117,25 @@ export function createAutoWebServices(options?: {
     exportSentences: (req) => resolveBackend().then((s) => s.exportSentences(req)),
     previewGsmImport: (req) => resolveBackend().then((s) => s.previewGsmImport(req)),
     applyGsmImport: (req) => resolveBackend().then((s) => s.applyGsmImport(req)),
+    exportFullBackup: () => resolveBackend().then((s) => s.exportFullBackup()),
+    importFullBackup: (zipBase64) =>
+      resolveBackend().then((s) => s.importFullBackup(zipBase64)),
+    exportMediaCsv: () => resolveBackend().then((s) => s.exportMediaCsv()),
+    analyzeMediaCsv: (csvContent) =>
+      resolveBackend().then((s) => s.analyzeMediaCsv(csvContent)),
+    applyMediaCsv: (req) => resolveBackend().then((s) => s.applyMediaCsv(req)),
+    getSyncStatus: () => resolveBackend().then((s) => s.getSyncStatus()),
+    updateSyncConfig: (config) =>
+      resolveBackend().then((s) => s.updateSyncConfig(config)),
+    testSyncConnection: (config) =>
+      resolveBackend().then((s) => s.testSyncConnection(config)),
+    runSync: () => resolveBackend().then((s) => s.runSync()),
+    getSyncConflicts: () => resolveBackend().then((s) => s.getSyncConflicts()),
+    resolveSyncConflict: (req) =>
+      resolveBackend().then((s) => s.resolveSyncConflict(req)),
+    replaceLocalFromRemote: () =>
+      resolveBackend().then((s) => s.replaceLocalFromRemote()),
+    forcePublishLocal: () => resolveBackend().then((s) => s.forcePublishLocal()),
   };
 }
 

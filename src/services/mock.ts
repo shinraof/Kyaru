@@ -2821,5 +2821,755 @@ export function createMockServices(): AppServices {
         invalidatedDates: sentencesImported > 0 ? [today] : [],
       };
     },
+
+    async exportFullBackup() {
+      const snapshot = {
+        kyaruMockBackup: 1,
+        works: Array.from(works.values()),
+        units: Array.from(units.values()),
+        tags: Array.from(tags.values()),
+        workTags: Array.from(workTags.entries()),
+        sessions: [...sessions],
+        goals: Array.from(goals.entries()),
+      };
+      const json = JSON.stringify(snapshot);
+      const bytes = new TextEncoder().encode(json);
+      let bin = "";
+      for (const b of bytes) bin += String.fromCharCode(b);
+      const zipBase64 = btoa(bin);
+      const stamp = today.replace(/-/g, "");
+      return {
+        filename: `kyaru-backup-${stamp}.zip`,
+        mimeType: "application/zip",
+        zipBase64,
+        byteLength: bytes.length,
+        worksCount: works.size,
+        sessionsCount: sessions.length,
+        coversCount: coverMap.size,
+      };
+    },
+
+    async importFullBackup(zipBase64: string) {
+      const cleaned = zipBase64.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
+      if (!cleaned) {
+        throw new Error("Backup archive is empty");
+      }
+      let parsed: {
+        kyaruMockBackup?: number;
+        works?: Work[];
+        units?: Unit[];
+        tags?: Tag[];
+        workTags?: [string, string[]][];
+        sessions?: Array<(typeof sessions)[number]>;
+        goals?: [string, GoalInput][];
+      };
+      try {
+        const bin = atob(cleaned);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+        parsed = JSON.parse(new TextDecoder().decode(bytes));
+      } catch {
+        throw new Error("Corrupt backup payload");
+      }
+      if (parsed.kyaruMockBackup !== 1 || !Array.isArray(parsed.works)) {
+        throw new Error("Invalid backup manifest");
+      }
+      works.clear();
+      for (const w of parsed.works) works.set(w.uid, w);
+      units.clear();
+      for (const u of parsed.units ?? []) units.set(u.uid, u);
+      tags.clear();
+      for (const t of parsed.tags ?? []) tags.set(t.uid, t);
+      workTags.clear();
+      for (const [k, v] of parsed.workTags ?? []) workTags.set(k, v);
+      sessions.splice(0, sessions.length, ...(parsed.sessions ?? []));
+      if (Array.isArray(parsed.goals)) {
+        goals.clear();
+        for (const [k, v] of parsed.goals) goals.set(k, v);
+      }
+      return {
+        worksCount: works.size,
+        unitsCount: units.size,
+        sessionsCount: sessions.length,
+        readingEventsCount: mockSentences.length,
+        coversRestored: coverMap.size,
+        emergencyBackupFilename: `kyaru-emergency-pre-restore-${today.replace(/-/g, "")}.zip`,
+      };
+    },
+
+    async exportMediaCsv() {
+      const header =
+        "title,variant,category,subcategory,status,tracking_status,language,description,character_count_target,unit_count_target,tags,extra_data";
+      const esc = (v: string) =>
+        /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+      const ordered = Array.from(works.values()).sort(
+        (a, b) => a.title.localeCompare(b.title) || a.variant.localeCompare(b.variant),
+      );
+      const lines = [header];
+      for (const w of ordered) {
+        const tagTokens = (workTags.get(w.uid) ?? [])
+          .map((id) => tags.get(id))
+          .filter((t): t is Tag => Boolean(t))
+          .map((t) => `${t.namespace}:${t.name}`)
+          .sort();
+        const extraSorted: Record<string, string> = {};
+        for (const k of Object.keys(w.extraData).sort()) {
+          extraSorted[k] = w.extraData[k];
+        }
+        lines.push(
+          [
+            esc(w.title),
+            esc(w.variant),
+            esc(w.category),
+            esc(w.subcategory),
+            esc(w.status),
+            esc(w.trackingStatus),
+            esc(w.language),
+            esc(w.description),
+            String(w.characterCountTarget),
+            String(w.unitCountTarget),
+            esc(tagTokens.join("; ")),
+            esc(JSON.stringify(extraSorted)),
+          ].join(","),
+        );
+      }
+      return {
+        filename: `kyaru-library-${today.replace(/-/g, "")}.csv`,
+        mimeType: "text/csv;charset=utf-8",
+        rowCount: ordered.length,
+        content: `${lines.join("\n")}\n`,
+      };
+    },
+
+    async analyzeMediaCsv(csvContent: string) {
+      return analyzeMockCsvRows(csvContent, works, tags, workTags).analysis;
+    },
+
+    async applyMediaCsv(req) {
+      const { parsed } = analyzeMockCsvRows(req.csvContent, works, tags, workTags);
+      const rowMap = new Map(
+        parsed.map((r) => [csvIdentityKey(r.title, r.variant), r]),
+      );
+
+      // Phase 1: Validate every OCC reviewToken strictly before mutating any state.
+      for (const sel of req.selections) {
+        const title = sel.title.trim();
+        const variant = sel.variant.trim();
+        const key = csvIdentityKey(title, variant);
+        const csvRow = rowMap.get(key);
+        if (!csvRow) {
+          throw new Error(`Row ('${title}', '${variant}') not found in CSV payload`);
+        }
+        const existing = findWorkByIdentity(works, title, variant);
+        if (sel.action === "create") {
+          if (existing) {
+            throw new Error(`Work ('${title}', '${variant}') already exists (OCC conflict)`);
+          }
+          const expected = computeMockCsvReviewToken(csvRow.title, csvRow.variant, null);
+          if (sel.reviewToken !== expected) {
+            throw new Error(`Stale reviewToken for new work ('${title}', '${variant}')`);
+          }
+        } else {
+          if (!existing) {
+            throw new Error(`Work ('${title}', '${variant}') no longer exists`);
+          }
+          const existingFields = buildMockCsvFields(existing, tags, workTags);
+          const expected = computeMockCsvReviewToken(csvRow.title, csvRow.variant, {
+            fields: existingFields,
+            updatedAt: existing.updatedAt,
+          });
+          if (sel.reviewToken !== expected) {
+            throw new Error(
+              `Concurrent edit detected on ('${title}', '${variant}'); please re-analyze CSV`,
+            );
+          }
+        }
+      }
+
+      // Phase 2: Apply mutations cleanly.
+      const ts = Date.now();
+      let createdCount = 0;
+      let overwrittenCount = 0;
+      let mergedCount = 0;
+      let keptCount = 0;
+
+      const ensureTagIds = (tokens: string[]): string[] => {
+        const ids: string[] = [];
+        for (const tok of tokens) {
+          const idx = tok.indexOf(":");
+          const ns = (
+            idx > 0 && ["genre", "tag", "custom"].includes(tok.slice(0, idx).trim())
+              ? tok.slice(0, idx).trim()
+              : "tag"
+          ) as Tag["namespace"];
+          const name = (idx > 0 ? tok.slice(idx + 1) : tok).trim();
+          if (!name) continue;
+          let found = Array.from(tags.values()).find(
+            (t) => t.namespace === ns && t.name.toLowerCase() === name.toLowerCase(),
+          );
+          if (!found) {
+            const uid = nextUid("tag");
+            found = {
+              uid,
+              namespace: ns,
+              name,
+              color: "#6366f1",
+              updatedAt: ts,
+              updatedByDeviceId: "mock-device",
+            };
+            tags.set(uid, found);
+          }
+          if (!ids.includes(found.uid)) ids.push(found.uid);
+        }
+        return ids;
+      };
+
+      for (const sel of req.selections) {
+        const title = sel.title.trim();
+        const variant = sel.variant.trim();
+        const row = rowMap.get(csvIdentityKey(title, variant))!;
+        const existing = findWorkByIdentity(works, title, variant);
+
+        if (sel.action === "create") {
+          const uid = nextUid("work");
+          works.set(uid, {
+            uid,
+            title: row.title,
+            variant: row.variant,
+            category: row.fields.category,
+            subcategory: row.fields.subcategory,
+            status: row.fields.status,
+            trackingStatus: row.fields.trackingStatus,
+            language: row.fields.language,
+            description: row.fields.description,
+            coverBlobSha256: null,
+            characterCountTarget: row.fields.characterCountTarget,
+            unitCountTarget: row.fields.unitCountTarget,
+            extraData: { ...row.fields.extraData },
+            createdAt: ts,
+            updatedAt: ts,
+            updatedByDeviceId: "mock-device",
+          });
+          workTags.set(uid, ensureTagIds(row.fields.tags));
+          createdCount += 1;
+        } else if (sel.action === "keep_existing") {
+          keptCount += 1;
+        } else if (sel.action === "overwrite" && existing) {
+          const nextExtra = { ...row.fields.extraData };
+          if (existing.extraData.gsm_sync !== undefined && nextExtra.gsm_sync === undefined) {
+            nextExtra.gsm_sync = existing.extraData.gsm_sync;
+          }
+          works.set(existing.uid, {
+            ...existing,
+            category: row.fields.category,
+            subcategory: row.fields.subcategory,
+            status: row.fields.status,
+            trackingStatus: row.fields.trackingStatus,
+            language: row.fields.language,
+            description: row.fields.description,
+            characterCountTarget: row.fields.characterCountTarget,
+            unitCountTarget: row.fields.unitCountTarget,
+            extraData: nextExtra,
+            updatedAt: ts,
+          });
+          workTags.set(existing.uid, ensureTagIds(row.fields.tags));
+          overwrittenCount += 1;
+        } else if (sel.action === "merge_non_empty" && existing) {
+          const nextExtra = { ...existing.extraData };
+          for (const [k, v] of Object.entries(row.fields.extraData)) {
+            if (!(k in nextExtra) || (nextExtra[k] === "" && v !== "")) {
+              nextExtra[k] = v;
+            }
+          }
+          works.set(existing.uid, {
+            ...existing,
+            subcategory:
+              existing.subcategory === "Unknown" && row.fields.subcategory !== "Unknown"
+                ? row.fields.subcategory
+                : existing.subcategory,
+            description:
+              !existing.description.trim() && row.fields.description.trim()
+                ? row.fields.description
+                : existing.description,
+            characterCountTarget:
+              existing.characterCountTarget === 0
+                ? row.fields.characterCountTarget
+                : existing.characterCountTarget,
+            unitCountTarget:
+              existing.unitCountTarget === 0
+                ? row.fields.unitCountTarget
+                : existing.unitCountTarget,
+            extraData: nextExtra,
+            updatedAt: ts,
+          });
+          const mergedTagSet = new Set([
+            ...(workTags.get(existing.uid) ?? []),
+            ...ensureTagIds(row.fields.tags),
+          ]);
+          workTags.set(existing.uid, Array.from(mergedTagSet));
+          mergedCount += 1;
+        }
+      }
+
+      return { createdCount, overwrittenCount, mergedCount, keptCount };
+    },
+
+    async getSyncStatus() {
+      return buildMockSyncStatus();
+    },
+
+    async updateSyncConfig(config) {
+      mockSyncConfig = {
+        enabled: config.enabled,
+        transportKind: config.transportKind,
+        profileId: config.profileId.trim() || "default",
+        localFolderPath: config.localFolderPath.trim(),
+        endpointUrl: config.endpointUrl.trim(),
+        bucket: config.bucket.trim(),
+        region: config.region.trim() || "auto",
+        prefix: config.prefix.trim(),
+        username: config.username.trim(),
+        hasSecret:
+          config.secret !== undefined && config.secret !== null
+            ? config.secret.length > 0
+            : mockSyncConfig.hasSecret,
+        forcePathStyle: config.forcePathStyle,
+        autoSyncIntervalMinutes: config.autoSyncIntervalMinutes,
+      };
+      if (config.profileId.trim() === "conflict-demo" && mockSyncConflicts.length === 0) {
+        const firstWork = Array.from(works.values())[0];
+        mockSyncConflicts = [
+          {
+            id: `work_field:${firstWork?.uid ?? "w-demo"}:description`,
+            kind: "media_field",
+            entityKind: "work",
+            entityUid: firstWork?.uid ?? "w-demo",
+            workUid: firstWork?.uid ?? "w-demo",
+            workTitle: firstWork?.title ?? "Sample Work",
+            workVariant: firstWork?.variant ?? "",
+            fieldOrKey: "description",
+            baseValue: "Previous description",
+            localValue: firstWork?.description ?? "Local description",
+            remoteValue: "Remote updated description",
+            deletedOn: null,
+            duplicateCandidates: null,
+          },
+        ];
+      }
+      return buildMockSyncStatus();
+    },
+
+    async testSyncConnection(config) {
+      const target = config ?? mockSyncConfig;
+      if (!target.enabled || target.transportKind === "disabled") {
+        throw new Error("Sync transport is disabled");
+      }
+      if (target.transportKind === "local_folder" && !target.localFolderPath.trim()) {
+        throw new Error("Local folder path is required");
+      }
+      if (
+        (target.transportKind === "webdav" || target.transportKind === "s3") &&
+        !target.endpointUrl.trim()
+      ) {
+        throw new Error("Remote endpoint URL is required");
+      }
+      return {
+        ok: true,
+        message: `Connected cleanly to mock ${target.transportKind} target for profile '${target.profileId || "default"}'.`,
+        remoteManifestFound: mockRemoteGeneration !== null,
+        remoteGeneration: mockRemoteGeneration,
+        remoteFilesCount: mockRemoteGeneration !== null ? 4 : 0,
+      };
+    },
+
+    async runSync() {
+      if (!mockSyncConfig.enabled || mockSyncConfig.transportKind === "disabled") {
+        throw new Error("Multi-device sync is disabled");
+      }
+      if (mockSyncConflicts.length > 0) {
+        return {
+          status: buildMockSyncStatus(),
+          conflicts: [...mockSyncConflicts],
+          pushedGeneration: null,
+          pulledChunks: 0,
+          pushedChunks: 0,
+          invalidatedDates: [],
+        };
+      }
+      mockRemoteGeneration = (mockRemoteGeneration ?? 0) + 1;
+      mockLastSyncAtMs = Date.now();
+      mockRemoteBackupState = Array.from(works.values()).map((w) => ({ ...w }));
+      return {
+        status: buildMockSyncStatus(),
+        conflicts: [],
+        pushedGeneration: mockRemoteGeneration,
+        pulledChunks: 0,
+        pushedChunks: 1,
+        invalidatedDates: [today],
+      };
+    },
+
+    async getSyncConflicts() {
+      return [...mockSyncConflicts];
+    },
+
+    async resolveSyncConflict(req) {
+      const idx = mockSyncConflicts.findIndex((c) => c.id === req.conflictId);
+      if (idx < 0) {
+        throw new Error(`Unknown sync conflict '${req.conflictId}'`);
+      }
+      const conflict = mockSyncConflicts[idx];
+      if (
+        req.resolution.action === "keep_remote" &&
+        conflict.kind === "media_field" &&
+        conflict.workUid &&
+        works.has(conflict.workUid) &&
+        conflict.fieldOrKey === "description" &&
+        typeof conflict.remoteValue === "string"
+      ) {
+        const w = works.get(conflict.workUid)!;
+        works.set(w.uid, { ...w, description: conflict.remoteValue, updatedAt: Date.now() });
+      }
+      mockSyncConflicts.splice(idx, 1);
+      let pushedGeneration: number | null = null;
+      if (mockSyncConflicts.length === 0) {
+        mockRemoteGeneration = (mockRemoteGeneration ?? 0) + 1;
+        mockLastSyncAtMs = Date.now();
+        pushedGeneration = mockRemoteGeneration;
+      }
+      return {
+        status: buildMockSyncStatus(),
+        conflicts: [...mockSyncConflicts],
+        pushedGeneration,
+        pulledChunks: 0,
+        pushedChunks: pushedGeneration ? 1 : 0,
+        invalidatedDates: [],
+      };
+    },
+
+    async replaceLocalFromRemote() {
+      if (mockRemoteBackupState) {
+        works.clear();
+        for (const w of mockRemoteBackupState) works.set(w.uid, { ...w });
+      }
+      mockSyncConflicts = [];
+      mockLastSyncAtMs = Date.now();
+      return {
+        status: buildMockSyncStatus(),
+        conflicts: [],
+        pushedGeneration: null,
+        pulledChunks: 1,
+        pushedChunks: 0,
+        invalidatedDates: [today],
+      };
+    },
+
+    async forcePublishLocal() {
+      mockRemoteGeneration = (mockRemoteGeneration ?? 0) + 1;
+      mockLastSyncAtMs = Date.now();
+      mockSyncConflicts = [];
+      mockRemoteBackupState = Array.from(works.values()).map((w) => ({ ...w }));
+      return {
+        status: buildMockSyncStatus(),
+        conflicts: [],
+        pushedGeneration: mockRemoteGeneration,
+        pulledChunks: 0,
+        pushedChunks: 1,
+        invalidatedDates: [],
+      };
+    },
+  };
+}
+
+let mockSyncConfig: import("./types").SyncConfig = {
+  enabled: false,
+  transportKind: "disabled",
+  profileId: "default",
+  localFolderPath: "",
+  endpointUrl: "",
+  bucket: "",
+  region: "auto",
+  prefix: "",
+  username: "",
+  hasSecret: false,
+  forcePathStyle: false,
+  autoSyncIntervalMinutes: 0,
+};
+let mockRemoteGeneration: number | null = null;
+let mockLastSyncAtMs: number | null = null;
+let mockSyncConflicts: import("./types").SyncConflict[] = [];
+let mockRemoteBackupState: Work[] | null = null;
+
+function buildMockSyncStatus(): import("./types").SyncStatus {
+  const state =
+    !mockSyncConfig.enabled || mockSyncConfig.transportKind === "disabled"
+      ? "unconfigured"
+      : mockSyncConflicts.length > 0
+        ? "conflict"
+        : "clean";
+  return {
+    config: { ...mockSyncConfig },
+    state,
+    dirty: false,
+    pendingConflictsCount: mockSyncConflicts.length,
+    lastSyncAtMs: mockLastSyncAtMs,
+    lastSyncDeviceId: mockLastSyncAtMs ? "mock-device" : null,
+    remoteGeneration: mockRemoteGeneration,
+    lastError: null,
+  };
+}
+
+function csvIdentityKey(title: string, variant: string): string {
+  return `${title.trim().toLowerCase()}\0${variant.trim().toLowerCase()}`;
+}
+
+function findWorkByIdentity(
+  works: Map<string, Work>,
+  title: string,
+  variant: string,
+): Work | undefined {
+  const targetKey = csvIdentityKey(title, variant);
+  for (const w of works.values()) {
+    if (csvIdentityKey(w.title, w.variant) === targetKey) return w;
+  }
+  return undefined;
+}
+
+function buildMockCsvFields(
+  w: Work,
+  tags: Map<string, Tag>,
+  workTags: Map<string, string[]>,
+): import("./types").MediaCsvWorkFields {
+  const tagList = (workTags.get(w.uid) ?? [])
+    .map((id) => tags.get(id))
+    .filter((t): t is Tag => Boolean(t))
+    .map((t) => `${t.namespace}:${t.name}`)
+    .sort();
+  const extraSorted: Record<string, string> = {};
+  for (const k of Object.keys(w.extraData).sort()) {
+    extraSorted[k] = w.extraData[k];
+  }
+  return {
+    category: w.category,
+    subcategory: w.subcategory,
+    status: w.status,
+    trackingStatus: w.trackingStatus,
+    language: w.language,
+    description: w.description,
+    characterCountTarget: w.characterCountTarget,
+    unitCountTarget: w.unitCountTarget,
+    tags: tagList,
+    extraData: extraSorted,
+  };
+}
+
+function computeMockCsvReviewToken(
+  title: string,
+  variant: string,
+  existing: { fields: import("./types").MediaCsvWorkFields; updatedAt: number } | null,
+): string {
+  const payload = JSON.stringify({
+    title: title.trim().toLowerCase(),
+    variant: variant.trim().toLowerCase(),
+    existing,
+  });
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < payload.length; i += 1) {
+    const ch = payload.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i << 1);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+function parseRfc4180Csv(input: string): string[][] {
+  const src = input.replace(/^\uFEFF/, "");
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(field);
+      field = "";
+    } else if (ch === "\r") {
+      if (src[i + 1] === "\n") i += 1;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+    } else if (ch === "\n") {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows.filter((r) => !(r.length === 1 && r[0].trim() === ""));
+}
+
+function analyzeMockCsvRows(
+  csvContent: string,
+  works: Map<string, Work>,
+  tags: Map<string, Tag>,
+  workTags: Map<string, string[]>,
+): {
+  analysis: import("./types").MediaCsvAnalysis;
+  parsed: Array<{
+    rowIndex: number;
+    title: string;
+    variant: string;
+    fields: import("./types").MediaCsvWorkFields;
+  }>;
+} {
+  const records = parseRfc4180Csv(csvContent);
+  if (records.length === 0) {
+    throw new Error("CSV file is empty");
+  }
+  const headers = records[0].map((h) => h.trim().toLowerCase());
+  const colIdx = (name: string) => headers.indexOf(name);
+  if (colIdx("title") < 0 || colIdx("category") < 0) {
+    throw new Error("CSV requires at least 'title' and 'category' columns");
+  }
+  const parsed: Array<{
+    rowIndex: number;
+    title: string;
+    variant: string;
+    fields: import("./types").MediaCsvWorkFields;
+  }> = [];
+  const seenIdentities = new Set<string>();
+
+  for (let i = 1; i < records.length; i += 1) {
+    const rec = records[i];
+    const cell = (name: string) => {
+      const idx = colIdx(name);
+      return idx >= 0 && idx < rec.length ? rec[idx] : "";
+    };
+    const title = cell("title").trim();
+    if (!title) throw new Error(`CSV row ${i + 1} has empty title`);
+    const variant = cell("variant").trim();
+    const idKey = csvIdentityKey(title, variant);
+    if (seenIdentities.has(idKey)) {
+      throw new Error(`Duplicate work identity ('${title}', '${variant}') in CSV at row ${i}`);
+    }
+    seenIdentities.add(idKey);
+    const rawTags = cell("tags")
+      .split(/[;,]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .sort();
+    const extraRaw = cell("extra_data").trim();
+    const extraParsed: Record<string, string> = extraRaw ? JSON.parse(extraRaw) : {};
+    const extraSorted: Record<string, string> = {};
+    for (const k of Object.keys(extraParsed).sort()) {
+      extraSorted[k] = String(extraParsed[k] ?? "");
+    }
+    parsed.push({
+      rowIndex: i,
+      title,
+      variant,
+      fields: {
+        category: (cell("category").trim() || "Reading") as MediaCategory,
+        subcategory: cell("subcategory").trim() || "Unknown",
+        status: (cell("status").trim() || "Active") as import("./types").WorkStatus,
+        trackingStatus: (cell("tracking_status").trim() || "Ongoing") as import("./types").TrackingStatus,
+        language: cell("language").trim() || "Japanese",
+        description: cell("description"),
+        characterCountTarget: Number(cell("character_count_target").trim() || "0") || 0,
+        unitCountTarget: Number(cell("unit_count_target").trim() || "0") || 0,
+        tags: rawTags,
+        extraData: extraSorted,
+      },
+    });
+  }
+
+  let unchangedCount = 0;
+  const newRows: import("./types").MediaCsvNewRow[] = [];
+  const conflicts: import("./types").MediaCsvConflict[] = [];
+
+  for (const row of parsed) {
+    const existing = findWorkByIdentity(works, row.title, row.variant);
+    if (!existing) {
+      newRows.push({
+        rowIndex: row.rowIndex,
+        title: row.title,
+        variant: row.variant,
+        reviewToken: computeMockCsvReviewToken(row.title, row.variant, null),
+        incoming: row.fields,
+      });
+      continue;
+    }
+    const existingFields = buildMockCsvFields(existing, tags, workTags);
+    const diffs: string[] = [];
+    if (existingFields.category !== row.fields.category) diffs.push("category");
+    if (existingFields.subcategory !== row.fields.subcategory) diffs.push("subcategory");
+    if (existingFields.status !== row.fields.status) diffs.push("status");
+    if (existingFields.trackingStatus !== row.fields.trackingStatus) diffs.push("trackingStatus");
+    if (existingFields.language !== row.fields.language) diffs.push("language");
+    if (existingFields.description !== row.fields.description) diffs.push("description");
+    if (existingFields.characterCountTarget !== row.fields.characterCountTarget) {
+      diffs.push("characterCountTarget");
+    }
+    if (existingFields.unitCountTarget !== row.fields.unitCountTarget) {
+      diffs.push("unitCountTarget");
+    }
+    if (JSON.stringify(existingFields.tags) !== JSON.stringify(row.fields.tags)) {
+      diffs.push("tags");
+    }
+    if (JSON.stringify(existingFields.extraData) !== JSON.stringify(row.fields.extraData)) {
+      diffs.push("extraData");
+    }
+    if (diffs.length === 0) {
+      unchangedCount += 1;
+    } else {
+      conflicts.push({
+        rowIndex: row.rowIndex,
+        title: row.title,
+        variant: row.variant,
+        reviewToken: computeMockCsvReviewToken(row.title, row.variant, {
+          fields: existingFields,
+          updatedAt: existing.updatedAt,
+        }),
+        existing: existingFields,
+        incoming: row.fields,
+        differingFields: diffs,
+      });
+    }
+  }
+
+  return {
+    analysis: {
+      totalRows: parsed.length,
+      unchangedCount,
+      newRows,
+      conflicts,
+    },
+    parsed,
   };
 }

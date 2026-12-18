@@ -232,3 +232,200 @@ describe("createAutoWebServices", () => {
     );
   });
 });
+
+describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
+  it("supports two-phase OCC CSV analyze/apply and rejects stale reviewToken", async () => {
+    const services = createMockServices();
+    const initialWorks = (await services.getLibrarySnapshot()).works;
+    const firstWithDesc = await services.getWorkDetail(initialWorks[0].uid);
+    expect(firstWithDesc.work.description.length).toBeGreaterThan(0);
+
+    const exported = await services.exportMediaCsv();
+    expect(exported.rowCount).toBe(initialWorks.length);
+
+    // Mutate description of one existing row and append a brand new row
+    const edited = `${exported.content.replace(
+      firstWithDesc.work.description,
+      "Modified Description via CSV",
+    )}CSV Imported Manga,Vol 1,Reading,Manga,Active,Ongoing,Japanese,Added from CSV,45000,1,genre:Comedy,"{}"\n`;
+
+    const analysis = await services.analyzeMediaCsv(edited);
+    expect(analysis.newRows).toHaveLength(1);
+    expect(analysis.conflicts).toHaveLength(1);
+    const conflict = analysis.conflicts[0];
+    expect(conflict.differingFields).toContain("description");
+
+    // Mutate the work in-place after analyze -> reviewToken must become stale!
+    const snap = await services.getLibrarySnapshot();
+    const targetWork = snap.works.find((w) => w.title === conflict.title)!;
+    const detail = await services.getWorkDetail(targetWork.uid);
+    await services.updateWork({
+      uid: detail.work.uid,
+      title: detail.work.title,
+      variant: detail.work.variant,
+      category: detail.work.category,
+      subcategory: detail.work.subcategory,
+      status: detail.work.status,
+      trackingStatus: detail.work.trackingStatus,
+      language: detail.work.language,
+      description: "Concurrent UI edit",
+      coverBlobSha256: detail.work.coverBlobSha256,
+      characterCountTarget: detail.work.characterCountTarget,
+      unitCountTarget: detail.work.unitCountTarget,
+      extraData: detail.work.extraData,
+    });
+
+    await expect(
+      services.applyMediaCsv({
+        csvContent: edited,
+        selections: [
+          {
+            title: conflict.title,
+            variant: conflict.variant,
+            reviewToken: conflict.reviewToken,
+            action: "overwrite",
+          },
+          {
+            title: analysis.newRows[0].title,
+            variant: analysis.newRows[0].variant,
+            reviewToken: analysis.newRows[0].reviewToken,
+            action: "create",
+          },
+        ],
+      }),
+    ).rejects.toThrow(/Concurrent edit/);
+
+    // Re-analyze produces valid fresh token
+    const analysis2 = await services.analyzeMediaCsv(edited);
+    const freshConflict = analysis2.conflicts[0];
+    const applyRes = await services.applyMediaCsv({
+      csvContent: edited,
+      selections: [
+        {
+          title: freshConflict.title,
+          variant: freshConflict.variant,
+          reviewToken: freshConflict.reviewToken,
+          action: "overwrite",
+        },
+        {
+          title: analysis2.newRows[0].title,
+          variant: analysis2.newRows[0].variant,
+          reviewToken: analysis2.newRows[0].reviewToken,
+          action: "create",
+        },
+      ],
+    });
+    expect(applyRes.createdCount).toBe(1);
+    expect(applyRes.overwrittenCount).toBe(1);
+  });
+
+  it("supports full backup export/restore and 3-way sync conflict resolution", async () => {
+    const services = createMockServices();
+    const initialCount = (await services.getLibrarySnapshot()).works.length;
+    const backup = await services.exportFullBackup();
+    expect(backup.worksCount).toBe(initialCount);
+
+    await services.createWork({
+      title: "Temporary Work Before Restore",
+      variant: "",
+      category: "Playing",
+      subcategory: "Visual Novel",
+      status: "Active",
+      trackingStatus: "Ongoing",
+      language: "Japanese",
+      description: "",
+      coverBlobSha256: null,
+      characterCountTarget: 0,
+      unitCountTarget: 0,
+      extraData: {},
+      tagUids: [],
+    });
+    expect((await services.getLibrarySnapshot()).works.length).toBe(initialCount + 1);
+
+    const restored = await services.importFullBackup(backup.zipBase64);
+    expect(restored.worksCount).toBe(initialCount);
+    expect((await services.getLibrarySnapshot()).works.length).toBe(initialCount);
+
+    // Sync config, test connection, and conflict resolution lifecycle
+    const status = await services.updateSyncConfig({
+      enabled: true,
+      transportKind: "webdav",
+      profileId: "conflict-demo",
+      localFolderPath: "",
+      endpointUrl: "https://dav.example.com/kyaru",
+      bucket: "",
+      region: "auto",
+      prefix: "profile",
+      username: "user",
+      secret: "pass",
+      forcePathStyle: false,
+      autoSyncIntervalMinutes: 15,
+    });
+    expect(status.config.hasSecret).toBe(true);
+    expect(status.state).toBe("conflict");
+
+    const connTest = await services.testSyncConnection();
+    expect(connTest.ok).toBe(true);
+
+    const pausedRun = await services.runSync();
+    expect(pausedRun.conflicts).toHaveLength(1);
+    const resolvedRun = await services.resolveSyncConflict({
+      conflictId: pausedRun.conflicts[0].id,
+      resolution: { action: "keep_remote" },
+    });
+    expect(resolvedRun.conflicts).toHaveLength(0);
+    expect(resolvedRun.status.state).toBe("clean");
+    expect(resolvedRun.pushedGeneration).toBeGreaterThan(0);
+  });
+
+  it("emits camelCase differingFields and matches CSV (title, variant) case-insensitively", async () => {
+    const services = createMockServices();
+    await services.createWork({
+      title: "Steins;Gate",
+      variant: "VN",
+      category: "Playing",
+      subcategory: "Visual Novel",
+      status: "Active",
+      trackingStatus: "Ongoing",
+      language: "Japanese",
+      description: "El Psy Kongroo",
+      coverBlobSha256: null,
+      characterCountTarget: 500000,
+      unitCountTarget: 1,
+      extraData: {},
+      tagUids: [],
+    });
+
+    const csvHeader =
+      "title,variant,category,subcategory,status,tracking_status,language,description,character_count_target,unit_count_target,tags,extra_data\n";
+    const ciCsv = `${csvHeader}steins;gate,vn,Playing,Visual Novel,Active,Complete,Japanese,El Psy Kongroo,123456,1,,"{""Rating"":""10""}"\n`;
+
+    const analysis = await services.analyzeMediaCsv(ciCsv);
+    expect(analysis.newRows).toHaveLength(0);
+    expect(analysis.conflicts).toHaveLength(1);
+    expect(analysis.conflicts[0].differingFields).toEqual(
+      expect.arrayContaining(["trackingStatus", "characterCountTarget", "extraData"]),
+    );
+
+    await expect(
+      services.analyzeMediaCsv(
+        `${csvHeader}Steins;Gate,VN,Playing,Visual Novel,Active,Ongoing,Japanese,A,1,1,,"{}"\nsteins;gate,vn,Playing,Visual Novel,Active,Ongoing,Japanese,B,1,1,,"{}"\n`,
+      ),
+    ).rejects.toThrow(/Duplicate work identity/);
+
+    const countBefore = (await services.getLibrarySnapshot()).works.length;
+    const applied = await services.applyMediaCsv({
+      csvContent: ciCsv,
+      selections: [
+        {
+          title: analysis.conflicts[0].title,
+          variant: analysis.conflicts[0].variant,
+          reviewToken: analysis.conflicts[0].reviewToken,
+          action: "overwrite",
+        },
+      ],
+    });
+    expect(applied.overwrittenCount).toBe(1);
+    expect((await services.getLibrarySnapshot()).works.length).toBe(countBefore);
+  });
+});

@@ -1,12 +1,15 @@
 pub mod anki;
+pub mod backup;
 pub mod commands;
 pub mod covers;
+pub mod csv_import;
 pub mod db;
 pub mod goals;
 pub mod http_server;
 pub mod kechimochi_api;
 pub mod nlp;
 pub mod remote_fetch;
+pub mod sync;
 pub mod telemetry;
 pub mod theme;
 pub mod web_api;
@@ -33,8 +36,19 @@ pub fn run() {
             let covers = CoverStore::new(app_data_dir.join("covers"))
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             let telemetry = TelemetryRuntime::new(db.clone());
-            let http_server =
-                HttpServerController::new(db.clone(), covers.clone(), telemetry.clone());
+            let sync = crate::sync::SyncController::new(
+                app_data_dir.clone(),
+                db.clone(),
+                covers.clone(),
+                telemetry.clone(),
+            );
+            let _ = tauri::async_runtime::block_on(sync.recover_on_startup());
+            let http_server = HttpServerController::new(
+                db.clone(),
+                covers.clone(),
+                telemetry.clone(),
+                sync.clone(),
+            );
 
             let app_handle = app.handle().clone();
             let mut rx = telemetry.subscribe();
@@ -46,9 +60,11 @@ pub fn run() {
 
             let db_boot = db.clone();
             let http_boot = http_server.clone();
+            let sync_boot = sync.clone();
             let nlp_boot = telemetry.nlp_worker().cloned();
-            crate::anki::spawn_anki_background_sync(db.clone());
             tauri::async_runtime::spawn(async move {
+                crate::anki::spawn_anki_background_sync(db_boot.clone());
+                sync_boot.spawn_auto_sync();
                 let _ = rebuild_stale_rollups(&db_boot).await;
                 if let Some(worker) = nlp_boot {
                     let _ = worker.backfill_untokenized(500).await;
@@ -63,6 +79,7 @@ pub fn run() {
             app.manage(db);
             app.manage(covers);
             app.manage(telemetry);
+            app.manage(sync);
             app.manage(http_server);
             Ok(())
         })
@@ -110,6 +127,19 @@ pub fn run() {
             commands::export_sentences_cmd,
             commands::preview_gsm_import_cmd,
             commands::apply_gsm_import_cmd,
+            commands::export_full_backup_cmd,
+            commands::import_full_backup_cmd,
+            commands::export_media_csv_cmd,
+            commands::analyze_media_csv_cmd,
+            commands::apply_media_csv_cmd,
+            commands::get_sync_status_cmd,
+            commands::update_sync_config_cmd,
+            commands::test_sync_connection_cmd,
+            commands::run_sync_cmd,
+            commands::get_sync_conflicts_cmd,
+            commands::resolve_sync_conflict_cmd,
+            commands::replace_local_from_remote_cmd,
+            commands::force_publish_local_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kyaru");

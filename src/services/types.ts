@@ -473,6 +473,19 @@ export interface AppServices {
     dbBase64?: string | null;
   }): Promise<GsmImportPreview>;
   applyGsmImport(req: GsmImportApplyRequest): Promise<GsmImportResult>;
+  exportFullBackup(): Promise<FullBackupExportResponse>;
+  importFullBackup(zipBase64: string): Promise<FullBackupRestoreResult>;
+  exportMediaCsv(): Promise<CsvExportResponse>;
+  analyzeMediaCsv(csvContent: string): Promise<MediaCsvAnalysis>;
+  applyMediaCsv(req: MediaCsvApplyRequest): Promise<MediaCsvApplyResult>;
+  getSyncStatus(): Promise<SyncStatus>;
+  updateSyncConfig(config: SyncConfigUpdate): Promise<SyncStatus>;
+  testSyncConnection(config?: SyncConfigUpdate | null): Promise<SyncConnectionTestResult>;
+  runSync(): Promise<SyncRunResult>;
+  getSyncConflicts(): Promise<SyncConflict[]>;
+  resolveSyncConflict(req: SyncConflictResolveRequest): Promise<SyncRunResult>;
+  replaceLocalFromRemote(): Promise<SyncRunResult>;
+  forcePublishLocal(): Promise<SyncRunResult>;
 }
 
 export interface SystemThemePalette {
@@ -934,5 +947,213 @@ export interface GsmImportResult {
   sentencesImported: number;
   duplicatesSkipped: number;
   miningLinksCreated: number;
+  invalidatedDates: string[];
+}
+
+export interface FullBackupExportResponse {
+  filename: string;
+  mimeType: string;
+  zipBase64: string;
+  byteLength: number;
+  worksCount: number;
+  sessionsCount: number;
+  coversCount: number;
+}
+
+export interface FullBackupRestoreResult {
+  worksCount: number;
+  unitsCount: number;
+  sessionsCount: number;
+  readingEventsCount: number;
+  coversRestored: number;
+  emergencyBackupFilename: string;
+}
+
+export interface CsvExportResponse {
+  filename: string;
+  mimeType: string;
+  rowCount: number;
+  content: string;
+}
+
+export interface MediaCsvWorkFields {
+  category: MediaCategory;
+  subcategory: string;
+  status: WorkStatus;
+  trackingStatus: TrackingStatus;
+  language: string;
+  description: string;
+  characterCountTarget: number;
+  unitCountTarget: number;
+  tags: string[];
+  extraData: Record<string, string>;
+}
+
+export interface MediaCsvNewRow {
+  rowIndex: number;
+  title: string;
+  variant: string;
+  reviewToken: string;
+  incoming: MediaCsvWorkFields;
+}
+
+export interface MediaCsvConflict {
+  rowIndex: number;
+  title: string;
+  variant: string;
+  reviewToken: string;
+  existing: MediaCsvWorkFields;
+  incoming: MediaCsvWorkFields;
+  differingFields: string[];
+}
+
+export interface MediaCsvAnalysis {
+  totalRows: number;
+  unchangedCount: number;
+  newRows: MediaCsvNewRow[];
+  conflicts: MediaCsvConflict[];
+}
+
+export type MediaCsvAction =
+  | "create"
+  | "overwrite"
+  | "merge_non_empty"
+  | "keep_existing";
+
+export interface MediaCsvImportSelection {
+  title: string;
+  variant: string;
+  reviewToken: string;
+  action: MediaCsvAction;
+}
+
+export interface MediaCsvApplyRequest {
+  csvContent: string;
+  selections: MediaCsvImportSelection[];
+}
+
+export interface MediaCsvApplyResult {
+  createdCount: number;
+  overwrittenCount: number;
+  mergedCount: number;
+  keptCount: number;
+}
+
+export type SyncTransportKind =
+  | "disabled"
+  | "local_folder"
+  | "webdav"
+  | "s3";
+
+export interface SyncConfig {
+  enabled: boolean;
+  transportKind: SyncTransportKind;
+  profileId: string;
+  localFolderPath: string;
+  endpointUrl: string;
+  bucket: string;
+  region: string;
+  prefix: string;
+  username: string;
+  hasSecret: boolean;
+  forcePathStyle: boolean;
+  autoSyncIntervalMinutes: number;
+}
+
+export interface SyncConfigUpdate {
+  enabled: boolean;
+  transportKind: SyncTransportKind;
+  profileId: string;
+  localFolderPath: string;
+  endpointUrl: string;
+  bucket: string;
+  region: string;
+  prefix: string;
+  username: string;
+  secret?: string | null;
+  forcePathStyle: boolean;
+  autoSyncIntervalMinutes: number;
+}
+
+export type SyncLifecycleState =
+  | "unconfigured"
+  | "clean"
+  | "dirty"
+  | "syncing"
+  | "conflict"
+  | "incompatible_remote"
+  | "error";
+
+export interface SyncStatus {
+  config: SyncConfig;
+  state: SyncLifecycleState;
+  dirty: boolean;
+  pendingConflictsCount: number;
+  lastSyncAtMs: number | null;
+  lastSyncDeviceId: string | null;
+  remoteGeneration: number | null;
+  lastError: string | null;
+}
+
+export interface SyncConnectionTestResult {
+  ok: boolean;
+  message: string;
+  remoteManifestFound: boolean;
+  remoteGeneration: number | null;
+  remoteFilesCount: number;
+}
+
+export type SyncConflictKind =
+  | "media_field"
+  | "extra_data_entry"
+  | "delete_vs_update"
+  | "duplicate_work_identity";
+
+export interface SyncDuplicateWorkPair {
+  localWorkUid: string;
+  remoteWorkUid: string;
+  title: string;
+  variant: string;
+  localUnitsCount: number;
+  remoteUnitsCount: number;
+  localSessionsCount: number;
+  remoteSessionsCount: number;
+}
+
+export interface SyncConflict {
+  id: string;
+  kind: SyncConflictKind;
+  entityKind: string;
+  entityUid: string;
+  workUid: string | null;
+  workTitle: string;
+  workVariant: string;
+  fieldOrKey: string | null;
+  baseValue: unknown;
+  localValue: unknown;
+  remoteValue: unknown;
+  deletedOn: string | null;
+  duplicateCandidates: SyncDuplicateWorkPair | null;
+}
+
+export type SyncConflictResolution =
+  | { action: "keep_local" }
+  | { action: "keep_remote" }
+  | { action: "respect_delete" }
+  | { action: "restore" }
+  | { action: "merge_histories"; canonicalWorkUid: string }
+  | { action: "rename_variant"; targetWorkUid: string; newVariant: string };
+
+export interface SyncConflictResolveRequest {
+  conflictId: string;
+  resolution: SyncConflictResolution;
+}
+
+export interface SyncRunResult {
+  status: SyncStatus;
+  conflicts: SyncConflict[];
+  pushedGeneration: number | null;
+  pulledChunks: number;
+  pushedChunks: number;
   invalidatedDates: string[];
 }
