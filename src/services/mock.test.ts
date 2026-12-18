@@ -428,4 +428,99 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
     expect(applied.overwrittenCount).toBe(1);
     expect((await services.getLibrarySnapshot()).works.length).toBe(countBefore);
   });
+
+  it("supports M6 media upload, Hoshi progress persistence, Continue Immersion, and live telemetry", async () => {
+    const services = createMockServices();
+
+    const initialContinue = await services.listContinueImmersion(6);
+    expect(initialContinue.length).toBeGreaterThanOrEqual(3);
+
+    const work = await services.createWork({
+      title: "魔女の旅々",
+      variant: "",
+      category: "Reading",
+      subcategory: "Light Novel",
+      status: "Active",
+      trackingStatus: "Ongoing",
+      language: "Japanese",
+      description: "",
+      characterCountTarget: 95000,
+      unitCountTarget: 1,
+      extraData: {},
+      tagUids: [],
+    });
+    const unit = await services.upsertUnit({
+      workUid: work.work.uid,
+      unitKind: "volume",
+      sortIndex: 1,
+      numberLabel: "1",
+      title: "魔女の旅々 1",
+      characterCount: 95000,
+      pageCount: 0,
+      durationSeconds: 0,
+      trackingStatus: "Not Started",
+    });
+
+    const epubPayload = new Uint8Array([80, 75, 3, 4, 1, 2, 3, 4]);
+    const uploaded = await services.uploadUnitMediaFile(
+      unit.uid,
+      "majotabi_01.epub",
+      epubPayload,
+    );
+    expect(uploaded.sourceKind).toBe("managed");
+    expect(uploaded.assetKind).toBe("epub");
+    expect(uploaded.mediaAssetSha256).toHaveLength(64);
+
+    const saved = await services.saveUnitReaderProgress({
+      unitUid: unit.uid,
+      markOpened: true,
+      autoSetOngoing: true,
+      progress: {
+        schemaVersion: 1,
+        activeSurface: "epub",
+        percentComplete: 0,
+        epub: {
+          bookmark: {
+            chapterIndex: 2,
+            progress: 0.3,
+            characterCount: 28500,
+          },
+          highlights: [
+            {
+              id: "hl-test",
+              character: 400,
+              offset: 2,
+              text: "灰の魔女",
+              color: "purple",
+              createdAt: Date.now(),
+            },
+          ],
+        },
+        updatedAt: 0,
+      },
+    });
+    expect(saved.trackingStatus).toBe("Ongoing");
+
+    const afterContinue = await services.listContinueImmersion(8);
+    expect(afterContinue[0].unit.uid).toBe(unit.uid);
+    expect(afterContinue[0].progress.percentComplete).toBeCloseTo(30);
+
+    const live = await services.ingestReadingEvents([
+      {
+        workUid: work.work.uid,
+        unitUid: unit.uid,
+        category: "Reading",
+        subcategory: "Light Novel",
+        rawText: "旅を続けよう。",
+        source: "kyaru:reader",
+      },
+    ]);
+    expect(live.todayTotalCharacters).toBeGreaterThanOrEqual(7);
+
+    const unbound = await services.unbindUnitMedia(unit.uid);
+    expect(unbound.mediaAssetUri).toBeNull();
+    expect(JSON.parse(unbound.readerProgressJson).epub.highlights).toHaveLength(
+      1,
+    );
+  });
 });

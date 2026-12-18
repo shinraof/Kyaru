@@ -486,7 +486,239 @@ export interface AppServices {
   resolveSyncConflict(req: SyncConflictResolveRequest): Promise<SyncRunResult>;
   replaceLocalFromRemote(): Promise<SyncRunResult>;
   forcePublishLocal(): Promise<SyncRunResult>;
+
+  // Milestone 6 — Media Asset Binding, Hoshi Progress & Reader Telemetry
+  inspectUnitMediaAsset(unitUid: string): Promise<MediaAssetInfo>;
+  bindUnitLocalMedia(unitUid: string, localPath: string): Promise<MediaAssetInfo>;
+  bindUnitStreamMedia(unitUid: string, streamUrl: string): Promise<MediaAssetInfo>;
+  uploadUnitMediaFile(
+    unitUid: string,
+    fileName: string,
+    bytes: Uint8Array,
+  ): Promise<MediaAssetInfo>;
+  unbindUnitMedia(unitUid: string): Promise<Unit>;
+  relinkWorkMediaFolder(
+    workUid: string,
+    folderPath: string,
+  ): Promise<RelinkWorkAssetsResult>;
+  saveUnitReaderProgress(input: SaveUnitReaderProgressInput): Promise<Unit>;
+  listContinueImmersion(limit?: number): Promise<ContinueImmersionEntry[]>;
+  resolveUnitMediaStreamUrl(
+    unitUid: string,
+    mediaAssetUri: string | null,
+  ): string | null;
+  subscribeFileDrop(onDrop: DesktopFileDropHandler): Promise<() => void>;
+  ingestReadingEvents(events: ReadingEventInput[]): Promise<LiveStatsSnapshot>;
+  ingestHeartbeat(heartbeat: HeartbeatEventInput): Promise<LiveStatsSnapshot>;
+  ingestBreakEvent(event: BreakEventInput): Promise<LiveStatsSnapshot>;
+  ingestLookupEvent(event: LookupEventInput): Promise<LiveStatsSnapshot>;
+  ingestMiningEvent(event: MiningEventInput): Promise<LiveStatsSnapshot>;
 }
+
+export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
+
+export type MediaAssetSourceKind =
+  | "none"
+  | "managed"
+  | "local_path"
+  | "remote_stream";
+
+export type HoshiHighlightColor =
+  | "yellow"
+  | "green"
+  | "blue"
+  | "pink"
+  | "purple";
+
+export interface HoshiEpubBookmark {
+  chapterIndex: number;
+  progress: number;
+  characterCount: number;
+}
+
+export interface HoshiHighlight {
+  id: string;
+  character: number;
+  offset: number;
+  text: string;
+  textFurigana?: string | null;
+  color: HoshiHighlightColor;
+  createdAt: number;
+}
+
+export interface HoshiSasayakiProgress {
+  lastPosition: number;
+  delay: number;
+  rate: number;
+  volume: number;
+  audioPath?: string | null;
+}
+
+export interface HoshiEpubProgress {
+  bookmark?: HoshiEpubBookmark | null;
+  highlights: HoshiHighlight[];
+  sasayaki?: HoshiSasayakiProgress | null;
+  bookId?: string | null;
+  fontSize?: number | null;
+  layoutMode?: "vertical" | "horizontal" | string | null;
+}
+
+export interface MangaReaderProgress {
+  currentPage: number;
+  totalPages: number;
+  pageMode?: "single" | "spread" | "long_strip" | string | null;
+  readingDirection?: "rtl" | "ltr" | string | null;
+  zoomMode?: string | null;
+}
+
+export interface MediaPlaybackProgress {
+  positionSeconds: number;
+  durationSeconds: number;
+  playbackRate: number;
+  subtitleTrack?: string | null;
+  audioTrack?: string | null;
+  subtitleOffsetSeconds?: number | null;
+}
+
+export interface UnitReaderProgress {
+  schemaVersion: number;
+  activeSurface?: "epub" | "manga" | "video" | "audio" | string | null;
+  percentComplete: number;
+  epub?: HoshiEpubProgress | null;
+  manga?: MangaReaderProgress | null;
+  playback?: MediaPlaybackProgress | null;
+  updatedAt: number;
+  lastOpenedAt?: number | null;
+  [extraKey: string]: unknown;
+}
+
+export interface MediaAssetInfo {
+  unitUid: string;
+  workUid: string;
+  sourceKind: MediaAssetSourceKind;
+  mediaAssetUri: string | null;
+  mediaAssetSha256: string | null;
+  assetKind: MediaAssetKind | null;
+  mimeType: string | null;
+  fileName: string | null;
+  sizeBytes: number | null;
+  exists: boolean;
+}
+
+export interface SaveUnitReaderProgressInput {
+  unitUid: string;
+  progress: UnitReaderProgress;
+  markOpened?: boolean;
+  autoSetOngoing?: boolean;
+}
+
+export interface RelinkedUnitMatch {
+  unitUid: string;
+  matchedBy: string;
+  fileName: string;
+  mediaAssetUri: string;
+  mediaAssetSha256: string | null;
+}
+
+export interface RelinkWorkAssetsResult {
+  workUid: string;
+  folderPath: string;
+  matchedCount: number;
+  skippedCount: number;
+  unmatchedUnitUids: string[];
+  matches: RelinkedUnitMatch[];
+}
+
+export interface ContinueImmersionEntry {
+  workUid: string;
+  workTitle: string;
+  workVariant: string;
+  category: MediaCategory;
+  subcategory: string;
+  coverBlobSha256: string | null;
+  unit: Unit;
+  progress: UnitReaderProgress;
+  lastActivityAt: number;
+}
+
+export interface ReadingEventInput {
+  eventUid?: string;
+  workUid?: string;
+  title?: string;
+  variant?: string;
+  category?: MediaCategory;
+  subcategory?: string;
+  unitUid?: string;
+  unitNumberLabel?: string;
+  rawText: string;
+  pagesDelta?: number;
+  mediaPositionMs?: number;
+  revision?: number;
+  source?: string;
+  externalLineId?: string;
+  dedupeConsecutive?: boolean;
+  ankiNoteId?: number;
+  timestampMs?: number;
+}
+
+export interface HeartbeatEventInput {
+  workUid?: string;
+  title?: string;
+  variant?: string;
+  category?: MediaCategory;
+  unitUid?: string;
+  unitNumberLabel?: string;
+  wallDeltaMs: number;
+  mediaDurationDeltaMs?: number;
+  playbackSpeed?: number;
+  paused?: boolean;
+  focused?: boolean;
+  timestampMs?: number;
+}
+
+export interface BreakEventInput {
+  eventUid?: string;
+  workUid?: string;
+  kind: "pause" | "lookup_open" | "lookup_close" | "window_unfocus";
+  timestampMs?: number;
+}
+
+export interface LookupEventInput {
+  eventUid?: string;
+  workUid?: string;
+  title?: string;
+  variant?: string;
+  category?: MediaCategory;
+  unitUid?: string;
+  unitNumberLabel?: string;
+  readingEventUid?: string;
+  headword: string;
+  reading?: string;
+  surface?: string;
+  contextSentence?: string;
+  dwellMs?: number;
+  timestampMs?: number;
+}
+
+export interface MiningEventInput {
+  eventUid?: string;
+  workUid?: string;
+  title?: string;
+  variant?: string;
+  category?: MediaCategory;
+  unitUid?: string;
+  unitNumberLabel?: string;
+  readingEventUid?: string;
+  lookupEventUid?: string;
+  ankiNoteId?: number;
+  headword: string;
+  reading?: string;
+  hasAudio?: boolean;
+  hasScreenshot?: boolean;
+  timestampMs?: number;
+}
+
+export type DesktopFileDropHandler = (paths: string[]) => void;
 
 export interface SystemThemePalette {
   source: string;

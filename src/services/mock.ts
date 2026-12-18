@@ -13,6 +13,7 @@ import type {
   BulkSentenceActionResult,
   ComprehensionQueryRequest,
   ComprehensionSummary,
+  ContinueImmersionEntry,
   CreateTagInput,
   CreateWorkInput,
   DailyLookupDensityPoint,
@@ -27,6 +28,7 @@ import type {
   GsmImportPreview,
   GsmImportResult,
   HeatmapCell,
+  HeartbeatEventInput,
   HourlyRhythmBin,
   KanjiDetailResponse,
   KanjiGridCell,
@@ -36,11 +38,19 @@ import type {
   LinguisticsQueryRequest,
   LinguisticsSnapshot,
   LiveStatsSnapshot,
+  LookupEventInput,
   ManualSessionInput,
+  MediaAssetInfo,
+  MediaAssetKind,
+  MediaAssetSourceKind,
   MediaCategory,
+  MiningEventInput,
   NlpBackfillResult,
   NoveltyBucketPoint,
   RangeBucketSeriesPoint,
+  ReadingEventInput,
+  RelinkWorkAssetsResult,
+  SaveUnitReaderProgressInput,
   SentenceCleanupPreviewRequest,
   SentenceCleanupPreviewResponse,
   SentenceContextResponse,
@@ -58,6 +68,7 @@ import type {
   TelemetryConfigResponse,
   TodaySummary,
   Unit,
+  UnitReaderProgress,
   UpdateWorkInput,
   UpsertUnitInput,
   WeekdayRhythmBin,
@@ -412,11 +423,55 @@ export function createMockServices(): AppServices {
         durationSeconds: 0,
         coverBlobSha256: "cov-bookworm",
         trackingStatus: "Ongoing",
-        mediaAssetUri: null,
-        mediaAssetSha256: null,
-        readerProgressJson: "{}",
+        mediaAssetUri:
+          "managed://1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b.epub",
+        mediaAssetSha256:
+          "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b",
+        readerProgressJson: JSON.stringify({
+          schemaVersion: 1,
+          activeSurface: "epub",
+          percentComplete: 42,
+          epub: {
+            bookmark: {
+              chapterIndex: 4,
+              progress: 0.42,
+              characterCount: 45360,
+            },
+            highlights: [
+              {
+                id: "hl-demo-1",
+                character: 1200,
+                offset: 14,
+                text: "植物紙",
+                textFurigana: "しょくぶつし",
+                color: "yellow",
+                createdAt: nowMs - 7_200_000,
+              },
+              {
+                id: "hl-demo-2",
+                character: 3820,
+                offset: 6,
+                text: "洗礼式",
+                textFurigana: "せんれいしき",
+                color: "purple",
+                createdAt: nowMs - 3_600_000,
+              },
+            ],
+            sasayaki: {
+              lastPosition: 184.5,
+              delay: 0,
+              rate: 1.0,
+              volume: 0.9,
+              audioPath: "bookworm_vol3.m4b",
+            },
+            fontSize: 20,
+            layoutMode: "vertical",
+          },
+          updatedAt: nowMs - 1_800_000,
+          lastOpenedAt: nowMs - 1_800_000,
+        }),
         createdAt: nowMs - 86_400_000 * 7,
-        updatedAt: nowMs - 3_600_000,
+        updatedAt: nowMs - 1_800_000,
         updatedByDeviceId: "mock-device",
       },
     ],
@@ -439,6 +494,43 @@ export function createMockServices(): AppServices {
         readerProgressJson: "{}",
         createdAt: nowMs - 86_400_000 * 30,
         updatedAt: nowMs - 86_400_000 * 20,
+        updatedByDeviceId: "mock-device",
+      },
+    ],
+    [
+      "unit-yt-2",
+      {
+        uid: "unit-yt-2",
+        workUid: "work-yotsuba",
+        unitKind: "volume",
+        sortIndex: 2,
+        numberLabel: "2",
+        title: "よつばと! 2",
+        characterCount: 19200,
+        pageCount: 208,
+        durationSeconds: 0,
+        coverBlobSha256: "cov-yotsuba",
+        trackingStatus: "Ongoing",
+        mediaAssetUri:
+          "managed://2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c.cbz",
+        mediaAssetSha256:
+          "2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c",
+        readerProgressJson: JSON.stringify({
+          schemaVersion: 1,
+          activeSurface: "manga",
+          percentComplete: 62.5,
+          manga: {
+            currentPage: 130,
+            totalPages: 208,
+            pageMode: "spread",
+            readingDirection: "rtl",
+            zoomMode: "fit_height",
+          },
+          updatedAt: nowMs - 5_400_000,
+          lastOpenedAt: nowMs - 5_400_000,
+        }),
+        createdAt: nowMs - 86_400_000 * 12,
+        updatedAt: nowMs - 5_400_000,
         updatedByDeviceId: "mock-device",
       },
     ],
@@ -478,9 +570,25 @@ export function createMockServices(): AppServices {
         durationSeconds: 1440,
         coverBlobSha256: "cov-frieren",
         trackingStatus: "Ongoing",
-        mediaAssetUri: null,
-        mediaAssetSha256: null,
-        readerProgressJson: "{}",
+        mediaAssetUri:
+          "managed://3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d.mkv",
+        mediaAssetSha256:
+          "3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d",
+        readerProgressJson: JSON.stringify({
+          schemaVersion: 1,
+          activeSurface: "video",
+          percentComplete: 42.7,
+          playback: {
+            positionSeconds: 615,
+            durationSeconds: 1440,
+            playbackRate: 1.0,
+            subtitleTrack: "Japanese (UTF-8)",
+            audioTrack: "Japanese 2.0",
+            subtitleOffsetSeconds: 0,
+          },
+          updatedAt: nowMs - 7_200_000,
+          lastOpenedAt: nowMs - 7_200_000,
+        }),
         createdAt: nowMs - 86_400_000 * 24,
         updatedAt: nowMs - 7_200_000,
         updatedByDeviceId: "mock-device",
@@ -721,6 +829,115 @@ export function createMockServices(): AppServices {
       },
     ],
   ]);
+
+  const inferMockAssetMeta = (
+    nameOrUri: string,
+  ): { ext: string; mimeType: string; assetKind: MediaAssetKind } | null => {
+    const cleaned = nameOrUri.split("?")[0]?.split("#")[0] ?? "";
+    const dot = cleaned.lastIndexOf(".");
+    if (dot < 0) return null;
+    const ext = cleaned.slice(dot + 1).trim().toLowerCase();
+    const table: Record<
+      string,
+      { mimeType: string; assetKind: MediaAssetKind }
+    > = {
+      epub: { mimeType: "application/epub+zip", assetKind: "epub" },
+      cbz: { mimeType: "application/vnd.comicbook+zip", assetKind: "manga" },
+      cbr: { mimeType: "application/vnd.comicbook-rar", assetKind: "manga" },
+      zip: { mimeType: "application/zip", assetKind: "manga" },
+      pdf: { mimeType: "application/pdf", assetKind: "manga" },
+      mokuro: { mimeType: "application/json", assetKind: "manga" },
+      mp4: { mimeType: "video/mp4", assetKind: "video" },
+      m4v: { mimeType: "video/mp4", assetKind: "video" },
+      mkv: { mimeType: "video/x-matroska", assetKind: "video" },
+      webm: { mimeType: "video/webm", assetKind: "video" },
+      avi: { mimeType: "video/x-msvideo", assetKind: "video" },
+      mov: { mimeType: "video/quicktime", assetKind: "video" },
+      mp3: { mimeType: "audio/mpeg", assetKind: "audio" },
+      m4a: { mimeType: "audio/mp4", assetKind: "audio" },
+      m4b: { mimeType: "audio/mp4", assetKind: "audio" },
+      flac: { mimeType: "audio/flac", assetKind: "audio" },
+      ogg: { mimeType: "audio/ogg", assetKind: "audio" },
+      opus: { mimeType: "audio/opus", assetKind: "audio" },
+      wav: { mimeType: "audio/wav", assetKind: "audio" },
+      aac: { mimeType: "audio/aac", assetKind: "audio" },
+    };
+    const match = table[ext];
+    return match ? { ext, ...match } : null;
+  };
+
+  const computeMockSha256Hex = (bytes: Uint8Array): string => {
+    const words = new Uint32Array(8).fill(0x6a09e667);
+    for (let i = 0; i < bytes.length; i += 1) {
+      const idx = i % 8;
+      words[idx] =
+        (Math.imul(words[idx] ^ bytes[i] ^ (i + 1), 0x01000193) + 0x9e3779b9) >>>
+        0;
+      words[(idx + 3) % 8] =
+        ((words[(idx + 3) % 8] << 5) | (words[(idx + 3) % 8] >>> 27) ^ words[idx]) >>>
+        0;
+    }
+    return Array.from(words)
+      .map((w) => w.toString(16).padStart(8, "0"))
+      .join("");
+  };
+
+  const mockMediaBlobs = new Map<
+    string,
+    {
+      objectUrl: string;
+      sizeBytes: number;
+      fileName: string;
+      mimeType: string;
+      assetKind: MediaAssetKind;
+    }
+  >();
+
+  const buildMockAssetInfo = (unit: Unit): MediaAssetInfo => {
+    const uri = unit.mediaAssetUri?.trim() || null;
+    if (!uri) {
+      return {
+        unitUid: unit.uid,
+        workUid: unit.workUid,
+        sourceKind: "none",
+        mediaAssetUri: null,
+        mediaAssetSha256: unit.mediaAssetSha256,
+        assetKind: null,
+        mimeType: null,
+        fileName: null,
+        sizeBytes: null,
+        exists: false,
+      };
+    }
+    const blobEntry = mockMediaBlobs.get(unit.uid);
+    const meta = inferMockAssetMeta(blobEntry?.fileName ?? uri);
+    const fileName =
+      blobEntry?.fileName ??
+      uri.split("?")[0]?.split("#")[0]?.replace(/\\/g, "/").split("/").pop() ??
+      null;
+    const sourceKind: MediaAssetSourceKind = /^https?:\/\//i.test(uri)
+      ? "remote_stream"
+      : uri.startsWith("managed://")
+        ? "managed"
+        : "local_path";
+    return {
+      unitUid: unit.uid,
+      workUid: unit.workUid,
+      sourceKind,
+      mediaAssetUri: uri,
+      mediaAssetSha256: unit.mediaAssetSha256,
+      assetKind: blobEntry?.assetKind ?? meta?.assetKind ?? null,
+      mimeType:
+        blobEntry?.mimeType ??
+        meta?.mimeType ??
+        (sourceKind === "remote_stream" ? "application/octet-stream" : null),
+      fileName,
+      sizeBytes:
+        blobEntry?.sizeBytes ??
+        (sourceKind === "managed" ? 2_450_000 : null),
+      exists: true,
+    };
+  };
 
   const liveListeners = new Set<(snap: LiveStatsSnapshot) => void>();
 
@@ -3279,6 +3496,486 @@ export function createMockServices(): AppServices {
         pushedChunks: 1,
         invalidatedDates: [],
       };
+    },
+
+    async inspectUnitMediaAsset(unitUid: string): Promise<MediaAssetInfo> {
+      const unit = units.get(unitUid);
+      if (!unit) {
+        throw new Error(`Unit not found: ${unitUid}`);
+      }
+      return buildMockAssetInfo(unit);
+    },
+
+    async bindUnitLocalMedia(
+      unitUid: string,
+      localPath: string,
+    ): Promise<MediaAssetInfo> {
+      const unit = units.get(unitUid);
+      if (!unit) {
+        throw new Error(`Unit not found: ${unitUid}`);
+      }
+      const trimmed = localPath.trim();
+      if (!trimmed) {
+        throw new Error("Local media file path cannot be empty");
+      }
+      const meta = inferMockAssetMeta(trimmed);
+      if (!meta) {
+        throw new Error(`Unsupported media file extension for '${trimmed}'`);
+      }
+      mockMediaBlobs.delete(unitUid);
+      const updated: Unit = {
+        ...unit,
+        mediaAssetUri: trimmed,
+        mediaAssetSha256: computeMockSha256Hex(new TextEncoder().encode(trimmed)),
+        updatedAt: Date.now(),
+      };
+      units.set(unitUid, updated);
+      return buildMockAssetInfo(updated);
+    },
+
+    async bindUnitStreamMedia(
+      unitUid: string,
+      streamUrl: string,
+    ): Promise<MediaAssetInfo> {
+      const unit = units.get(unitUid);
+      if (!unit) {
+        throw new Error(`Unit not found: ${unitUid}`);
+      }
+      const trimmed = streamUrl.trim();
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(trimmed);
+      } catch {
+        throw new Error("Invalid stream URL");
+      }
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        throw new Error("Stream URL must use http:// or https://");
+      }
+      mockMediaBlobs.delete(unitUid);
+      const updated: Unit = {
+        ...unit,
+        mediaAssetUri: parsedUrl.toString(),
+        mediaAssetSha256: null,
+        updatedAt: Date.now(),
+      };
+      units.set(unitUid, updated);
+      return buildMockAssetInfo(updated);
+    },
+
+    async uploadUnitMediaFile(
+      unitUid: string,
+      fileName: string,
+      bytes: Uint8Array,
+    ): Promise<MediaAssetInfo> {
+      const unit = units.get(unitUid);
+      if (!unit) {
+        throw new Error(`Unit not found: ${unitUid}`);
+      }
+      if (bytes.length === 0) {
+        throw new Error("Uploaded media file cannot be empty");
+      }
+      const meta = inferMockAssetMeta(fileName);
+      if (!meta) {
+        throw new Error(`Unsupported media file type for '${fileName}'`);
+      }
+      const sha = computeMockSha256Hex(bytes);
+      const managedUri = `managed://${sha}.${meta.ext}`;
+      const objectUrl =
+        typeof URL.createObjectURL === "function"
+          ? URL.createObjectURL(new Blob([bytes as BlobPart], { type: meta.mimeType }))
+          : `mock://blob/${sha}.${meta.ext}`;
+      mockMediaBlobs.set(unitUid, {
+        objectUrl,
+        sizeBytes: bytes.length,
+        fileName,
+        mimeType: meta.mimeType,
+        assetKind: meta.assetKind,
+      });
+      const updated: Unit = {
+        ...unit,
+        mediaAssetUri: managedUri,
+        mediaAssetSha256: sha,
+        updatedAt: Date.now(),
+      };
+      units.set(unitUid, updated);
+      return buildMockAssetInfo(updated);
+    },
+
+    async unbindUnitMedia(unitUid: string): Promise<Unit> {
+      const unit = units.get(unitUid);
+      if (!unit) {
+        throw new Error(`Unit not found: ${unitUid}`);
+      }
+      mockMediaBlobs.delete(unitUid);
+      const updated: Unit = {
+        ...unit,
+        mediaAssetUri: null,
+        mediaAssetSha256: null,
+        updatedAt: Date.now(),
+      };
+      units.set(unitUid, updated);
+      return { ...updated };
+    },
+
+    async relinkWorkMediaFolder(
+      workUid: string,
+      folderPath: string,
+    ): Promise<RelinkWorkAssetsResult> {
+      const work = works.get(workUid);
+      if (!work) {
+        throw new Error(`Work not found: ${workUid}`);
+      }
+      const cleanFolder = folderPath.trim().replace(/[\\/]+$/, "");
+      if (!cleanFolder) {
+        throw new Error("Folder path cannot be empty");
+      }
+      const workUnits = Array.from(units.values())
+        .filter((u) => u.workUid === workUid)
+        .sort((a, b) => a.sortIndex - b.sortIndex);
+      const ext =
+        work.category === "Watching"
+          ? "mkv"
+          : work.category === "Listening"
+            ? "mp3"
+            : work.subcategory.toLowerCase().includes("manga")
+              ? "cbz"
+              : "epub";
+
+      const matches: RelinkWorkAssetsResult["matches"] = [];
+      const unmatchedUnitUids: string[] = [];
+      let skippedCount = 0;
+
+      for (const u of workUnits) {
+        if (
+          u.mediaAssetUri &&
+          (u.mediaAssetUri.startsWith("managed://") ||
+            /^https?:\/\//i.test(u.mediaAssetUri))
+        ) {
+          skippedCount += 1;
+          continue;
+        }
+        const label = u.numberLabel || String(u.sortIndex);
+        const fileName = `${work.title}_${label}.${ext}`;
+        const fullPath = `${cleanFolder}/${fileName}`;
+        const sha =
+          u.mediaAssetSha256 ??
+          computeMockSha256Hex(new TextEncoder().encode(fullPath));
+        const updated: Unit = {
+          ...u,
+          mediaAssetUri: fullPath,
+          mediaAssetSha256: sha,
+          updatedAt: Date.now(),
+        };
+        units.set(u.uid, updated);
+        matches.push({
+          unitUid: u.uid,
+          matchedBy: u.mediaAssetSha256 ? "sha256" : "number_label",
+          fileName,
+          mediaAssetUri: fullPath,
+          mediaAssetSha256: sha,
+        });
+      }
+
+      return {
+        workUid,
+        folderPath: cleanFolder,
+        matchedCount: matches.length,
+        skippedCount,
+        unmatchedUnitUids,
+        matches,
+      };
+    },
+
+    async saveUnitReaderProgress(
+      input: SaveUnitReaderProgressInput,
+    ): Promise<Unit> {
+      const unit = units.get(input.unitUid);
+      if (!unit) {
+        throw new Error(`Unit not found: ${input.unitUid}`);
+      }
+      let existingLastOpened: number | null = null;
+      try {
+        const parsedPrev = JSON.parse(unit.readerProgressJson || "{}") as Partial<UnitReaderProgress>;
+        if (typeof parsedPrev.lastOpenedAt === "number") {
+          existingLastOpened = parsedPrev.lastOpenedAt;
+        }
+      } catch {
+        // ignore invalid existing json
+      }
+      const now = Date.now();
+      let pct =
+        typeof input.progress.percentComplete === "number" &&
+        Number.isFinite(input.progress.percentComplete)
+          ? input.progress.percentComplete
+          : 0;
+      if (pct <= 0) {
+        if (input.progress.epub?.bookmark) {
+          pct = input.progress.epub.bookmark.progress * 100;
+        } else if (
+          input.progress.manga &&
+          input.progress.manga.totalPages > 0
+        ) {
+          pct =
+            (input.progress.manga.currentPage / input.progress.manga.totalPages) *
+            100;
+        } else if (
+          input.progress.playback &&
+          input.progress.playback.durationSeconds > 0
+        ) {
+          pct =
+            (input.progress.playback.positionSeconds /
+              input.progress.playback.durationSeconds) *
+            100;
+        }
+      }
+      pct = Math.max(0, Math.min(100, pct));
+
+      const normalizedProgress: UnitReaderProgress = {
+        ...input.progress,
+        schemaVersion: 1,
+        percentComplete: pct,
+        updatedAt: now,
+        lastOpenedAt: input.markOpened
+          ? now
+          : (input.progress.lastOpenedAt ?? existingLastOpened),
+      };
+
+      const nextStatus =
+        input.autoSetOngoing &&
+        unit.trackingStatus === "Not Started" &&
+        (pct > 0 || Boolean(input.markOpened))
+          ? "Ongoing"
+          : unit.trackingStatus;
+
+      const updated: Unit = {
+        ...unit,
+        readerProgressJson: JSON.stringify(normalizedProgress),
+        trackingStatus: nextStatus,
+        updatedAt: now,
+      };
+      units.set(unit.uid, updated);
+      return { ...updated };
+    },
+
+    async listContinueImmersion(
+      limit = 8,
+    ): Promise<ContinueImmersionEntry[]> {
+      const entries: ContinueImmersionEntry[] = [];
+      for (const u of units.values()) {
+        const work = works.get(u.workUid);
+        if (!work || work.status !== "Active") continue;
+        if (u.trackingStatus === "Complete" || u.trackingStatus === "Dropped") {
+          continue;
+        }
+        const hasAsset = Boolean(u.mediaAssetUri && u.mediaAssetUri.trim() !== "");
+        const trimmedJson = (u.readerProgressJson || "").trim();
+        const hasProgress = trimmedJson !== "" && trimmedJson !== "{}";
+        if (!hasAsset && !hasProgress) continue;
+
+        let progress: UnitReaderProgress = {
+          schemaVersion: 1,
+          percentComplete: 0,
+          updatedAt: u.updatedAt,
+          lastOpenedAt: null,
+        };
+        if (hasProgress) {
+          try {
+            progress = {
+              ...progress,
+              ...(JSON.parse(trimmedJson) as Partial<UnitReaderProgress>),
+            };
+          } catch {
+            // fallback to default progress
+          }
+        }
+        const lastActivityAt = Math.max(
+          progress.lastOpenedAt ?? 0,
+          progress.updatedAt ?? 0,
+          u.updatedAt,
+        );
+        entries.push({
+          workUid: work.uid,
+          workTitle: work.title,
+          workVariant: work.variant,
+          category: work.category,
+          subcategory: work.subcategory,
+          coverBlobSha256: work.coverBlobSha256,
+          unit: { ...u },
+          progress,
+          lastActivityAt,
+        });
+      }
+      entries.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+      return entries.slice(0, Math.max(1, Math.min(32, limit)));
+    },
+
+    resolveUnitMediaStreamUrl(
+      unitUid: string,
+      mediaAssetUri: string | null,
+    ): string | null {
+      const trimmed = mediaAssetUri?.trim();
+      if (!trimmed) return null;
+      if (/^(https?|blob|data):/i.test(trimmed)) {
+        return trimmed;
+      }
+      return mockMediaBlobs.get(unitUid)?.objectUrl ?? null;
+    },
+
+    async subscribeFileDrop(): Promise<() => void> {
+      return () => {};
+    },
+
+    async ingestReadingEvents(
+      events: ReadingEventInput[],
+    ): Promise<LiveStatsSnapshot> {
+      for (const ev of events) {
+        const work =
+          (ev.workUid ? works.get(ev.workUid) : undefined) ??
+          Array.from(works.values()).find((w) => w.title === ev.title) ??
+          Array.from(works.values())[0];
+        if (!work) continue;
+        const unit = ev.unitUid ? units.get(ev.unitUid) : undefined;
+        let session = sessions.find(
+          (s) =>
+            s.anchorDate === today &&
+            s.workUid === work.uid &&
+            s.source === "live",
+        );
+        if (!session) {
+          session = {
+            uid: nextUid("sess"),
+            workUid: work.uid,
+            workTitle: work.title,
+            workVariant: work.variant,
+            unitUid: unit?.uid ?? null,
+            unitLabel: unit ? `#${unit.numberLabel}` : null,
+            source: "live",
+            category: ev.category ?? work.category,
+            workCategory: work.category,
+            subcategory: ev.subcategory ?? work.subcategory,
+            anchorDate: today,
+            datePrecision: "day",
+            activeReadingSeconds: 15,
+            lookupSeconds: 0,
+            mediaDurationSeconds: 0,
+            charactersRead: 0,
+            pagesRead: 0,
+            lookupsCount: 0,
+            cardsMined: 0,
+            notes: "",
+            isEventBacked: true,
+            updatedAt: Date.now(),
+          };
+          sessions.unshift(session);
+        }
+        session.charactersRead += ev.rawText.trim().length;
+        session.pagesRead += Math.max(0, ev.pagesDelta ?? 0);
+        session.activeReadingSeconds += 5;
+        session.updatedAt = Date.now();
+      }
+      notifyLiveListeners();
+      return buildLiveStats();
+    },
+
+    async ingestHeartbeat(
+      heartbeat: HeartbeatEventInput,
+    ): Promise<LiveStatsSnapshot> {
+      const work =
+        (heartbeat.workUid ? works.get(heartbeat.workUid) : undefined) ??
+        Array.from(works.values())[0];
+      if (work) {
+        let session = sessions.find(
+          (s) =>
+            s.anchorDate === today &&
+            s.workUid === work.uid &&
+            s.source === "live",
+        );
+        if (!session) {
+          const unit = heartbeat.unitUid ? units.get(heartbeat.unitUid) : undefined;
+          session = {
+            uid: nextUid("sess"),
+            workUid: work.uid,
+            workTitle: work.title,
+            workVariant: work.variant,
+            unitUid: unit?.uid ?? null,
+            unitLabel: unit ? `#${unit.numberLabel}` : null,
+            source: "live",
+            category: heartbeat.category ?? work.category,
+            workCategory: work.category,
+            subcategory: work.subcategory,
+            anchorDate: today,
+            datePrecision: "day",
+            activeReadingSeconds: 0,
+            lookupSeconds: 0,
+            mediaDurationSeconds: 0,
+            charactersRead: 0,
+            pagesRead: 0,
+            lookupsCount: 0,
+            cardsMined: 0,
+            notes: "",
+            isEventBacked: true,
+            updatedAt: Date.now(),
+          };
+          sessions.unshift(session);
+        }
+        if (!heartbeat.paused && (heartbeat.focused ?? true)) {
+          session.activeReadingSeconds += Math.max(
+            0,
+            Math.round(heartbeat.wallDeltaMs / 1000),
+          );
+          session.mediaDurationSeconds += Math.max(
+            0,
+            Math.round((heartbeat.mediaDurationDeltaMs ?? heartbeat.wallDeltaMs) / 1000),
+          );
+        }
+        session.updatedAt = Date.now();
+      }
+      notifyLiveListeners();
+      return buildLiveStats();
+    },
+
+    async ingestBreakEvent(): Promise<LiveStatsSnapshot> {
+      notifyLiveListeners();
+      return buildLiveStats();
+    },
+
+    async ingestLookupEvent(
+      event: LookupEventInput,
+    ): Promise<LiveStatsSnapshot> {
+      const work =
+        (event.workUid ? works.get(event.workUid) : undefined) ??
+        Array.from(works.values())[0];
+      if (work) {
+        const session = sessions.find(
+          (s) => s.anchorDate === today && s.workUid === work.uid && s.source === "live",
+        );
+        if (session) {
+          session.lookupsCount += 1;
+          session.lookupSeconds += Math.max(0, Math.round((event.dwellMs ?? 2000) / 1000));
+          session.updatedAt = Date.now();
+        }
+      }
+      notifyLiveListeners();
+      return buildLiveStats();
+    },
+
+    async ingestMiningEvent(
+      event: MiningEventInput,
+    ): Promise<LiveStatsSnapshot> {
+      const work =
+        (event.workUid ? works.get(event.workUid) : undefined) ??
+        Array.from(works.values())[0];
+      if (work) {
+        const session = sessions.find(
+          (s) => s.anchorDate === today && s.workUid === work.uid && s.source === "live",
+        );
+        if (session) {
+          session.cardsMined += 1;
+          session.updatedAt = Date.now();
+        }
+      }
+      notifyLiveListeners();
+      return buildLiveStats();
     },
   };
 }

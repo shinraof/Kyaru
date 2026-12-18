@@ -8,6 +8,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::covers::CoverStore;
 use crate::db::DbHandle;
+use crate::media_assets::MediaAssetStore;
 use crate::sync::SyncController;
 use crate::telemetry::config::TelemetryConfig;
 use crate::telemetry::TelemetryRuntime;
@@ -33,6 +34,7 @@ struct RunningHandle {
 pub struct HttpServerController {
     db: DbHandle,
     covers: CoverStore,
+    media_assets: MediaAssetStore,
     telemetry: TelemetryRuntime,
     sync: SyncController,
     inner: Arc<Mutex<Option<RunningHandle>>>,
@@ -43,12 +45,14 @@ impl HttpServerController {
     pub fn new(
         db: DbHandle,
         covers: CoverStore,
+        media_assets: MediaAssetStore,
         telemetry: TelemetryRuntime,
         sync: SyncController,
     ) -> Self {
         Self {
             db,
             covers,
+            media_assets,
             telemetry,
             sync,
             inner: Arc::new(Mutex::new(None)),
@@ -148,13 +152,22 @@ impl HttpServerController {
             ])
             .allow_headers([
                 header::CONTENT_TYPE,
+                header::RANGE,
                 HeaderName::from_static("x-kyaru-api"),
                 HeaderName::from_static("x-kechimochi-api"),
+                HeaderName::from_static("x-file-name"),
+            ])
+            .expose_headers([
+                header::ACCEPT_RANGES,
+                header::CONTENT_RANGE,
+                header::CONTENT_LENGTH,
+                header::CONTENT_TYPE,
             ]);
 
         let router = build_router_with_services(
             self.db.clone(),
             self.covers.clone(),
+            self.media_assets.clone(),
             self.telemetry.clone(),
             self.sync.clone(),
             WebApiOptions {

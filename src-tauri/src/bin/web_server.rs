@@ -39,8 +39,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ])
         .allow_headers([
             header::CONTENT_TYPE,
+            header::RANGE,
             HeaderName::from_static("x-kyaru-api"),
             HeaderName::from_static("x-kechimochi-api"),
+            HeaderName::from_static("x-file-name"),
+        ])
+        .expose_headers([
+            header::ACCEPT_RANGES,
+            header::CONTENT_RANGE,
+            header::CONTENT_LENGTH,
+            header::CONTENT_TYPE,
         ]);
 
     let db = DbHandle::open(&db_path)?;
@@ -52,6 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .to_path_buf();
     let covers_dir = app_data_dir.join("covers");
     let covers = CoverStore::new(covers_dir)?;
+    let media_assets = kyaru_lib::media_assets::MediaAssetStore::new(app_data_dir.join("media"))?;
     let telemetry = TelemetryRuntime::new(db.clone());
     let sync = kyaru_lib::sync::SyncController::new(
         app_data_dir,
@@ -71,7 +80,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         allow_lan: !addr.ip().is_loopback(),
         ..WebApiOptions::default()
     };
-    let app = build_router_with_services(db, covers, telemetry, sync, opts).layer(cors);
+    let app =
+        build_router_with_services(db, covers, media_assets, telemetry, sync, opts).layer(cors);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("Kyaru web server listening on http://{addr}");

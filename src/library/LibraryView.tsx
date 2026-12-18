@@ -44,6 +44,7 @@ interface LibraryViewProps {
   externalOpenWorkUid?: string | null;
   onExternalWorkHandled?: () => void;
   refreshNonce?: number;
+  onOpenReader?: (workUid: string, unitUid: string) => void;
 }
 
 export function LibraryView({
@@ -52,6 +53,7 @@ export function LibraryView({
   externalOpenWorkUid = null,
   onExternalWorkHandled,
   refreshNonce = 0,
+  onOpenReader,
 }: LibraryViewProps) {
   const [works, setWorks] = useState<WorkSummary[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
@@ -257,6 +259,7 @@ export function LibraryView({
             setSelectedWorkUid(null);
           }}
           onTitleChange={onTitleChange}
+          onOpenReader={onOpenReader}
         />
       )}
 

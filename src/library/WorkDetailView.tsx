@@ -1,10 +1,27 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowLeft, Clock, Download, Edit3, Plus, RefreshCw, Trash2 } from "lucide-react";
+import {
+  ArrowLeft,
+  BookOpen,
+  Clock,
+  Download,
+  Edit3,
+  FolderSync,
+  Link2,
+  Plus,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
 import { formatDuration, formatWorkSpeed } from "../dashboard/formatters";
 import { QuickLogModal } from "../dashboard/QuickLogModal";
 import { DiffMergeModal } from "../importers/DiffMergeModal";
 import { findRefreshableSource, type ProviderId } from "../importers";
+import { MediaAssetBindModal } from "../reader/MediaAssetBindModal";
+import {
+  formatUnitProgressSummary,
+  getMediaBadgeLabel,
+  parseUnitReaderProgress,
+} from "../reader/progress";
 import type {
   AppServices,
   TrackingStatus,
@@ -27,6 +44,7 @@ interface WorkDetailViewProps {
   onDetailChange: (detail: WorkDetail) => void;
   onWorkDeleted: (workUid: string) => void;
   onTitleChange: (title: string) => void;
+  onOpenReader?: (workUid: string, unitUid: string) => void;
 }
 
 const UNIT_KINDS: UnitKind[] = ["volume", "chapter", "episode", "route", "part"];
@@ -54,6 +72,7 @@ export function WorkDetailView({
   onDetailChange,
   onWorkDeleted,
   onTitleChange,
+  onOpenReader,
 }: WorkDetailViewProps) {
   const { activateWorkCover, clearWorkCover } = useTheme();
   const [detail, setDetail] = useState<WorkDetail | null>(null);
@@ -61,6 +80,11 @@ export function WorkDetailView({
   const [showQuickLog, setShowQuickLog] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [bindingUnit, setBindingUnit] = useState<Unit | null>(null);
+  const [showRelinkBar, setShowRelinkBar] = useState(false);
+  const [relinkFolder, setRelinkFolder] = useState("");
+  const [relinkBusy, setRelinkBusy] = useState(false);
+  const [relinkMessage, setRelinkMessage] = useState<string | null>(null);
 
   const [showUnitForm, setShowUnitForm] = useState(false);
   const [editingUnit, setEditingUnit] = useState<Unit | null>(null);
@@ -271,6 +295,36 @@ export function WorkDetailView({
   const totalUnitChars = units.reduce((acc, u) => acc + u.characterCount, 0);
   const completedUnits = units.filter((u) => u.trackingStatus === "Complete").length;
   const refreshSource = findRefreshableSource(work.extraData);
+  const resumeUnit =
+    units
+      .filter((u) => u.trackingStatus !== "Complete" && u.trackingStatus !== "Dropped")
+      .sort((a, b) => {
+        const pa = parseUnitReaderProgress(a.readerProgressJson);
+        const pb = parseUnitReaderProgress(b.readerProgressJson);
+        const ta = Math.max(pa.lastOpenedAt ?? 0, pa.updatedAt ?? 0, a.mediaAssetUri ? a.updatedAt : 0);
+        const tb = Math.max(pb.lastOpenedAt ?? 0, pb.updatedAt ?? 0, b.mediaAssetUri ? b.updatedAt : 0);
+        return tb - ta || a.sortIndex - b.sortIndex;
+      })[0] ?? units[0] ?? null;
+
+  const handleRelinkFolderSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const clean = relinkFolder.trim();
+    if (!clean) return;
+    setRelinkBusy(true);
+    setError(null);
+    setRelinkMessage(null);
+    try {
+      const res = await services.relinkWorkMediaFolder(work.uid, clean);
+      setRelinkMessage(
+        `Matched ${res.matchedCount} unit(s), skipped ${res.skippedCount}, unmatched ${res.unmatchedUnitUids.length}.`,
+      );
+      await loadDetail();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRelinkBusy(false);
+    }
+  };
 
   return (
     <div className="h-full overflow-y-auto">
@@ -286,6 +340,18 @@ export function WorkDetailView({
           </button>
 
           <div className="flex flex-wrap items-center gap-2">
+            {resumeUnit && onOpenReader && (
+              <button
+                type="button"
+                onClick={() => onOpenReader(work.uid, resumeUnit.uid)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--m3-primary)] px-3.5 py-1.5 text-sm font-semibold text-[var(--m3-on-primary)] hover:opacity-90 cursor-pointer"
+              >
+                <BookOpen className="h-4 w-4" />
+                {resumeUnit.mediaAssetUri || resumeUnit.readerProgressJson !== "{}"
+                  ? "Continue in Reader"
+                  : "Open in Reader"}
+              </button>
+            )}
             {refreshSource && (
               <button
                 type="button"
@@ -500,7 +566,7 @@ export function WorkDetailView({
         </section>
 
         <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-6">
-          <div className="mb-4 flex items-center justify-between">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-semibold text-[var(--text-primary)]">
                 Units ({units.length.toLocaleString()})
@@ -509,15 +575,57 @@ export function WorkDetailView({
                 Track individual volumes, chapters, routes, or episodes under this work.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={openNewUnit}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add Unit
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {units.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowRelinkBar((v) => !v);
+                    setRelinkMessage(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                >
+                  <FolderSync className="h-3.5 w-3.5" />
+                  Relink Folder
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={openNewUnit}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Unit
+              </button>
+            </div>
           </div>
+
+          {showRelinkBar && (
+            <form
+              onSubmit={handleRelinkFolderSubmit}
+              className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3"
+            >
+              <input
+                type="text"
+                value={relinkFolder}
+                onChange={(e) => setRelinkFolder(e.target.value)}
+                placeholder="/path/to/series/folder (matches SHA-256 first, then filename/number)"
+                className="min-w-[240px] flex-1 rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)]"
+              />
+              <button
+                type="submit"
+                disabled={relinkBusy || !relinkFolder.trim()}
+                className="rounded-lg bg-[var(--m3-primary)] px-3 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                {relinkBusy ? "Scanning..." : "Scan & Relink"}
+              </button>
+              {relinkMessage && (
+                <span className="w-full text-xs text-[var(--m3-primary)]">
+                  {relinkMessage}
+                </span>
+              )}
+            </form>
+          )}
 
           {showUnitForm && (
             <form
@@ -628,11 +736,11 @@ export function WorkDetailView({
             <div>
               <div className="grid grid-cols-12 border-b border-[var(--border-subtle)] pb-2 text-xs font-medium text-[var(--text-muted)]">
                 <div className="col-span-2 pr-2">Unit</div>
-                <div className="col-span-4 pr-2">Title</div>
-                <div className="col-span-2 pr-2 text-right">Chars</div>
+                <div className="col-span-4 pr-2">Title &amp; Media</div>
+                <div className="col-span-1 pr-2 text-right">Chars</div>
                 <div className="col-span-1 pr-2 text-right">Pages</div>
                 <div className="col-span-2 pr-2">Status</div>
-                <div className="col-span-1 text-right">Actions</div>
+                <div className="col-span-2 text-right">Actions</div>
               </div>
 
               <div
@@ -649,6 +757,12 @@ export function WorkDetailView({
                   {unitVirtualizer.getVirtualItems().map((vRow) => {
                     const unit = units[vRow.index];
                     const unitStats = telemetry?.perUnit.find((u) => u.unitUid === unit.uid);
+                    const mediaBadge = getMediaBadgeLabel(unit.mediaAssetUri);
+                    const progressLabel = formatUnitProgressSummary(
+                      parseUnitReaderProgress(unit.readerProgressJson),
+                      work.category,
+                      work.subcategory,
+                    );
                     return (
                       <div
                         key={unit.uid}
@@ -665,18 +779,28 @@ export function WorkDetailView({
                         <div className="col-span-2 truncate pr-2 text-xs font-medium text-[var(--text-secondary)]">
                           {unit.unitKind} {unit.numberLabel}
                         </div>
-                        <div className="col-span-4 truncate pr-2 text-[var(--text-primary)]">
-                          <span>{unit.title || "—"}</span>
+                        <div className="col-span-4 flex items-center gap-1.5 overflow-hidden pr-2 text-[var(--text-primary)]">
+                          <span className="truncate">{unit.title || "—"}</span>
+                          {mediaBadge && (
+                            <span className="shrink-0 rounded-full bg-[var(--m3-primary-container)] px-1.5 py-0.5 text-[10px] font-bold uppercase text-[var(--m3-on-primary-container)]">
+                              {mediaBadge}
+                            </span>
+                          )}
+                          {progressLabel && (
+                            <span className="shrink-0 rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--m3-primary)]">
+                              {progressLabel}
+                            </span>
+                          )}
                           {unitStats && (unitStats.activeSeconds > 0 || unitStats.charsRead > 0) && (
-                            <span className="ml-2 text-[11px] text-[var(--text-muted)]">
+                            <span className="hidden truncate text-[11px] text-[var(--text-muted)] xl:inline">
                               ({formatDuration(unitStats.activeSeconds + unitStats.lookupSeconds)}
                               {unitStats.charsRead > 0 ? ` · ${unitStats.charsRead.toLocaleString()} ch` : ""}
                               {unitStats.cph > 0 ? ` · ${Math.round(unitStats.cph).toLocaleString()} CPH` : ""})
                             </span>
                           )}
                         </div>
-                        <div className="col-span-2 pr-2 text-right tabular-nums text-xs text-[var(--text-secondary)]">
-                          {unit.characterCount.toLocaleString()}
+                        <div className="col-span-1 pr-2 text-right tabular-nums text-xs text-[var(--text-secondary)]">
+                          {unit.characterCount > 0 ? unit.characterCount.toLocaleString() : "—"}
                         </div>
                         <div className="col-span-1 pr-2 text-right tabular-nums text-xs text-[var(--text-secondary)]">
                           {unit.pageCount > 0 ? unit.pageCount.toLocaleString() : "—"}
@@ -699,8 +823,32 @@ export function WorkDetailView({
                             ))}
                           </select>
                         </div>
-                        <div className="col-span-1 text-right">
-                          <div className="inline-flex items-center gap-1">
+                        <div className="col-span-2 text-right">
+                          <div className="inline-flex items-center gap-0.5">
+                            {onOpenReader && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenReader(work.uid, unit.uid)}
+                                className="rounded p-1 text-[var(--m3-primary)] hover:bg-[var(--m3-primary-container)] cursor-pointer"
+                                aria-label="Open unit in reader"
+                                title="Open in Reader"
+                              >
+                                <BookOpen className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setBindingUnit(unit)}
+                              className={`rounded p-1 hover:bg-[var(--surface-hover)] cursor-pointer ${
+                                unit.mediaAssetUri
+                                  ? "text-[var(--m3-primary)]"
+                                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                              }`}
+                              aria-label="Bind unit media"
+                              title={unit.mediaAssetUri ? "Manage Bound Media" : "Bind Media File / URL"}
+                            >
+                              <Link2 className="h-3.5 w-3.5" />
+                            </button>
                             <button
                               type="button"
                               onClick={() => openEditUnit(unit)}
@@ -748,6 +896,26 @@ export function WorkDetailView({
           initialWorkUid={detail.work.uid}
           onLogged={() => void loadDetail()}
           onClose={() => setShowQuickLog(false)}
+        />
+      )}
+      {bindingUnit && detail && (
+        <MediaAssetBindModal
+          services={services}
+          work={detail.work}
+          unit={bindingUnit}
+          onClose={() => setBindingUnit(null)}
+          onUnitUpdated={(updatedUnit) => {
+            setBindingUnit(updatedUnit);
+            const nextDetail: WorkDetail = {
+              ...detail,
+              units: detail.units.map((u) =>
+                u.uid === updatedUnit.uid ? updatedUnit : u,
+              ),
+            };
+            setDetail(nextDetail);
+            onDetailChange(nextDetail);
+          }}
+          onOpenReader={onOpenReader}
         />
       )}
     </div>

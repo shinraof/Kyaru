@@ -1,15 +1,24 @@
 import type {
   AppServices,
   ApplyMetadataImportInput,
+  BreakEventInput,
+  ContinueImmersionEntry,
   CreateTagInput,
   CreateWorkInput,
   DashboardRangeRequest,
   DashboardRangeResponse,
   DashboardSnapshot,
+  HeartbeatEventInput,
   LibrarySnapshot,
   LibrarySnapshotRequest,
   LiveStatsSnapshot,
+  LookupEventInput,
   ManualSessionInput,
+  MediaAssetInfo,
+  MiningEventInput,
+  ReadingEventInput,
+  RelinkWorkAssetsResult,
+  SaveUnitReaderProgressInput,
   SessionSummary,
   Tag,
   TelemetryConfig,
@@ -397,6 +406,140 @@ export function createWebServices(baseUrl = ""): AppServices {
       return requestJson(api("/sync/recover/force-publish"), {
         method: "POST",
         body: "{}",
+      });
+    },
+    inspectUnitMediaAsset(unitUid: string): Promise<MediaAssetInfo> {
+      return requestJson<MediaAssetInfo>(
+        api(`/units/${encodeURIComponent(unitUid)}/media/info`),
+      );
+    },
+    bindUnitLocalMedia(
+      unitUid: string,
+      localPath: string,
+    ): Promise<MediaAssetInfo> {
+      return requestJson<MediaAssetInfo>(
+        api(`/units/${encodeURIComponent(unitUid)}/media/bind-path`),
+        {
+          method: "POST",
+          body: JSON.stringify({ localPath }),
+        },
+      );
+    },
+    bindUnitStreamMedia(
+      unitUid: string,
+      streamUrl: string,
+    ): Promise<MediaAssetInfo> {
+      return requestJson<MediaAssetInfo>(
+        api(`/units/${encodeURIComponent(unitUid)}/media/bind-url`),
+        {
+          method: "POST",
+          body: JSON.stringify({ streamUrl }),
+        },
+      );
+    },
+    uploadUnitMediaFile(
+      unitUid: string,
+      fileName: string,
+      bytes: Uint8Array,
+    ): Promise<MediaAssetInfo> {
+      const encodedName = encodeURIComponent(fileName);
+      return requestJson<MediaAssetInfo>(
+        api(
+          `/units/${encodeURIComponent(unitUid)}/media/upload?fileName=${encodedName}`,
+        ),
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-file-name": encodedName,
+          },
+          body: new Blob([bytes as BlobPart]),
+        },
+      );
+    },
+    unbindUnitMedia(unitUid: string): Promise<Unit> {
+      return requestJson<Unit>(
+        api(`/units/${encodeURIComponent(unitUid)}/media`),
+        {
+          method: "DELETE",
+        },
+      );
+    },
+    relinkWorkMediaFolder(
+      workUid: string,
+      folderPath: string,
+    ): Promise<RelinkWorkAssetsResult> {
+      return requestJson<RelinkWorkAssetsResult>(
+        api(`/works/${encodeURIComponent(workUid)}/media/relink-folder`),
+        {
+          method: "POST",
+          body: JSON.stringify({ folderPath }),
+        },
+      );
+    },
+    saveUnitReaderProgress(input: SaveUnitReaderProgressInput): Promise<Unit> {
+      return requestJson<Unit>(
+        api(`/units/${encodeURIComponent(input.unitUid)}/progress`),
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            progress: input.progress,
+            markOpened: input.markOpened ?? false,
+            autoSetOngoing: input.autoSetOngoing ?? false,
+          }),
+        },
+      );
+    },
+    listContinueImmersion(limit?: number): Promise<ContinueImmersionEntry[]> {
+      const qs = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+      return requestJson<ContinueImmersionEntry[]>(api(`/reader/continue${qs}`));
+    },
+    resolveUnitMediaStreamUrl(
+      unitUid: string,
+      mediaAssetUri: string | null,
+    ): string | null {
+      const trimmed = mediaAssetUri?.trim();
+      if (!trimmed) return null;
+      if (/^https?:\/\//i.test(trimmed)) {
+        return trimmed;
+      }
+      return api(`/units/${encodeURIComponent(unitUid)}/media`);
+    },
+    async subscribeFileDrop(): Promise<() => void> {
+      return () => {};
+    },
+    ingestReadingEvents(
+      events: ReadingEventInput[],
+    ): Promise<LiveStatsSnapshot> {
+      return requestJson<LiveStatsSnapshot>(api("/events/reading"), {
+        method: "POST",
+        body: JSON.stringify({ events }),
+      });
+    },
+    ingestHeartbeat(
+      heartbeat: HeartbeatEventInput,
+    ): Promise<LiveStatsSnapshot> {
+      return requestJson<LiveStatsSnapshot>(api("/events/heartbeat"), {
+        method: "POST",
+        body: JSON.stringify(heartbeat),
+      });
+    },
+    ingestBreakEvent(event: BreakEventInput): Promise<LiveStatsSnapshot> {
+      return requestJson<LiveStatsSnapshot>(api("/events/break"), {
+        method: "POST",
+        body: JSON.stringify(event),
+      });
+    },
+    ingestLookupEvent(event: LookupEventInput): Promise<LiveStatsSnapshot> {
+      return requestJson<LiveStatsSnapshot>(api("/events/lookup"), {
+        method: "POST",
+        body: JSON.stringify(event),
+      });
+    },
+    ingestMiningEvent(event: MiningEventInput): Promise<LiveStatsSnapshot> {
+      return requestJson<LiveStatsSnapshot>(api("/events/mining"), {
+        method: "POST",
+        body: JSON.stringify(event),
       });
     },
   };

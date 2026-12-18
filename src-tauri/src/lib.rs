@@ -7,6 +7,7 @@ pub mod db;
 pub mod goals;
 pub mod http_server;
 pub mod kechimochi_api;
+pub mod media_assets;
 pub mod nlp;
 pub mod remote_fetch;
 pub mod sync;
@@ -14,18 +15,287 @@ pub mod telemetry;
 pub mod theme;
 pub mod web_api;
 
-use tauri::{Emitter, Manager};
+use tauri::http::{header, Method, Request, Response, StatusCode};
+use tauri::{Emitter, Manager, UriSchemeContext, UriSchemeResponder};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::covers::CoverStore;
+use crate::db::library::get_unit_by_uid;
 use crate::db::DbHandle;
 use crate::http_server::HttpServerController;
+use crate::media_assets::{
+    infer_mime_fallback, parse_single_byte_range, resolve_unit_backing_file, ByteRangeError,
+    MediaAssetStore,
+};
 use crate::telemetry::config::load_telemetry_config;
 use crate::telemetry::rollups::rebuild_stale_rollups;
 use crate::telemetry::TelemetryRuntime;
 
+const MAX_PROTOCOL_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
+const MAX_PROTOCOL_FULL_BYTES: u64 = 256 * 1024 * 1024;
+
+fn build_protocol_response(
+    status: StatusCode,
+    content_type: &str,
+    extra_headers: &[(&str, String)],
+    body: Vec<u8>,
+) -> Response<Vec<u8>> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, v.as_str());
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+fn extract_protocol_unit_uid(request: &Request<Vec<u8>>) -> Option<String> {
+    let uri = request.uri();
+    let raw_path = uri.path();
+    let uid = if let Some(rest) = raw_path.strip_prefix("/unit/") {
+        rest
+    } else if uri.host() == Some("unit") {
+        raw_path.trim_start_matches('/')
+    } else {
+        return None;
+    };
+    let clean = uid.trim_matches('/');
+    if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..") {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+fn handle_kyaru_media_protocol<R: tauri::Runtime>(
+    ctx: UriSchemeContext<'_, R>,
+    request: Request<Vec<u8>>,
+    responder: UriSchemeResponder,
+) {
+    if request.method() == Method::OPTIONS {
+        let resp = build_protocol_response(
+            StatusCode::NO_CONTENT,
+            "text/plain",
+            &[
+                ("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".to_string()),
+                ("Access-Control-Allow-Headers", "Range".to_string()),
+                (
+                    "Access-Control-Expose-Headers",
+                    "Accept-Ranges, Content-Range, Content-Length, Content-Type".to_string(),
+                ),
+            ],
+            Vec::new(),
+        );
+        responder.respond(resp);
+        return;
+    }
+
+    let method = request.method().clone();
+    if method != Method::GET && method != Method::HEAD {
+        responder.respond(build_protocol_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "text/plain",
+            &[],
+            b"Method not allowed".to_vec(),
+        ));
+        return;
+    }
+
+    let Some(unit_uid) = extract_protocol_unit_uid(&request) else {
+        responder.respond(build_protocol_response(
+            StatusCode::BAD_REQUEST,
+            "text/plain",
+            &[],
+            b"Invalid kyaru-media asset path".to_vec(),
+        ));
+        return;
+    };
+
+    let range_header = request
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let app_handle = ctx.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        let db = app_handle.state::<DbHandle>().inner().clone();
+        let store = app_handle.state::<MediaAssetStore>().inner().clone();
+
+        let unit = match db.read(move |conn| get_unit_by_uid(conn, &unit_uid)).await {
+            Ok(u) => u,
+            Err(_) => {
+                responder.respond(build_protocol_response(
+                    StatusCode::NOT_FOUND,
+                    "text/plain",
+                    &[],
+                    b"Unit not found".to_vec(),
+                ));
+                return;
+            }
+        };
+
+        let Ok(Some(path)) = resolve_unit_backing_file(&unit, &store) else {
+            responder.respond(build_protocol_response(
+                StatusCode::NOT_FOUND,
+                "text/plain",
+                &[],
+                b"No local or managed media asset bound".to_vec(),
+            ));
+            return;
+        };
+
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(f) => f,
+            Err(_) => {
+                responder.respond(build_protocol_response(
+                    StatusCode::NOT_FOUND,
+                    "text/plain",
+                    &[],
+                    b"Media file missing on disk".to_vec(),
+                ));
+                return;
+            }
+        };
+
+        let Ok(meta) = file.metadata().await else {
+            responder.respond(build_protocol_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "text/plain",
+                &[],
+                b"Failed to stat media file".to_vec(),
+            ));
+            return;
+        };
+        if !meta.is_file() {
+            responder.respond(build_protocol_response(
+                StatusCode::NOT_FOUND,
+                "text/plain",
+                &[],
+                b"Media asset is not a regular file".to_vec(),
+            ));
+            return;
+        }
+
+        let total_len = meta.len();
+        let mime = infer_mime_fallback(&path.to_string_lossy());
+
+        if let Some(raw_range) = range_header {
+            let spec = match parse_single_byte_range(&raw_range, total_len) {
+                Ok(s) => s,
+                Err(ByteRangeError::Malformed) | Err(ByteRangeError::Unsatisfiable) => {
+                    responder.respond(build_protocol_response(
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        "text/plain",
+                        &[("Content-Range", format!("bytes */{total_len}"))],
+                        Vec::new(),
+                    ));
+                    return;
+                }
+            };
+
+            let end_inclusive = spec
+                .end_inclusive
+                .min(spec.start.saturating_add(MAX_PROTOCOL_RANGE_CHUNK - 1))
+                .min(total_len.saturating_sub(1));
+            let chunk_len = end_inclusive.saturating_sub(spec.start).saturating_add(1);
+            let headers = [
+                (
+                    "Content-Range",
+                    format!("bytes {}-{end_inclusive}/{total_len}", spec.start),
+                ),
+                ("Content-Length", chunk_len.to_string()),
+            ];
+
+            if method == Method::HEAD {
+                responder.respond(build_protocol_response(
+                    StatusCode::PARTIAL_CONTENT,
+                    mime,
+                    &headers,
+                    Vec::new(),
+                ));
+                return;
+            }
+
+            if file.seek(std::io::SeekFrom::Start(spec.start)).await.is_err() {
+                responder.respond(build_protocol_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "text/plain",
+                    &[],
+                    b"Seek failure".to_vec(),
+                ));
+                return;
+            }
+
+            let mut buf = vec![0u8; chunk_len as usize];
+            if file.read_exact(&mut buf).await.is_err() {
+                responder.respond(build_protocol_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "text/plain",
+                    &[],
+                    b"Read failure".to_vec(),
+                ));
+                return;
+            }
+
+            responder.respond(build_protocol_response(
+                StatusCode::PARTIAL_CONTENT,
+                mime,
+                &headers,
+                buf,
+            ));
+            return;
+        }
+
+        if method == Method::HEAD {
+            responder.respond(build_protocol_response(
+                StatusCode::OK,
+                mime,
+                &[("Content-Length", total_len.to_string())],
+                Vec::new(),
+            ));
+            return;
+        }
+
+        if total_len > MAX_PROTOCOL_FULL_BYTES {
+            responder.respond(build_protocol_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "text/plain",
+                &[],
+                b"Full-file protocol response exceeds 256 MiB; use Range requests".to_vec(),
+            ));
+            return;
+        }
+
+        let mut buf = Vec::with_capacity(total_len as usize);
+        if file.read_to_end(&mut buf).await.is_err() {
+            responder.respond(build_protocol_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "text/plain",
+                &[],
+                b"Failed to read media file".to_vec(),
+            ));
+            return;
+        }
+
+        responder.respond(build_protocol_response(
+            StatusCode::OK,
+            mime,
+            &[("Content-Length", buf.len().to_string())],
+            buf,
+        ));
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("kyaru-media", |ctx, request, responder| {
+            handle_kyaru_media_protocol(ctx, request, responder);
+        })
         .setup(|app| {
             let app_data_dir = app
                 .path()
@@ -34,6 +304,8 @@ pub fn run() {
             let db_path = app_data_dir.join("kyaru.db");
             let db = DbHandle::open(&db_path).map_err(|e| std::io::Error::other(e.to_string()))?;
             let covers = CoverStore::new(app_data_dir.join("covers"))
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let media_assets = MediaAssetStore::new(app_data_dir.join("media"))
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             let telemetry = TelemetryRuntime::new(db.clone());
             let sync = crate::sync::SyncController::new(
@@ -46,6 +318,7 @@ pub fn run() {
             let http_server = HttpServerController::new(
                 db.clone(),
                 covers.clone(),
+                media_assets.clone(),
                 telemetry.clone(),
                 sync.clone(),
             );
@@ -78,6 +351,7 @@ pub fn run() {
 
             app.manage(db);
             app.manage(covers);
+            app.manage(media_assets);
             app.manage(telemetry);
             app.manage(sync);
             app.manage(http_server);
@@ -140,6 +414,19 @@ pub fn run() {
             commands::resolve_sync_conflict_cmd,
             commands::replace_local_from_remote_cmd,
             commands::force_publish_local_cmd,
+            commands::inspect_unit_media_asset_cmd,
+            commands::bind_unit_local_media_cmd,
+            commands::bind_unit_stream_media_cmd,
+            commands::upload_unit_media_bytes_cmd,
+            commands::unbind_unit_media_cmd,
+            commands::relink_work_media_folder_cmd,
+            commands::save_unit_reader_progress_cmd,
+            commands::list_continue_immersion_cmd,
+            commands::ingest_reading_events_cmd,
+            commands::ingest_heartbeat_cmd,
+            commands::ingest_break_event_cmd,
+            commands::ingest_lookup_event_cmd,
+            commands::ingest_mining_event_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kyaru");

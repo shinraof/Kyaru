@@ -175,7 +175,7 @@ fn work_from_row(row: &Row<'_>) -> rusqlite::Result<Work> {
     })
 }
 
-fn unit_from_row(row: &Row<'_>) -> rusqlite::Result<Unit> {
+pub(crate) fn unit_from_row(row: &Row<'_>) -> rusqlite::Result<Unit> {
     let kind_s: String = row.get("unit_kind")?;
     let tracking_s: String = row.get("tracking_status")?;
     let unit_kind = UnitKind::from_db(&kind_s).map_err(|msg| {
@@ -632,6 +632,16 @@ pub fn delete_unit(conn: &mut Connection, unit_uid: &str) -> Result<(), DbError>
         return Err(DbError::NotFound(format!("Unit {unit_uid} not found")));
     }
     Ok(())
+}
+
+pub(crate) fn get_unit_by_uid(conn: &Connection, unit_uid: &str) -> Result<Unit, DbError> {
+    conn.query_row(
+        "SELECT * FROM units WHERE uid = ?1",
+        params![unit_uid],
+        unit_from_row,
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound(format!("Unit {unit_uid} not found")))
 }
 
 pub fn create_tag(

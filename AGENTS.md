@@ -16,8 +16,9 @@ This file maps the territory and non-negotiable invariants. Follow progressive d
 * **Linguistic, Lookup & Anki Intelligence:** Background Rust `lindera` morphological tokenizer, trigger-maintained `word_stats_cache`, virtualized Kanji Grid, `new_words_per_10k_chars` novelty curves, lookup density & repeat-lookup **"Mining Candidates" (Lookup Leeches)**, post-mining relookup rate, local SQLite AnkiConnect mirror, and Goals/Projections with day-of-week "Easy Days".
 * **External Telemetry & Multi-Device Sync:** Desktop Axum Local HTTP API (`/api/v1/*` telemetry + drop-in Kechimochi `/api/*` compatibility shim so GameSentenceMiner syncs out of the box), two-phase OCC CSV import/export, atomic ZIP backups, and pluggable 3-way multi-device sync (`SyncTransport`: Local/Syncthing Folder + WebDAV/S3) with split aggregate snapshots and content-addressed event chunks.
 
-### Phase 2 (Designed-For Extension — Media Consumption)
-* Built-in EPUB reader, Manga/Mokuro viewer, and single-window embedded `libmpv` Anime player (with HTML5 `<video>` Web fallback) binding directly to `units` (`media_asset_uri`, `media_asset_sha256`, `reader_progress_json`). Uses **Hachidori** (`bee-san/hachidori` / `hoshidicts` Wasm) for unified popup lookups + AnkiConnect relay mining, emitting live `ReadingEvent`, `BreakEvent`, `LookupEvent`, and `MiningEvent` payloads into Rust's `LiveSessionTracker` / telemetry ingestor with zero schema migration.
+### Phase 2 (Media Consumption — M6 Active, M7+ Planned)
+* **M6 (Media Asset Binding, Range Streaming & Reader Shell):** `MediaAssetStore` supports `in-place` local filesystem paths, content-addressed `managed://<sha256>.<ext>` storage, `http(s)://` stream URLs, and folder SHA-256/number relinking. `kyaru-media://` (Desktop) and `/api/v1/units/{uid}/media` (Web) serve RFC 7233 `206 Partial Content` byte ranges while strictly redacting host filesystem paths when `allow_lan = true`. `units.reader_progress_json` stores typed Hoshi-aligned EPUB bookmarks/highlights/Sasayaki state, Manga pages, and A/V playback positions powering Dashboard **Continue Immersion** and `ReaderShell` (playable HTML5 Audio/Video + live telemetry).
+* **M7+ Consumption Engines:** Embed **Hoshi-Reader-Desktop** (`Manhhao/Hoshi-Reader-Desktop`) on Desktop/Web for EPUB (and adapt **Hoshi-Reader-Android** `HuangAntimony/Hoshi-Reader-Android` for future Android targets) backed by Kyaru's M5 3-way sync, plus a Manga/Mokuro viewer and single-window embedded `libmpv` Anime player (with HTML5 `<video>` Web fallback). Uses **Hachidori** (`bee-san/hachidori` / `hoshidicts` Wasm) for unified popup lookups + AnkiConnect relay mining, emitting live `ReadingEvent`, `BreakEvent`, `LookupEvent`, and `MiningEvent` payloads into Rust's `LiveSessionTracker` / telemetry ingestor with zero schema migration.
 
 ---
 
@@ -68,15 +69,18 @@ This file maps the territory and non-negotiable invariants. Follow progressive d
 │   ├── planning.md           # Plan types, scratch placement, required contents
 │   └── testing-guidelines.md # Behavioral testing & anti-pattern rules
 ├── src/                      # React 19 + TS + Tailwind v4 frontend (Milestone 1+)
+│   └── reader/               # M6 ReaderShell, MediaAssetBindModal, Hoshi progress helpers
 └── src-tauri/                # Tauri v2 + Rust core + web_server (Milestone 1+)
 ```
 
-### 5-Milestone Execution Sequence
+### Phase 1 & Phase 2 Milestone Sequence
 1. **M1 — Foundation & 2-Level Library:** Tauri v2 + React/Tailwind scaffold, `kyaru.db` WAL priority writer & schema, `works`/`units`/`tags`/`extra_data` CRUD, DNF filter & multi-stage sort, Library & Work Detail UI, Hyprland title/tiling check.
 2. **M2 — Metadata Importers & Proxy:** `remote_fetch.rs` DNS-pinned SSRF proxy, content-addressed cover store, 6 importers (`Jiten.moe`, `AniList`, `VNDB`, `Bookmeter`, `Backloggd`, `DMM`), Jiten child-volume unit scaffolder, Diff-Merge modal.
 3. **M3 — Telemetry, Rollups, HTTP API & Dashboard:** `sessions` + `reading_events`/`reading_breaks`, `LiveSessionTracker` (`2.5x` adaptive speed + `Watching`/`Listening` playback heartbeats & cue replay deduplication), dual time accounting, `logical_stats_date` + `rollup_config_hash`, `/api/v1/*` (with `(title, unit_number_label)` unit auto-resolution) + `/api/*` Kechimochi shim, Dashboard UI.
 4. **M4 — NLP, Sentence Corpus, Anki & Goals:** Background `lindera` worker, `word_stats_cache` triggers, `reading_events_fts` (`fts5` `trigram`) & `i+1` sentence comprehension, GSM `gsm.db` importer, `lookup_events` & leech/relookup queries, AnkiConnect mirror, Vocab/Kanji/Sentences/Anki tab, Goals + Easy Days + 30d Projections tab.
 5. **M5 — Pluggable 3-Way Sync & Backups:** `SyncTransport` (`LocalFolderTransport` + `ObjectStorageTransport`), split snapshot + event-chunk 3-way merge, `DuplicateWorkIdentity` & conflict UI, `__sync_apply_commit_marker` recovery, ZIP backup & OCC CSV.
+6. **M6 — Media Asset Binding, Range Streaming & Reader Shell:** `MediaAssetStore` (`in-place` paths, `managed://<sha256>.<ext>`, `http(s)://` stream URLs, folder relinking), `kyaru-media://` & `/api/v1/units/{uid}/media` HTTP 206 streaming + LAN redaction, Hoshi-aligned `UnitReaderProgress`, Continue Immersion strip, `MediaAssetBindModal`, and `ReaderShell` (playable HTML5 Audio/Video + live heartbeats/events).
+7. **M7+ — Hoshi EPUB, Manga/Mokuro, `libmpv` & Hachidori:** Embed **Hoshi-Reader-Desktop** (and **Hoshi-Reader-Android** later) for EPUB, add Manga/Mokuro canvas, single-window `libmpv`, and **Hachidori** Wasm lookup/Anki relay.
 
 ### Mechanical Verification Commands (Active Once M1 Is Scaffolded)
 ```bash

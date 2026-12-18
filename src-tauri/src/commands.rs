@@ -92,11 +92,15 @@ pub async fn apply_metadata_import(
 pub async fn delete_work(
     db: State<'_, DbHandle>,
     telemetry: State<'_, TelemetryRuntime>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
     work_uid: String,
 ) -> Result<(), DbError> {
     let uid_for_db = work_uid.clone();
+    let store = media_assets.inner().clone();
     db.write(DbPriority::High, move |conn| {
-        library::delete_work(conn, &uid_for_db)
+        library::delete_work(conn, &uid_for_db)?;
+        let _ = store.prune_unreferenced_managed_from_db(conn);
+        Ok(())
     })
     .await?;
     telemetry.notify_work_deleted(&work_uid);
@@ -120,9 +124,16 @@ pub async fn upsert_unit(
 }
 
 #[tauri::command]
-pub async fn delete_unit(db: State<'_, DbHandle>, unit_uid: String) -> Result<(), DbError> {
+pub async fn delete_unit(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    unit_uid: String,
+) -> Result<(), DbError> {
+    let store = media_assets.inner().clone();
     db.write(DbPriority::High, move |conn| {
-        library::delete_unit(conn, &unit_uid)
+        library::delete_unit(conn, &unit_uid)?;
+        let _ = store.prune_unreferenced_managed_from_db(conn);
+        Ok(())
     })
     .await
 }
@@ -710,3 +721,188 @@ pub async fn force_publish_local_cmd(
 ) -> Result<crate::sync::SyncRunResult, String> {
     sync.force_publish_local().await.map_err(|e| e.to_string())
 }
+
+fn decode_percent_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[tauri::command]
+pub async fn inspect_unit_media_asset_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    unit_uid: String,
+) -> Result<crate::media_assets::MediaAssetInfo, DbError> {
+    let store = media_assets.inner().clone();
+    db.read(move |conn| crate::media_assets::inspect_unit_asset(conn, &store, &unit_uid))
+        .await
+}
+
+#[tauri::command]
+pub async fn bind_unit_local_media_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    unit_uid: String,
+    local_path: String,
+) -> Result<crate::media_assets::MediaAssetInfo, DbError> {
+    crate::media_assets::bind_unit_local_path(db.inner(), media_assets.inner(), &unit_uid, &local_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn bind_unit_stream_media_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    unit_uid: String,
+    stream_url: String,
+) -> Result<crate::media_assets::MediaAssetInfo, DbError> {
+    crate::media_assets::bind_unit_stream_url(
+        db.inner(),
+        media_assets.inner(),
+        &unit_uid,
+        &stream_url,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn upload_unit_media_bytes_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::media_assets::MediaAssetInfo, DbError> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(DbError::Validation(
+            "Expected raw binary payload for media upload".to_string(),
+        ));
+    };
+    let unit_uid = request
+        .headers()
+        .get("x-unit-uid")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DbError::Validation("Missing x-unit-uid header".to_string()))?
+        .to_string();
+    let raw_file_name = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DbError::Validation("Missing x-file-name header".to_string()))?;
+    let file_name = decode_percent_utf8(raw_file_name);
+    let bytes_owned = bytes.clone();
+
+    crate::media_assets::bind_unit_uploaded_bytes(
+        db.inner(),
+        media_assets.inner(),
+        &unit_uid,
+        &file_name,
+        bytes_owned,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn unbind_unit_media_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    unit_uid: String,
+) -> Result<Unit, DbError> {
+    crate::media_assets::unbind_unit_media_asset(db.inner(), media_assets.inner(), &unit_uid).await
+}
+
+#[tauri::command]
+pub async fn relink_work_media_folder_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    work_uid: String,
+    folder_path: String,
+) -> Result<crate::media_assets::RelinkWorkAssetsResult, DbError> {
+    crate::media_assets::relink_work_assets_in_folder(
+        db.inner(),
+        media_assets.inner(),
+        &work_uid,
+        &folder_path,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn save_unit_reader_progress_cmd(
+    db: State<'_, DbHandle>,
+    input: crate::media_assets::SaveUnitReaderProgressInput,
+) -> Result<Unit, DbError> {
+    let device_id = db.device_id().to_string();
+    db.write(DbPriority::High, move |conn| {
+        crate::media_assets::save_unit_reader_progress_conn(conn, &device_id, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_continue_immersion_cmd(
+    db: State<'_, DbHandle>,
+    limit: Option<usize>,
+) -> Result<Vec<crate::media_assets::ContinueImmersionEntry>, DbError> {
+    let lim = limit.unwrap_or(8);
+    db.read(move |conn| crate::media_assets::list_continue_immersion(conn, lim))
+        .await
+}
+
+#[tauri::command]
+pub async fn ingest_reading_events_cmd(
+    telemetry: State<'_, TelemetryRuntime>,
+    events: Vec<crate::telemetry::runtime::ReadingEventInput>,
+) -> Result<LiveStatsSnapshot, DbError> {
+    telemetry.ingest_reading_events(events).await
+}
+
+#[tauri::command]
+pub async fn ingest_heartbeat_cmd(
+    telemetry: State<'_, TelemetryRuntime>,
+    heartbeat: crate::telemetry::runtime::HeartbeatEventInput,
+) -> Result<LiveStatsSnapshot, DbError> {
+    telemetry.ingest_heartbeat(heartbeat).await
+}
+
+#[tauri::command]
+pub async fn ingest_break_event_cmd(
+    telemetry: State<'_, TelemetryRuntime>,
+    event: crate::telemetry::runtime::BreakEventInput,
+) -> Result<LiveStatsSnapshot, DbError> {
+    telemetry.ingest_break(event).await
+}
+
+#[tauri::command]
+pub async fn ingest_lookup_event_cmd(
+    telemetry: State<'_, TelemetryRuntime>,
+    event: crate::telemetry::runtime::LookupEventInput,
+) -> Result<LiveStatsSnapshot, DbError> {
+    telemetry.ingest_lookup(event).await
+}
+
+#[tauri::command]
+pub async fn ingest_mining_event_cmd(
+    telemetry: State<'_, TelemetryRuntime>,
+    event: crate::telemetry::runtime::MiningEventInput,
+) -> Result<LiveStatsSnapshot, DbError> {
+    telemetry.ingest_mining(event).await
+}
+

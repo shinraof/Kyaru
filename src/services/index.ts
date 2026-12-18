@@ -136,7 +136,98 @@ export function createAutoWebServices(options?: {
     replaceLocalFromRemote: () =>
       resolveBackend().then((s) => s.replaceLocalFromRemote()),
     forcePublishLocal: () => resolveBackend().then((s) => s.forcePublishLocal()),
+    inspectUnitMediaAsset: (unitUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.inspectUnitMediaAsset(unitUid);
+      }),
+    bindUnitLocalMedia: (unitUid, localPath) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.bindUnitLocalMedia(unitUid, localPath);
+      }),
+    bindUnitStreamMedia: (unitUid, streamUrl) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.bindUnitStreamMedia(unitUid, streamUrl);
+      }),
+    uploadUnitMediaFile: (unitUid, fileName, bytes) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.uploadUnitMediaFile(unitUid, fileName, bytes);
+      }),
+    unbindUnitMedia: (unitUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.unbindUnitMedia(unitUid);
+      }),
+    relinkWorkMediaFolder: (workUid, folderPath) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.relinkWorkMediaFolder(workUid, folderPath);
+      }),
+    saveUnitReaderProgress: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.saveUnitReaderProgress(input);
+      }),
+    listContinueImmersion: (limit) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.listContinueImmersion(limit);
+      }),
+    resolveUnitMediaStreamUrl: (unitUid, mediaAssetUri) => {
+      if (lastAutoResolvedBackend) {
+        return lastAutoResolvedBackend.resolveUnitMediaStreamUrl(
+          unitUid,
+          mediaAssetUri,
+        );
+      }
+      void resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+      });
+      const trimmed = mediaAssetUri?.trim();
+      if (!trimmed) return null;
+      if (/^(https?|blob|data):/i.test(trimmed)) return trimmed;
+      return `/api/v1/units/${encodeURIComponent(unitUid)}/media`;
+    },
+    subscribeFileDrop: (onDrop) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.subscribeFileDrop(onDrop);
+      }),
+    ingestReadingEvents: (events) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.ingestReadingEvents(events);
+      }),
+    ingestHeartbeat: (heartbeat) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.ingestHeartbeat(heartbeat);
+      }),
+    ingestBreakEvent: (event) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.ingestBreakEvent(event);
+      }),
+    ingestLookupEvent: (event) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.ingestLookupEvent(event);
+      }),
+    ingestMiningEvent: (event) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.ingestMiningEvent(event);
+      }),
   };
+}
+
+let lastAutoResolvedBackend: AppServices | null = null;
+
+function rememberAutoBackend(backend: AppServices): void {
+  lastAutoResolvedBackend = backend;
 }
 
 export function initServices(): AppServices {

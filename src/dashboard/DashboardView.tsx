@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
-import { Activity, Flame, Loader2, Plus, Radio } from "lucide-react";
+import { Activity, BookOpen, Flame, Loader2, Play, Plus, Radio } from "lucide-react";
+import { CoverImage } from "../library/CoverImage";
+import {
+  computePercentComplete,
+  formatUnitProgressSummary,
+  getMediaBadgeLabel,
+} from "../reader/progress";
 import type {
   AppServices,
+  ContinueImmersionEntry,
   DashboardFilterRequest,
   DashboardRangeResponse,
   DashboardSnapshot,
@@ -29,6 +36,7 @@ import { RhythmCards } from "./RhythmCards";
 interface DashboardViewProps {
   services: AppServices;
   refreshNonce?: number;
+  onOpenReader?: (workUid: string, unitUid: string) => void;
 }
 
 function defaultStartForBucket(endDate: string, bucket: RangeBucket): string {
@@ -44,12 +52,17 @@ function defaultStartForBucket(endDate: string, bucket: RangeBucket): string {
   }
 }
 
-export function DashboardView({ services, refreshNonce = 0 }: DashboardViewProps) {
+export function DashboardView({
+  services,
+  refreshNonce = 0,
+  onOpenReader,
+}: DashboardViewProps) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   const [live, setLive] = useState<LiveStatsSnapshot | null>(null);
   const [range, setRange] = useState<DashboardRangeResponse | null>(null);
   const [works, setWorks] = useState<WorkSummary[]>([]);
   const [primaryGoal, setPrimaryGoal] = useState<GoalWithProgress | null>(null);
+  const [continueEntries, setContinueEntries] = useState<ContinueImmersionEntry[]>([]);
 
   const [bucket, setBucket] = useState<RangeBucket>("day");
   const [groupBy, setGroupBy] = useState<RangeGroupBy>("category");
@@ -69,11 +82,12 @@ export function DashboardView({ services, refreshNonce = 0 }: DashboardViewProps
               subcategory: subcategoryFilter.trim() || null,
             }
           : undefined;
-      const [snap, liveSnap, libSnap, goalsList] = await Promise.all([
+      const [snap, liveSnap, libSnap, goalsList, contList] = await Promise.all([
         services.getDashboardSnapshot(filter),
         services.getLiveStats(),
         services.getLibrarySnapshot({ includeArchived: true }),
         services.listGoals().catch(() => [] as GoalWithProgress[]),
+        services.listContinueImmersion(6).catch(() => [] as ContinueImmersionEntry[]),
       ]);
       const endDate = snap.today.logicalDate || todayIsoDate();
       const startDate = defaultStartForBucket(endDate, bucket);
@@ -90,6 +104,7 @@ export function DashboardView({ services, refreshNonce = 0 }: DashboardViewProps
       setRange(rangeRes);
       setWorks(libSnap.works);
       setPrimaryGoal(goalsList.find((g) => g.percentComplete < 100) ?? goalsList[0] ?? null);
+      setContinueEntries(contList);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -302,6 +317,95 @@ export function DashboardView({ services, refreshNonce = 0 }: DashboardViewProps
             </div>
           </div>
         )}
+
+        {/* Continue Immersion Strip */}
+        {(() => {
+          const filteredContinue = continueEntries.filter((entry) => {
+            if (categoryFilter !== "All" && entry.category !== categoryFilter) {
+              return false;
+            }
+            if (
+              subcategoryFilter.trim() &&
+              entry.subcategory.trim().toLowerCase() !==
+                subcategoryFilter.trim().toLowerCase()
+            ) {
+              return false;
+            }
+            return true;
+          });
+          if (filteredContinue.length === 0) return null;
+          return (
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--m3-on-surface-variant)]">
+                  <BookOpen className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
+                  <span>Continue Immersion</span>
+                </div>
+                <span className="text-[11px] text-[var(--m3-on-surface-variant)]">
+                  Click any card to resume in ReaderShell
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {filteredContinue.map((entry) => {
+                  const pct = computePercentComplete(entry.progress);
+                  const summary = formatUnitProgressSummary(
+                    entry.progress,
+                    entry.category,
+                    entry.subcategory,
+                  );
+                  const badge = getMediaBadgeLabel(entry.unit.mediaAssetUri);
+                  return (
+                    <button
+                      key={entry.unit.uid}
+                      type="button"
+                      onClick={() =>
+                        onOpenReader?.(entry.workUid, entry.unit.uid)
+                      }
+                      className="m3-card-20 group flex items-center gap-3.5 border border-[var(--m3-outline-variant)]/70 p-3.5 text-left transition hover:border-[var(--m3-primary)]/60 hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                    >
+                      <CoverImage
+                        services={services}
+                        sha256={entry.coverBlobSha256}
+                        title={entry.workTitle}
+                        className="h-16 w-12 shrink-0 rounded-xl shadow"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-sm font-bold text-[var(--m3-on-surface)]">
+                            {entry.workTitle}
+                          </span>
+                          {badge && (
+                            <span className="shrink-0 rounded-full bg-[var(--m3-primary-container)] px-2 py-0.5 text-[10px] font-bold uppercase text-[var(--m3-on-primary-container)]">
+                              {badge}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 truncate text-xs text-[var(--m3-on-surface-variant)]">
+                          {entry.unit.numberLabel ? `#${entry.unit.numberLabel} · ` : ""}
+                          {entry.unit.title || entry.unit.unitKind}
+                        </div>
+                        <div className="mt-2 flex items-center gap-2">
+                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--m3-surface-highest)]">
+                            <div
+                              className="h-full rounded-full bg-[var(--m3-primary)] transition-all"
+                              style={{ width: `${Math.max(4, Math.round(pct))}%` }}
+                            />
+                          </div>
+                          <span className="shrink-0 font-mono text-[11px] font-semibold text-[var(--m3-primary)]">
+                            {summary ?? `${Math.round(pct)}%`}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)] transition group-hover:scale-105">
+                        <Play className="h-3.5 w-3.5" />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          );
+        })()}
 
         {/* Today & All-Time Hero Bento */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">

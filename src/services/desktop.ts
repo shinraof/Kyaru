@@ -1,18 +1,29 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppServices,
   ApplyMetadataImportInput,
+  BreakEventInput,
+  ContinueImmersionEntry,
   CreateTagInput,
   CreateWorkInput,
   DashboardRangeRequest,
   DashboardRangeResponse,
   DashboardSnapshot,
+  DesktopFileDropHandler,
+  HeartbeatEventInput,
   LibrarySnapshot,
   LibrarySnapshotRequest,
   LiveStatsSnapshot,
+  LookupEventInput,
   ManualSessionInput,
+  MediaAssetInfo,
+  MiningEventInput,
+  ReadingEventInput,
+  RelinkWorkAssetsResult,
+  SaveUnitReaderProgressInput,
   SessionSummary,
   Tag,
   TelemetryConfig,
@@ -324,6 +335,102 @@ export function createDesktopServices(): AppServices {
     },
     forcePublishLocal() {
       return invoke("force_publish_local_cmd");
+    },
+    inspectUnitMediaAsset(unitUid: string): Promise<MediaAssetInfo> {
+      return invoke<MediaAssetInfo>("inspect_unit_media_asset_cmd", { unitUid });
+    },
+    bindUnitLocalMedia(
+      unitUid: string,
+      localPath: string,
+    ): Promise<MediaAssetInfo> {
+      return invoke<MediaAssetInfo>("bind_unit_local_media_cmd", {
+        unitUid,
+        localPath,
+      });
+    },
+    bindUnitStreamMedia(
+      unitUid: string,
+      streamUrl: string,
+    ): Promise<MediaAssetInfo> {
+      return invoke<MediaAssetInfo>("bind_unit_stream_media_cmd", {
+        unitUid,
+        streamUrl,
+      });
+    },
+    uploadUnitMediaFile(
+      unitUid: string,
+      fileName: string,
+      bytes: Uint8Array,
+    ): Promise<MediaAssetInfo> {
+      return invoke<MediaAssetInfo>("upload_unit_media_bytes_cmd", bytes, {
+        headers: {
+          "x-unit-uid": unitUid,
+          "x-file-name": encodeURIComponent(fileName),
+        },
+      });
+    },
+    unbindUnitMedia(unitUid: string): Promise<Unit> {
+      return invoke<Unit>("unbind_unit_media_cmd", { unitUid });
+    },
+    relinkWorkMediaFolder(
+      workUid: string,
+      folderPath: string,
+    ): Promise<RelinkWorkAssetsResult> {
+      return invoke<RelinkWorkAssetsResult>("relink_work_media_folder_cmd", {
+        workUid,
+        folderPath,
+      });
+    },
+    saveUnitReaderProgress(input: SaveUnitReaderProgressInput): Promise<Unit> {
+      return invoke<Unit>("save_unit_reader_progress_cmd", { input });
+    },
+    listContinueImmersion(limit?: number): Promise<ContinueImmersionEntry[]> {
+      return invoke<ContinueImmersionEntry[]>("list_continue_immersion_cmd", {
+        limit: limit ?? null,
+      });
+    },
+    resolveUnitMediaStreamUrl(
+      unitUid: string,
+      mediaAssetUri: string | null,
+    ): string | null {
+      const trimmed = mediaAssetUri?.trim();
+      if (!trimmed) return null;
+      if (/^https?:\/\//i.test(trimmed)) {
+        return trimmed;
+      }
+      return convertFileSrc(`unit/${encodeURIComponent(unitUid)}`, "kyaru-media");
+    },
+    async subscribeFileDrop(
+      onDrop: DesktopFileDropHandler,
+    ): Promise<() => void> {
+      try {
+        return await getCurrentWebview().onDragDropEvent((event) => {
+          if (event.payload.type === "drop" && event.payload.paths.length > 0) {
+            onDrop(event.payload.paths);
+          }
+        });
+      } catch {
+        return () => {};
+      }
+    },
+    ingestReadingEvents(
+      events: ReadingEventInput[],
+    ): Promise<LiveStatsSnapshot> {
+      return invoke<LiveStatsSnapshot>("ingest_reading_events_cmd", { events });
+    },
+    ingestHeartbeat(
+      heartbeat: HeartbeatEventInput,
+    ): Promise<LiveStatsSnapshot> {
+      return invoke<LiveStatsSnapshot>("ingest_heartbeat_cmd", { heartbeat });
+    },
+    ingestBreakEvent(event: BreakEventInput): Promise<LiveStatsSnapshot> {
+      return invoke<LiveStatsSnapshot>("ingest_break_event_cmd", { event });
+    },
+    ingestLookupEvent(event: LookupEventInput): Promise<LiveStatsSnapshot> {
+      return invoke<LiveStatsSnapshot>("ingest_lookup_event_cmd", { event });
+    },
+    ingestMiningEvent(event: MiningEventInput): Promise<LiveStatsSnapshot> {
+      return invoke<LiveStatsSnapshot>("ingest_mining_event_cmd", { event });
     },
   };
 }

@@ -20,6 +20,7 @@ import { LibraryView } from "./library/LibraryView";
 import { LinguisticsView } from "./linguistics/LinguisticsView";
 import { initServices } from "./services";
 import type { AppServices, LiveStatsSnapshot, WorkSummary } from "./services/types";
+import { ReaderShell } from "./reader/ReaderShell";
 import { TelemetrySettingsModal } from "./settings/TelemetrySettingsModal";
 import { ThemeProvider, useTheme } from "./theme/ThemeContext";
 
@@ -57,6 +58,10 @@ function AppShell({ services }: { services: AppServices }) {
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [externalOpenWorkUid, setExternalOpenWorkUid] = useState<string | null>(null);
   const [liveStats, setLiveStats] = useState<LiveStatsSnapshot | null>(null);
+  const [activeReaderTarget, setActiveReaderTarget] = useState<{
+    workUid: string;
+    unitUid: string;
+  } | null>(null);
 
   const handleWindowTitle = useCallback(
     (label: string) => {
@@ -130,6 +135,30 @@ function AppShell({ services }: { services: AppServices }) {
     setExternalOpenWorkUid(liveStats.activeWorkUid);
     setActiveTab("collection");
   };
+
+  if (activeReaderTarget) {
+    return (
+      <div className="h-screen w-screen overflow-hidden bg-[var(--m3-surface)] text-[var(--m3-on-surface)]">
+        <ReaderShell
+          services={services}
+          workUid={activeReaderTarget.workUid}
+          unitUid={activeReaderTarget.unitUid}
+          onSelectUnit={(nextUnitUid) =>
+            setActiveReaderTarget({
+              workUid: activeReaderTarget.workUid,
+              unitUid: nextUnitUid,
+            })
+          }
+          onClose={() => {
+            setActiveReaderTarget(null);
+            setRefreshNonce((n) => n + 1);
+            const tab = TABS.find((t) => t.id === activeTab);
+            handleWindowTitle(tab ? tab.windowLabel : "Collection");
+          }}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[var(--m3-surface-dim)] text-[var(--m3-on-surface)] md:flex-row">
@@ -268,10 +297,19 @@ function AppShell({ services }: { services: AppServices }) {
               externalOpenWorkUid={externalOpenWorkUid}
               onExternalWorkHandled={() => setExternalOpenWorkUid(null)}
               refreshNonce={refreshNonce}
+              onOpenReader={(workUid, unitUid) =>
+                setActiveReaderTarget({ workUid, unitUid })
+              }
             />
           )}
           {activeTab === "dashboard" && (
-            <DashboardView services={services} refreshNonce={refreshNonce} />
+            <DashboardView
+              services={services}
+              refreshNonce={refreshNonce}
+              onOpenReader={(workUid, unitUid) =>
+                setActiveReaderTarget({ workUid, unitUid })
+              }
+            />
           )}
           {activeTab === "linguistics" && (
             <LinguisticsView services={services} refreshNonce={refreshNonce} />

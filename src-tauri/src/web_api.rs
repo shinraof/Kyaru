@@ -2,14 +2,17 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path as FsPath;
 
+use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{header, Method, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use futures_util::stream;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::covers::CoverStore;
 use crate::db::library;
@@ -20,6 +23,9 @@ use crate::db::models::{
 use crate::db::{DbError, DbHandle, DbPriority};
 use crate::http_server::HttpServerStatus;
 use crate::kechimochi_api;
+use crate::media_assets::{
+    self, ByteRangeError, MediaAssetStore, SaveUnitReaderProgressInput, UnitReaderProgress,
+};
 use crate::remote_fetch::{self, FetchError, FetchMethod, MAX_BINARY_BYTES};
 use crate::telemetry::config::{load_telemetry_config, save_telemetry_config, TelemetryConfig};
 use crate::telemetry::queries::{
@@ -33,6 +39,7 @@ use crate::telemetry::runtime::{
 };
 
 const MAX_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
+const HTTP_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApiScope {
@@ -51,6 +58,7 @@ pub struct WebApiOptions {
 pub(crate) struct AppState {
     pub(crate) db: DbHandle,
     pub(crate) covers: CoverStore,
+    pub(crate) media_assets: MediaAssetStore,
     pub(crate) telemetry: TelemetryRuntime,
     pub(crate) sync: crate::sync::SyncController,
     pub(crate) http_client: reqwest::Client,
@@ -218,18 +226,21 @@ pub fn build_router_with_runtime(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| FsPath::new("."))
         .to_path_buf();
+    let media_assets =
+        MediaAssetStore::new(app_data_dir.join("media")).expect("initialize media directory");
     let sync = crate::sync::SyncController::new(
         app_data_dir,
         db.clone(),
         covers.clone(),
         telemetry.clone(),
     );
-    build_router_with_services(db, covers, telemetry, sync, opts)
+    build_router_with_services(db, covers, media_assets, telemetry, sync, opts)
 }
 
 pub fn build_router_with_services(
     db: DbHandle,
     covers: CoverStore,
+    media_assets: MediaAssetStore,
     telemetry: TelemetryRuntime,
     sync: crate::sync::SyncController,
     opts: WebApiOptions,
@@ -242,6 +253,7 @@ pub fn build_router_with_services(
     let state = AppState {
         db,
         covers,
+        media_assets,
         telemetry,
         sync,
         http_client,
@@ -350,6 +362,36 @@ pub fn build_router_with_services(
             .route(
                 "/api/v1/sync/recover/force-publish",
                 post(force_publish_local_handler),
+            )
+            .route("/api/v1/reader/continue", get(list_continue_immersion_handler))
+            .route(
+                "/api/v1/works/{uid}/media/relink-folder",
+                post(relink_work_media_folder_handler),
+            )
+            .route(
+                "/api/v1/units/{uid}/media",
+                get(stream_or_head_unit_media_handler).delete(unbind_unit_media_handler),
+            )
+            .route(
+                "/api/v1/units/{uid}/media/info",
+                get(inspect_unit_media_handler),
+            )
+            .route(
+                "/api/v1/units/{uid}/media/bind-path",
+                post(bind_unit_local_media_handler),
+            )
+            .route(
+                "/api/v1/units/{uid}/media/bind-url",
+                post(bind_unit_stream_media_handler),
+            )
+            .route(
+                "/api/v1/units/{uid}/media/upload",
+                post(upload_unit_media_handler)
+                    .layer(DefaultBodyLimit::max(crate::media_assets::MAX_MANAGED_UPLOAD_BYTES)),
+            )
+            .route(
+                "/api/v1/units/{uid}/progress",
+                put(save_unit_reader_progress_handler),
             );
     }
 
@@ -487,10 +529,13 @@ async fn get_work_detail(
     State(state): State<AppState>,
     Path(uid): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let detail = state
+    let mut detail = state
         .db
         .read(move |conn| library::get_work_detail(conn, &uid))
         .await?;
+    if state.allow_lan {
+        media_assets::sanitize_work_detail_for_lan(&mut detail);
+    }
     Ok(Json(detail))
 }
 
@@ -515,12 +560,15 @@ async fn update_work(
 ) -> Result<impl IntoResponse, ApiError> {
     input.uid = uid;
     let device_id = state.db.device_id().to_string();
-    let updated = state
+    let mut updated = state
         .db
         .write(DbPriority::High, move |conn| {
             library::update_work(conn, &device_id, input)
         })
         .await?;
+    if state.allow_lan {
+        media_assets::sanitize_work_detail_for_lan(&mut updated);
+    }
     let db_bg = state.db.clone();
     tokio::spawn(async move {
         let _ = rebuild_stale_rollups(&db_bg).await;
@@ -533,12 +581,15 @@ async fn apply_metadata_import(
     Json(input): Json<ApplyMetadataImportInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     let device_id = state.db.device_id().to_string();
-    let detail = state
+    let mut detail = state
         .db
         .write(DbPriority::Normal, move |conn| {
             library::apply_metadata_import(conn, &device_id, input)
         })
         .await?;
+    if state.allow_lan {
+        media_assets::sanitize_work_detail_for_lan(&mut detail);
+    }
     let db_bg = state.db.clone();
     tokio::spawn(async move {
         let _ = rebuild_stale_rollups(&db_bg).await;
@@ -551,10 +602,13 @@ async fn delete_work(
     Path(uid): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let uid_for_db = uid.clone();
+    let store = state.media_assets.clone();
     state
         .db
         .write(DbPriority::High, move |conn| {
-            library::delete_work(conn, &uid_for_db)
+            library::delete_work(conn, &uid_for_db)?;
+            let _ = store.prune_unreferenced_managed_from_db(conn);
+            Ok(())
         })
         .await?;
     state.telemetry.notify_work_deleted(&uid);
@@ -572,12 +626,15 @@ async fn upsert_unit(
 ) -> Result<impl IntoResponse, ApiError> {
     input.work_uid = work_uid;
     let device_id = state.db.device_id().to_string();
-    let unit = state
+    let mut unit = state
         .db
         .write(DbPriority::High, move |conn| {
             library::upsert_unit(conn, &device_id, input)
         })
         .await?;
+    if state.allow_lan {
+        media_assets::sanitize_unit_for_lan(&mut unit);
+    }
     Ok(Json(unit))
 }
 
@@ -585,10 +642,13 @@ async fn delete_unit(
     State(state): State<AppState>,
     Path(uid): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let store = state.media_assets.clone();
     state
         .db
         .write(DbPriority::High, move |conn| {
-            library::delete_unit(conn, &uid)
+            library::delete_unit(conn, &uid)?;
+            let _ = store.prune_unreferenced_managed_from_db(conn);
+            Ok(())
         })
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1524,6 +1584,363 @@ async fn apply_gsm_import_handler(
     Ok(Json(res).into_response())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BindLocalMediaBody {
+    local_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BindStreamMediaBody {
+    stream_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelinkMediaFolderBody {
+    folder_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadMediaQuery {
+    #[serde(default)]
+    file_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContinueImmersionQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveUnitProgressHttpBody {
+    progress: UnitReaderProgress,
+    #[serde(default)]
+    mark_opened: bool,
+    #[serde(default)]
+    auto_set_ongoing: bool,
+}
+
+fn decode_percent_utf8_http(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn stream_file_range_response(
+    status: StatusCode,
+    mime: &'static str,
+    file: tokio::fs::File,
+    content_len: u64,
+    content_range: Option<String>,
+) -> Response {
+    let reader = file.take(content_len);
+    let body_stream = stream::try_unfold(reader, |mut r| async move {
+        let mut buf = vec![0u8; HTTP_STREAM_CHUNK_BYTES];
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            Ok::<_, std::io::Error>(None)
+        } else {
+            buf.truncate(n);
+            Ok(Some((Bytes::from(buf), r)))
+        }
+    });
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, content_len.to_string());
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+    builder
+        .body(Body::from_stream(body_stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn stream_or_head_unit_media_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let unit = state
+        .db
+        .read(move |conn| crate::db::library::get_unit_by_uid(conn, &uid))
+        .await?;
+
+    if let Some(raw_uri) = unit.media_asset_uri.as_deref() {
+        if media_assets::is_remote_stream_uri(raw_uri) {
+            return Ok(Response::builder()
+                .status(StatusCode::TEMPORARY_REDIRECT)
+                .header(header::LOCATION, raw_uri.trim())
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::TEMPORARY_REDIRECT.into_response()));
+        }
+    }
+
+    let Some(path) = media_assets::resolve_unit_backing_file(&unit, &state.media_assets)? else {
+        return Ok((StatusCode::NOT_FOUND, "No media asset bound to this unit").into_response());
+    };
+
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return Ok((StatusCode::NOT_FOUND, "Bound media file not found on disk").into_response())
+        }
+    };
+    let meta = file.metadata().await.map_err(DbError::Io)?;
+    if !meta.is_file() {
+        return Ok((StatusCode::NOT_FOUND, "Bound media path is not a file").into_response());
+    }
+
+    let total_len = meta.len();
+    let mime = media_assets::infer_mime_fallback(&path.to_string_lossy());
+
+    if let Some(raw_range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        let spec = match media_assets::parse_single_byte_range(raw_range, total_len) {
+            Ok(s) => s,
+            Err(ByteRangeError::Malformed) | Err(ByteRangeError::Unsatisfiable) => {
+                return Ok(Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response()));
+            }
+        };
+
+        let len = spec.end_inclusive.saturating_sub(spec.start).saturating_add(1);
+        let content_range = format!("bytes {}-{}/{total_len}", spec.start, spec.end_inclusive);
+
+        if method == Method::HEAD {
+            return Ok(Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, mime)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_RANGE, content_range)
+                .header(header::CONTENT_LENGTH, len.to_string())
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::PARTIAL_CONTENT.into_response()));
+        }
+
+        file.seek(std::io::SeekFrom::Start(spec.start))
+            .await
+            .map_err(DbError::Io)?;
+        return Ok(stream_file_range_response(
+            StatusCode::PARTIAL_CONTENT,
+            mime,
+            file,
+            len,
+            Some(content_range),
+        )
+        .await);
+    }
+
+    if method == Method::HEAD {
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, total_len.to_string())
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::OK.into_response()));
+    }
+
+    Ok(stream_file_range_response(StatusCode::OK, mime, file, total_len, None).await)
+}
+
+async fn inspect_unit_media_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let store = state.media_assets.clone();
+    let mut info = state
+        .db
+        .read(move |conn| media_assets::inspect_unit_asset(conn, &store, &uid))
+        .await?;
+    if state.allow_lan {
+        media_assets::sanitize_media_asset_info_for_lan(&mut info);
+    }
+    Ok(Json(info))
+}
+
+async fn bind_unit_local_media_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Json(body): Json<BindLocalMediaBody>,
+) -> Result<Response, ApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local filesystem media binding is disabled when LAN access is enabled; upload the file instead".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let info = media_assets::bind_unit_local_path(
+        &state.db,
+        &state.media_assets,
+        &uid,
+        &body.local_path,
+    )
+    .await?;
+    Ok(Json(info).into_response())
+}
+
+async fn bind_unit_stream_media_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Json(body): Json<BindStreamMediaBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut info = media_assets::bind_unit_stream_url(
+        &state.db,
+        &state.media_assets,
+        &uid,
+        &body.stream_url,
+    )
+    .await?;
+    if state.allow_lan {
+        media_assets::sanitize_media_asset_info_for_lan(&mut info);
+    }
+    Ok(Json(info))
+}
+
+async fn upload_unit_media_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Query(query): Query<UploadMediaQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let raw_name = query
+        .file_name
+        .or_else(|| {
+            headers
+                .get("x-file-name")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
+        .map(|s| decode_percent_utf8_http(s.trim()))
+        .unwrap_or_default();
+    if raw_name.trim().is_empty() {
+        return Err(DbError::Validation(
+            "Missing fileName query parameter or x-file-name header".to_string(),
+        )
+        .into());
+    }
+    let mut info = media_assets::bind_unit_uploaded_bytes(
+        &state.db,
+        &state.media_assets,
+        &uid,
+        &raw_name,
+        body.to_vec(),
+    )
+    .await?;
+    if state.allow_lan {
+        media_assets::sanitize_media_asset_info_for_lan(&mut info);
+    }
+    Ok(Json(info))
+}
+
+async fn unbind_unit_media_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut unit =
+        media_assets::unbind_unit_media_asset(&state.db, &state.media_assets, &uid).await?;
+    if state.allow_lan {
+        media_assets::sanitize_unit_for_lan(&mut unit);
+    }
+    Ok(Json(unit))
+}
+
+async fn relink_work_media_folder_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Json(body): Json<RelinkMediaFolderBody>,
+) -> Result<Response, ApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local folder relinking is disabled when LAN access is enabled".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let res = media_assets::relink_work_assets_in_folder(
+        &state.db,
+        &state.media_assets,
+        &uid,
+        &body.folder_path,
+    )
+    .await?;
+    Ok(Json(res).into_response())
+}
+
+async fn save_unit_reader_progress_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Json(body): Json<SaveUnitProgressHttpBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let input = SaveUnitReaderProgressInput {
+        unit_uid: uid,
+        progress: body.progress,
+        mark_opened: body.mark_opened,
+        auto_set_ongoing: body.auto_set_ongoing,
+    };
+    let mut unit = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            media_assets::save_unit_reader_progress_conn(conn, &device_id, input)
+        })
+        .await?;
+    if state.allow_lan {
+        media_assets::sanitize_unit_for_lan(&mut unit);
+    }
+    Ok(Json(unit))
+}
+
+async fn list_continue_immersion_handler(
+    State(state): State<AppState>,
+    Query(query): Query<ContinueImmersionQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let limit = query.limit.unwrap_or(8);
+    let mut entries = state
+        .db
+        .read(move |conn| media_assets::list_continue_immersion(conn, limit))
+        .await?;
+    if state.allow_lan {
+        for entry in &mut entries {
+            media_assets::sanitize_unit_for_lan(&mut entry.unit);
+        }
+    }
+    Ok(Json(entries))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2352,6 +2769,7 @@ mod tests {
         let folder = tempdir().unwrap();
         let db = DbHandle::open(dir.path().join("lan_sync.db")).unwrap();
         let covers = CoverStore::new(dir.path().join("covers")).unwrap();
+        let media_assets = MediaAssetStore::new(dir.path().join("media")).unwrap();
         let telemetry = TelemetryRuntime::new(db.clone());
         let sync = crate::sync::SyncController::new(
             dir.path().to_path_buf(),
@@ -2362,6 +2780,7 @@ mod tests {
         let lan_app = build_router_with_services(
             db.clone(),
             covers.clone(),
+            media_assets.clone(),
             telemetry.clone(),
             sync.clone(),
             WebApiOptions {
@@ -2435,6 +2854,7 @@ mod tests {
         let local_app = build_router_with_services(
             db,
             covers,
+            media_assets,
             telemetry,
             sync,
             WebApiOptions {
@@ -2636,5 +3056,510 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fresh_apply.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn media_upload_streaming_ranges_and_hoshi_progress_roundtrip() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("m6_media.db")).unwrap();
+        let app = build_router_with_options(
+            db,
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Full,
+            },
+        );
+
+        let create_work_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/works")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "title": "狼と香辛料",
+                            "category": "Reading",
+                            "subcategory": "Light Novel"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_work_resp.status(), StatusCode::CREATED);
+        let work_json: serde_json::Value = serde_json::from_slice(
+            &create_work_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        let work_uid = work_json["work"]["uid"].as_str().unwrap().to_string();
+
+        let unit_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/works/{work_uid}/units"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "workUid": work_uid,
+                            "unitKind": "volume",
+                            "sortIndex": 1,
+                            "numberLabel": "1",
+                            "title": "狼と香辛料 I",
+                            "trackingStatus": "Not Started"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unit_resp.status(), StatusCode::OK);
+        let unit_json: serde_json::Value =
+            serde_json::from_slice(&unit_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let unit_uid = unit_json["uid"].as_str().unwrap().to_string();
+
+        // CSRF guard applies to non-JSON mutation: must include x-kyaru-api: 1
+        let epub_bytes = b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
+        let upload_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/units/{unit_uid}/media/upload?fileName=vol1.epub"))
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(epub_bytes.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::OK);
+
+        let info_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/units/{unit_uid}/media/info"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(info_resp.status(), StatusCode::OK);
+        let info_json: serde_json::Value =
+            serde_json::from_slice(&info_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(info_json["sourceKind"], "managed");
+        assert_eq!(info_json["assetKind"], "epub");
+        assert_eq!(info_json["mediaAssetSha256"].as_str().unwrap().len(), 64);
+
+        // HEAD & GET full response
+        let head_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri(format!("/api/v1/units/{unit_uid}/media"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp.headers().get(header::ACCEPT_RANGES).unwrap(),
+            "bytes"
+        );
+        assert_eq!(
+            head_resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &epub_bytes.len().to_string()
+        );
+
+        let full_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/units/{unit_uid}/media"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        let full_body = full_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(full_body.as_ref(), epub_bytes.as_slice());
+
+        // Range: bytes=2-9
+        let range_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/units/{unit_uid}/media"))
+                    .header(header::RANGE, "bytes=2-9")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes 2-9/{}", epub_bytes.len())
+        );
+        let range_body = range_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(range_body.as_ref(), &epub_bytes[2..=9]);
+
+        // Unsatisfiable range -> 416
+        let bad_range_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/units/{unit_uid}/media"))
+                    .header(header::RANGE, "bytes=999999-")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_range_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // Save Hoshi progress -> unit becomes Ongoing and shows up in Continue Immersion
+        let save_progress_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/units/{unit_uid}/progress"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "progress": {
+                                "schemaVersion": 1,
+                                "activeSurface": "epub",
+                                "percentComplete": 0.0,
+                                "epub": {
+                                    "bookmark": {
+                                        "chapterIndex": 2,
+                                        "progress": 0.35,
+                                        "characterCount": 14200
+                                    },
+                                    "highlights": [{
+                                        "id": "hl-1",
+                                        "character": 100,
+                                        "offset": 4,
+                                        "text": "銀貨",
+                                        "textFurigana": "ぎんか",
+                                        "color": "yellow",
+                                        "createdAt": 1700000000000_i64
+                                    }],
+                                    "sasayaki": {
+                                        "lastPosition": 12.5,
+                                        "delay": 0.0,
+                                        "rate": 1.0,
+                                        "volume": 1.0
+                                    }
+                                }
+                            },
+                            "markOpened": true,
+                            "autoSetOngoing": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_progress_resp.status(), StatusCode::OK);
+        let saved_unit_json: serde_json::Value = serde_json::from_slice(
+            &save_progress_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(saved_unit_json["trackingStatus"], "Ongoing");
+
+        let continue_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/reader/continue?limit=5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(continue_resp.status(), StatusCode::OK);
+        let continue_json: serde_json::Value = serde_json::from_slice(
+            &continue_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(continue_json.as_array().unwrap().len(), 1);
+        assert_eq!(continue_json[0]["unit"]["uid"], unit_uid);
+        assert_eq!(
+            continue_json[0]["progress"]["epub"]["bookmark"]["chapterIndex"],
+            2
+        );
+
+        // Unbind clears mediaAssetUri while preserving readerProgressJson
+        let del_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/units/{unit_uid}/media"))
+                    .header("x-kyaru-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let after_del_json: serde_json::Value =
+            serde_json::from_slice(&del_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(after_del_json["mediaAssetUri"].is_null());
+        let saved_prog: UnitReaderProgress = serde_json::from_str(
+            after_del_json["readerProgressJson"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved_prog.epub.unwrap().highlights.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn allow_lan_blocks_local_media_bind_and_redacts_local_paths() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("lan_media.db")).unwrap();
+        let epub_file = dir.path().join("secret_folder_book.epub");
+        let epub_payload = b"PK\x03\x04local epub bytes";
+        std::fs::write(&epub_file, epub_payload).unwrap();
+
+        let local_app = build_router_with_options(
+            db.clone(),
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Full,
+            },
+        );
+
+        let create_resp = local_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/works")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "title": "LAN Test Work",
+                            "category": "Reading",
+                            "subcategory": "Light Novel"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let work_json: serde_json::Value =
+            serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let work_uid = work_json["work"]["uid"].as_str().unwrap().to_string();
+
+        let unit_resp = local_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/works/{work_uid}/units"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "workUid": work_uid,
+                            "unitKind": "volume",
+                            "sortIndex": 1,
+                            "numberLabel": "1",
+                            "title": "Vol 1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let unit_json: serde_json::Value =
+            serde_json::from_slice(&unit_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let unit_uid = unit_json["uid"].as_str().unwrap().to_string();
+
+        let bind_local_resp = local_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/units/{unit_uid}/media/bind-path"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "localPath": epub_file.to_string_lossy().to_string()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bind_local_resp.status(), StatusCode::OK);
+
+        let lan_app = build_router_with_options(
+            db,
+            WebApiOptions {
+                allow_lan: true,
+                scope: ApiScope::Full,
+            },
+        );
+
+        let lan_bind = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/units/{unit_uid}/media/bind-path"))
+                    .header("host", "192.168.1.50:48721")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "localPath": epub_file.to_string_lossy().to_string()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lan_bind.status(), StatusCode::FORBIDDEN);
+
+        let lan_relink = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/works/{work_uid}/media/relink-folder"))
+                    .header("host", "192.168.1.50:48721")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "folderPath": dir.path().to_string_lossy().to_string()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lan_relink.status(), StatusCode::FORBIDDEN);
+
+        let detail_resp = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/works/{work_uid}"))
+                    .header("host", "192.168.1.50:48721")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let detail_json: serde_json::Value =
+            serde_json::from_slice(&detail_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            detail_json["units"][0]["mediaAssetUri"],
+            "local:///secret_folder_book.epub"
+        );
+
+        let info_resp = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/units/{unit_uid}/media/info"))
+                    .header("host", "192.168.1.50:48721")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let info_json: serde_json::Value =
+            serde_json::from_slice(&info_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            info_json["mediaAssetUri"],
+            "local:///secret_folder_book.epub"
+        );
+
+        let continue_resp = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/reader/continue")
+                    .header("host", "192.168.1.50:48721")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let continue_json: serde_json::Value = serde_json::from_slice(
+            &continue_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            continue_json[0]["unit"]["mediaAssetUri"],
+            "local:///secret_folder_book.epub"
+        );
+
+        // Stream still serves bytes without exposing host path
+        let stream_resp = lan_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/units/{unit_uid}/media"))
+                    .header("host", "192.168.1.50:48721")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_resp.status(), StatusCode::OK);
+        let stream_body = stream_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(stream_body.as_ref(), epub_payload);
     }
 }
