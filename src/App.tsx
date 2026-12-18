@@ -41,7 +41,7 @@ const TABS: Array<{
 export default function App() {
   const services = useMemo(() => initServices(), []);
   return (
-    <ThemeProvider>
+    <ThemeProvider services={services}>
       <AppShell services={services} />
     </ThemeProvider>
   );

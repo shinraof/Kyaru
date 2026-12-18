@@ -165,7 +165,7 @@ pub enum DbPriority {
 Before opening a writable connection or applying persistent pragmas, startup inspects `PRAGMA user_version` in read-only mode (`OpenFlags::SQLITE_OPEN_READ_ONLY`):
 1. If `db_version > CURRENT_SCHEMA_VERSION`, abort cleanly with an upgrade-required error **without** touching journal mode or running migrations.
 2. If `db_version < CURRENT_SCHEMA_VERSION`, execute sequential `vN_to_vN+1` migrations inside an explicit transaction and stamp `PRAGMA user_version` only after completion.
-3. Fresh installs execute the latest schema DDL directly and stamp `CURRENT_SCHEMA_VERSION = 1`.
+3. Fresh installs execute `SCHEMA_V1_SQL` + `SCHEMA_V2_MIGRATION_SQL` directly and stamp `CURRENT_SCHEMA_VERSION = 2`.
 
 ### 3.3 Dual-Boundary Identity Rule
 
@@ -193,7 +193,7 @@ erDiagram
     anki_notes ||--o{ word_anki_links : "covers"
 ```
 
-### 3.5 Complete SQLite DDL (`CURRENT_SCHEMA_VERSION = 1`)
+### 3.5 Complete SQLite DDL (`CURRENT_SCHEMA_VERSION = 2`)
 
 ```sql
 -- ============================================================================
@@ -347,7 +347,13 @@ CREATE TABLE reading_events (
     pages_delta INTEGER NOT NULL DEFAULT 0 CHECK (pages_delta >= 0),
     media_position_ms INTEGER,
     revision INTEGER NOT NULL DEFAULT 1,
-    tokenized INTEGER NOT NULL DEFAULT 0 CHECK (tokenized IN (0, 1))
+    tokenized INTEGER NOT NULL DEFAULT 0 CHECK (tokenized IN (0, 1)),
+    source TEXT NOT NULL DEFAULT 'live',
+    external_line_id TEXT,
+    normalized_hash TEXT NOT NULL DEFAULT '',
+    token_count INTEGER NOT NULL DEFAULT 0 CHECK (token_count >= 0),
+    unique_word_count INTEGER NOT NULL DEFAULT 0 CHECK (unique_word_count >= 0),
+    anki_note_id INTEGER
 );
 
 CREATE INDEX idx_reading_events_time ON reading_events(timestamp_ms);
@@ -355,6 +361,16 @@ CREATE INDEX idx_reading_events_date_work ON reading_events(logical_date, work_i
 CREATE INDEX idx_reading_events_session_time ON reading_events(session_uid, timestamp_ms);
 CREATE INDEX idx_reading_events_work_unit ON reading_events(work_id, unit_id);
 CREATE INDEX idx_reading_events_untokenized ON reading_events(tokenized) WHERE tokenized = 0;
+CREATE UNIQUE INDEX idx_reading_events_source_ext ON reading_events(source, external_line_id) WHERE external_line_id IS NOT NULL;
+CREATE INDEX idx_reading_events_norm_hash ON reading_events(normalized_hash) WHERE normalized_hash != '';
+CREATE INDEX idx_reading_events_anki_note ON reading_events(anki_note_id) WHERE anki_note_id IS NOT NULL;
+
+CREATE VIRTUAL TABLE reading_events_fts USING fts5(
+    raw_text,
+    content='reading_events',
+    content_rowid='id',
+    tokenize='trigram'
+);
 
 CREATE TABLE reading_breaks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -844,7 +860,8 @@ Scraped results never overwrite user data silently. The Diff-Merge modal diffs p
 
 | Endpoint | Purpose |
 | :--- | :--- |
-| `POST /api/v1/events/reading` | Ingest single or batched reading/page/playback events (`event_uid`, `revision`, `work_uid`/`title` + optional `variant`, `unit_uid` or `unit_number_label`, `raw_text`, `pages_delta`, `media_position_ms`, `timestamp_ms`). Auto-resolves `(title, variant)` + `unit_number_label` onto scaffolded `units` so external `mpv` scripts and SubMiner hooks need no internal UIDs. Updates `LiveSessionTracker`, persists `reading_events`, and enqueues `lindera`. |
+| `POST /api/v1/events/reading` & `/reading/batch` | Ingest single or batched reading/page/playback events (`event_uid`, `revision`, `work_uid`/`title` + optional `variant`, `unit_uid` or `unit_number_label`, `raw_text`, `pages_delta`, `media_position_ms`, `timestamp_ms`, `external_line_id`, `anki_note_id`, `dedupe_consecutive`). Auto-resolves `(title, variant)` + `unit_number_label` onto scaffolded `units` so external `mpv` scripts and SubMiner hooks need no internal UIDs. Updates `LiveSessionTracker`, persists `reading_events`, and enqueues `lindera`. |
+| `POST /api/v1/sentences/search`, `GET .../context`, `POST .../comprehension`, `.../cleanup/preview`, `.../bulk`, `.../export`, `.../gsm/preview`, `.../gsm/import` | Hybrid FTS5 `trigram` + kanji/lemma sentence search, surrounding context lines, `i+1` comprehension summary, noise cleanup preview/bulk edit, CSV/JSONL/Anki TSV export, and read-only GameSentenceMiner (`gsm.db`) history import. |
 | `POST /api/v1/events/heartbeat` | Record clock-paced `Watching` / `Listening` playback deltas (`media_duration_delta_ms`, `playback_speed`, `paused`, `focused`, `media_position_ms`) for dialogue-free scenes. |
 | `POST /api/v1/events/break` | Record `pause`, `lookup_open`, `lookup_close`, or `window_unfocus` break boundary. |
 | `POST /api/v1/events/lookup` | Record dictionary lookup (`headword`, `reading`, `surface`, `context_sentence`, `dwell_ms`), auto-resolving `word_id`. |

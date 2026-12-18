@@ -14,12 +14,35 @@ use crate::telemetry::text_cleaner::{clean_text_for_stats, sentence_normalized_h
 use crate::telemetry::time::{logical_stats_date_str, parse_tz};
 
 #[derive(Debug, Clone)]
-struct GsmRawLine {
+pub(crate) struct GsmRawLine {
     external_id: String,
     game_name: String,
     line_text: String,
     timestamp_ms: i64,
     note_ids: Vec<i64>,
+}
+
+pub(crate) fn compute_gsm_active_seconds(sorted_timestamps_ms: &[i64]) -> f64 {
+    if sorted_timestamps_ms.is_empty() {
+        return 0.0;
+    }
+    let mut active_secs = 3.0f64;
+    for pair in sorted_timestamps_ms.windows(2) {
+        let delta_s = ((pair[1] - pair[0]).max(0) as f64) / 1000.0;
+        // Cap single-line pause at 45s so AFK gaps inside a session don't inflate time.
+        active_secs += delta_s.min(45.0);
+    }
+    active_secs
+}
+
+#[derive(Default)]
+struct GsmGameAccum {
+    line_count: usize,
+    already_imported_count: usize,
+    mined_line_count: usize,
+    total_chars: i64,
+    first_date: String,
+    last_date: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -325,12 +348,26 @@ fn match_existing_work(
     Ok(exact)
 }
 
+pub(crate) fn load_gsm_raw_lines(
+    db_path: Option<&str>,
+    db_base64: Option<&str>,
+) -> Result<Vec<GsmRawLine>, DbError> {
+    with_gsm_source_path(db_path, db_base64, read_gsm_lines_from_path)
+}
+
 pub fn preview_gsm_import(
     conn: &Connection,
     db_path: Option<&str>,
     db_base64: Option<&str>,
 ) -> Result<GsmImportPreview, DbError> {
-    let lines = with_gsm_source_path(db_path, db_base64, read_gsm_lines_from_path)?;
+    let lines = load_gsm_raw_lines(db_path, db_base64)?;
+    preview_gsm_import_lines(conn, &lines)
+}
+
+pub(crate) fn preview_gsm_import_lines(
+    conn: &Connection,
+    lines: &[GsmRawLine],
+) -> Result<GsmImportPreview, DbError> {
     let existing_ids = load_existing_gsm_ids(conn)?;
     let cfg = load_telemetry_config(conn)?;
     let tz = parse_tz(&cfg.timezone_id);
@@ -342,10 +379,9 @@ pub fn preview_gsm_import(
     let mut global_first: Option<String> = None;
     let mut global_last: Option<String> = None;
 
-    // game_name -> (line_cnt, dup_cnt, mined_cnt, chars, first_date, last_date)
-    let mut by_game: BTreeMap<String, (usize, usize, usize, i64, String, String)> = BTreeMap::new();
+    let mut by_game: BTreeMap<String, GsmGameAccum> = BTreeMap::new();
 
-    for line in &lines {
+    for line in lines {
         total_lines += 1;
         let is_dup = existing_ids.contains(&line.external_id);
         if is_dup {
@@ -367,43 +403,45 @@ pub fn preview_gsm_import(
 
         let entry = by_game
             .entry(line.game_name.clone())
-            .or_insert_with(|| (0, 0, 0, 0, ldate.clone(), ldate.clone()));
-        entry.0 += 1;
+            .or_insert_with(|| GsmGameAccum {
+                first_date: ldate.clone(),
+                last_date: ldate.clone(),
+                ..Default::default()
+            });
+        entry.line_count += 1;
         if is_dup {
-            entry.1 += 1;
+            entry.already_imported_count += 1;
         }
         if is_mined {
-            entry.2 += 1;
+            entry.mined_line_count += 1;
         }
-        entry.3 += char_count as i64;
-        if ldate < entry.4 {
-            entry.4 = ldate.clone();
+        entry.total_chars += char_count as i64;
+        if ldate < entry.first_date {
+            entry.first_date = ldate.clone();
         }
-        if ldate > entry.5 {
-            entry.5 = ldate;
+        if ldate > entry.last_date {
+            entry.last_date = ldate;
         }
     }
 
     let mut works = Vec::with_capacity(by_game.len());
-    for (game_name, (line_count, already_imported_count, mined_line_count, total_chars, first_date, last_date)) in
-        by_game
-    {
+    for (game_name, acc) in by_game {
         let matched = match_existing_work(conn, &game_name)?;
         works.push(GsmWorkCandidate {
             game_name,
-            line_count,
-            already_imported_count,
-            mined_line_count,
-            total_chars,
-            first_date,
-            last_date,
+            line_count: acc.line_count,
+            already_imported_count: acc.already_imported_count,
+            mined_line_count: acc.mined_line_count,
+            total_chars: acc.total_chars,
+            first_date: acc.first_date,
+            last_date: acc.last_date,
             matched_work_uid: matched.as_ref().map(|(u, _)| u.clone()),
             matched_work_title: matched.as_ref().map(|(_, t)| t.clone()),
             suggested_category: MediaCategory::Playing,
             suggested_subcategory: "Game".to_string(),
         });
     }
-    works.sort_by(|a, b| b.line_count.cmp(&a.line_count));
+    works.sort_by_key(|a| std::cmp::Reverse(a.line_count));
 
     Ok(GsmImportPreview {
         total_lines,
@@ -421,18 +459,22 @@ pub fn apply_gsm_import_conn(
     device_id: &str,
     req: &GsmImportApplyRequest,
 ) -> Result<(GsmImportResult, Vec<String>), DbError> {
-    let lines = with_gsm_source_path(
-        req.db_path.as_deref(),
-        req.db_base64.as_deref(),
-        read_gsm_lines_from_path,
-    )?;
+    let lines = load_gsm_raw_lines(req.db_path.as_deref(), req.db_base64.as_deref())?;
+    apply_gsm_import_lines_conn(conn, device_id, &req.mappings, &lines)
+}
+
+pub(crate) fn apply_gsm_import_lines_conn(
+    conn: &mut Connection,
+    device_id: &str,
+    mappings: &[GsmWorkMappingInput],
+    lines: &[GsmRawLine],
+) -> Result<(GsmImportResult, Vec<String>), DbError> {
     let cfg = load_telemetry_config(conn)?;
     let tz = parse_tz(&cfg.timezone_id);
     let extra_re = cfg.compile_extra_regex();
     let existing_ids = load_existing_gsm_ids(conn)?;
 
-    let mapping_by_game: HashMap<String, &GsmWorkMappingInput> = req
-        .mappings
+    let mapping_by_game: HashMap<String, &GsmWorkMappingInput> = mappings
         .iter()
         .map(|m| (m.game_name.clone(), m))
         .collect();
@@ -441,7 +483,7 @@ pub fn apply_gsm_import_conn(
     let mut resolved_works: HashMap<String, (i64, String, MediaCategory)> = HashMap::new();
 
     // First resolve or scaffold all mapped works cleanly.
-    for m in &req.mappings {
+    for m in mappings {
         if m.skip {
             continue;
         }
@@ -518,7 +560,7 @@ pub fn apply_gsm_import_conn(
     }
 
     // Group non-duplicate lines by (game_name, logical_date, session_gap).
-    let gap_ms = (cfg.session_gap_seconds.max(60) as i64) * 1000;
+    let gap_ms = (cfg.session_gap_seconds.max(60.0) as i64) * 1000;
     let mut sessions_created = 0usize;
     let mut sentences_imported = 0usize;
     let mut duplicates_skipped = 0usize;
@@ -528,7 +570,7 @@ pub fn apply_gsm_import_conn(
 
     // Organize lines per game so session splitting is strictly chronological within each work.
     let mut lines_by_game: HashMap<String, Vec<&GsmRawLine>> = HashMap::new();
-    for line in &lines {
+    for line in lines {
         if let Some(m) = mapping_by_game.get(&line.game_name) {
             if m.skip {
                 continue;
@@ -585,20 +627,12 @@ pub fn apply_gsm_import_conn(
             let sess_uid = Uuid::new_v4().to_string();
 
             // Estimate active reading seconds using capped inter-line deltas (matching GSM AFK cap).
-            let mut active_secs = 0.0f64;
-            let mut prev_ts: Option<i64> = None;
+            let timestamps: Vec<i64> = chunk.iter().map(|l| l.timestamp_ms).collect();
+            let active_secs = compute_gsm_active_seconds(&timestamps);
             let mut total_chars = 0i64;
             let mut mined_cnt = 0i64;
 
             for line in &chunk {
-                if let Some(pts) = prev_ts {
-                    let delta_s = ((line.timestamp_ms - pts).max(0) as f64) / 1000.0;
-                    // Cap single-line pause at 45s so AFK gaps inside a session don't inflate time.
-                    active_secs += delta_s.min(45.0);
-                } else {
-                    active_secs += 3.0;
-                }
-                prev_ts = Some(line.timestamp_ms);
                 let (_, cc) = clean_text_for_stats(
                     &line.line_text,
                     cfg.clamp_repetitions,

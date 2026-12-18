@@ -33,7 +33,7 @@ This file maps the territory and non-negotiable invariants. Follow progressive d
 ### `ARCHITECTURE.md` Section Map
 * **§1** Overview, Product Arc & Lineage ([ARCHITECTURE.md#1-overview-product-arc--architectural-lineage](ARCHITECTURE.md#1-overview-product-arc--architectural-lineage))
 * **§2** Stack, `AppServices` Contract & Hyprland Rules ([ARCHITECTURE.md#2-stack-hexagonal-runtime--cachyoshyprland-desktop-integration](ARCHITECTURE.md#2-stack-hexagonal-runtime--cachyoshyprland-desktop-integration))
-* **§3** SQLite WAL Priority Queue & Full v1 DDL ([ARCHITECTURE.md#3-sqlite-concurrency-versioning--complete-data-model](ARCHITECTURE.md#3-sqlite-concurrency-versioning--complete-data-model))
+* **§3** SQLite WAL Priority Queue & Full v2 DDL ([ARCHITECTURE.md#3-sqlite-concurrency-versioning--complete-data-model](ARCHITECTURE.md#3-sqlite-concurrency-versioning--complete-data-model))
 * **§4** Logical Rollover, Dual Time & Adaptive `2.5x` Speed Math ([ARCHITECTURE.md#4-core-time-adaptive-speed--rollup-engine](ARCHITECTURE.md#4-core-time-adaptive-speed--rollup-engine))
 * **§5** Hybrid Tags, `extra_data` DNF Filter & Multi-Stage Sort ([ARCHITECTURE.md#5-hybrid-media-tagging-extra_data-facets--multi-stage-sorting](ARCHITECTURE.md#5-hybrid-media-tagging-extra_data-facets--multi-stage-sorting))
 * **§6** SSRF Fetch Proxy & 6 Metadata Importers ([ARCHITECTURE.md#6-metadata-importer-registry--hardened-rust-fetch-proxy](ARCHITECTURE.md#6-metadata-importer-registry--hardened-rust-fetch-proxy))
@@ -62,7 +62,7 @@ This file maps the territory and non-negotiable invariants. Follow progressive d
 ```text
 /mnt/Meiya/Kyaru/
 ├── AGENTS.md                 # This map
-├── ARCHITECTURE.md           # Full technical spec & v1 DDL
+├── ARCHITECTURE.md           # Full technical spec & v2 DDL
 ├── docs/
 │   ├── core-beliefs.md       # Agent-first doc & navigation principles
 │   ├── planning.md           # Plan types, scratch placement, required contents
@@ -72,10 +72,10 @@ This file maps the territory and non-negotiable invariants. Follow progressive d
 ```
 
 ### 5-Milestone Execution Sequence
-1. **M1 — Foundation & 2-Level Library:** Tauri v2 + React/Tailwind scaffold, `kyaru.db` WAL priority writer & v1 schema, `works`/`units`/`tags`/`extra_data` CRUD, DNF filter & multi-stage sort, Library & Work Detail UI, Hyprland title/tiling check.
+1. **M1 — Foundation & 2-Level Library:** Tauri v2 + React/Tailwind scaffold, `kyaru.db` WAL priority writer & schema, `works`/`units`/`tags`/`extra_data` CRUD, DNF filter & multi-stage sort, Library & Work Detail UI, Hyprland title/tiling check.
 2. **M2 — Metadata Importers & Proxy:** `remote_fetch.rs` DNS-pinned SSRF proxy, content-addressed cover store, 6 importers (`Jiten.moe`, `AniList`, `VNDB`, `Bookmeter`, `Backloggd`, `DMM`), Jiten child-volume unit scaffolder, Diff-Merge modal.
 3. **M3 — Telemetry, Rollups, HTTP API & Dashboard:** `sessions` + `reading_events`/`reading_breaks`, `LiveSessionTracker` (`2.5x` adaptive speed + `Watching`/`Listening` playback heartbeats & cue replay deduplication), dual time accounting, `logical_stats_date` + `rollup_config_hash`, `/api/v1/*` (with `(title, unit_number_label)` unit auto-resolution) + `/api/*` Kechimochi shim, Dashboard UI.
-4. **M4 — NLP, Lookups, Anki & Goals:** Background `lindera` worker, `word_stats_cache` triggers, `lookup_events` & leech/relookup queries, AnkiConnect mirror, Vocab/Kanji/Anki tab, Goals + Easy Days + 30d Projections tab.
+4. **M4 — NLP, Sentence Corpus, Anki & Goals:** Background `lindera` worker, `word_stats_cache` triggers, `reading_events_fts` (`fts5` `trigram`) & `i+1` sentence comprehension, GSM `gsm.db` importer, `lookup_events` & leech/relookup queries, AnkiConnect mirror, Vocab/Kanji/Sentences/Anki tab, Goals + Easy Days + 30d Projections tab.
 5. **M5 — Pluggable 3-Way Sync & Backups:** `SyncTransport` (`LocalFolderTransport` + `ObjectStorageTransport`), split snapshot + event-chunk 3-way merge, `DuplicateWorkIdentity` & conflict UI, `__sync_apply_commit_marker` recovery, ZIP backup & OCC CSV.
 
 ### Mechanical Verification Commands (Active Once M1 Is Scaffolded)

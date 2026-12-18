@@ -483,17 +483,14 @@ pub async fn bulk_modify_sentences_cmd(
     telemetry: State<'_, TelemetryRuntime>,
     req: crate::nlp::BulkSentenceActionRequest,
 ) -> Result<crate::nlp::BulkSentenceActionResult, DbError> {
-    // Safety backup before destructive bulk deletes.
-    if req.action.trim() == "delete" && !req.sentence_uids.is_empty() {
-        let db_path = db.path().to_path_buf();
-        let ts = chrono::Utc::now().timestamp();
-        let bak_path = db_path.with_file_name(format!("kyaru.pre-cleanup-{ts}.bak"));
-        let _ = std::fs::copy(&db_path, &bak_path);
-    }
-
+    let db_path = db.path().to_path_buf();
     let device_id = db.device_id().to_string();
     let res = db
         .write(DbPriority::High, move |conn| {
+            // WAL-safe snapshot before destructive bulk deletes (must run outside transaction).
+            if req.action.trim() == "delete" && !req.sentence_uids.is_empty() {
+                crate::db::priority_writer::create_pre_cleanup_backup(conn, &db_path);
+            }
             crate::nlp::bulk_modify_sentences_conn(conn, &device_id, &req)
         })
         .await?;
@@ -520,10 +517,14 @@ pub async fn preview_gsm_import_cmd(
     db_path: Option<String>,
     db_base64: Option<String>,
 ) -> Result<crate::nlp::GsmImportPreview, DbError> {
-    db.read(move |conn| {
-        crate::nlp::preview_gsm_import(conn, db_path.as_deref(), db_base64.as_deref())
+    let lines = tokio::task::spawn_blocking(move || {
+        crate::nlp::gsm_import::load_gsm_raw_lines(db_path.as_deref(), db_base64.as_deref())
     })
     .await
+    .map_err(|e| DbError::Validation(format!("GSM reader task failed: {e}")))??;
+
+    db.read(move |conn| crate::nlp::gsm_import::preview_gsm_import_lines(conn, &lines))
+        .await
 }
 
 #[tauri::command]
@@ -532,16 +533,25 @@ pub async fn apply_gsm_import_cmd(
     telemetry: State<'_, TelemetryRuntime>,
     req: crate::nlp::GsmImportApplyRequest,
 ) -> Result<crate::nlp::GsmImportResult, DbError> {
+    let db_path = req.db_path.clone();
+    let db_base64 = req.db_base64.clone();
+    let lines = tokio::task::spawn_blocking(move || {
+        crate::nlp::gsm_import::load_gsm_raw_lines(db_path.as_deref(), db_base64.as_deref())
+    })
+    .await
+    .map_err(|e| DbError::Validation(format!("GSM reader task failed: {e}")))??;
+
     let device_id = db.device_id().to_string();
+    let mappings = req.mappings;
     let (res, to_tokenize) = db
         .write(DbPriority::High, move |conn| {
-            crate::nlp::apply_gsm_import_conn(conn, &device_id, &req)
+            crate::nlp::gsm_import::apply_gsm_import_lines_conn(conn, &device_id, &mappings, &lines)
         })
         .await?;
 
-    if let Some(worker) = telemetry.nlp_worker() {
-        for uid in to_tokenize.into_iter().take(2000) {
-            worker.enqueue(uid);
+    if !to_tokenize.is_empty() {
+        if let Some(worker) = telemetry.nlp_worker() {
+            worker.spawn_drain_untokenized();
         }
     }
     let db_bg = db.inner().clone();

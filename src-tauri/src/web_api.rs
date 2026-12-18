@@ -54,6 +54,7 @@ pub(crate) struct AppState {
     pub(crate) telemetry: TelemetryRuntime,
     pub(crate) http_client: reqwest::Client,
     pub(crate) scope: ApiScope,
+    pub(crate) allow_lan: bool,
 }
 
 #[derive(Serialize)]
@@ -187,6 +188,7 @@ pub fn build_router_with_runtime(
         telemetry,
         http_client,
         scope: opts.scope,
+        allow_lan: opts.allow_lan,
     };
     let telemetry_config_route = if opts.scope == ApiScope::Full {
         get(get_telemetry_config_handler).put(update_telemetry_config_handler)
@@ -256,11 +258,11 @@ pub fn build_router_with_runtime(
             .route("/api/v1/sentences/export", post(export_sentences_handler))
             .route(
                 "/api/v1/sentences/gsm/preview",
-                post(preview_gsm_import_handler).layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+                post(preview_gsm_import_handler).layer(DefaultBodyLimit::max(360 * 1024 * 1024)),
             )
             .route(
                 "/api/v1/sentences/gsm/import",
-                post(apply_gsm_import_handler).layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+                post(apply_gsm_import_handler).layer(DefaultBodyLimit::max(360 * 1024 * 1024)),
             )
             .route(
                 "/api/v1/goals/{uid}",
@@ -1109,16 +1111,14 @@ async fn bulk_modify_sentences_handler(
     State(state): State<AppState>,
     Json(req): Json<crate::nlp::BulkSentenceActionRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if req.action.trim() == "delete" && !req.sentence_uids.is_empty() {
-        let db_path = state.db.path().to_path_buf();
-        let ts = chrono::Utc::now().timestamp();
-        let bak_path = db_path.with_file_name(format!("kyaru.pre-cleanup-{ts}.bak"));
-        let _ = std::fs::copy(&db_path, &bak_path);
-    }
+    let db_path = state.db.path().to_path_buf();
     let device_id = state.db.device_id().to_string();
     let res = state
         .db
         .write(DbPriority::High, move |conn| {
+            if req.action.trim() == "delete" && !req.sentence_uids.is_empty() {
+                crate::db::priority_writer::create_pre_cleanup_backup(conn, &db_path);
+            }
             crate::nlp::bulk_modify_sentences_conn(conn, &device_id, &req)
         })
         .await?;
@@ -1153,37 +1153,75 @@ struct GsmPreviewBody {
 async fn preview_gsm_import_handler(
     State(state): State<AppState>,
     Json(body): Json<GsmPreviewBody>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
+    if state.allow_lan && body.db_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local filesystem dbPath is disabled when LAN access is enabled; upload the gsm.db file instead".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let db_path = body.db_path;
+    let db_base64 = body.db_base64;
+    let lines = tokio::task::spawn_blocking(move || {
+        crate::nlp::gsm_import::load_gsm_raw_lines(db_path.as_deref(), db_base64.as_deref())
+    })
+    .await
+    .map_err(|e| DbError::Validation(format!("GSM reader task failed: {e}")))??;
+
     let res = state
         .db
-        .read(move |conn| {
-            crate::nlp::preview_gsm_import(conn, body.db_path.as_deref(), body.db_base64.as_deref())
-        })
+        .read(move |conn| crate::nlp::gsm_import::preview_gsm_import_lines(conn, &lines))
         .await?;
-    Ok(Json(res))
+    Ok(Json(res).into_response())
 }
 
 async fn apply_gsm_import_handler(
     State(state): State<AppState>,
     Json(req): Json<crate::nlp::GsmImportApplyRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
+    if state.allow_lan && req.db_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local filesystem dbPath is disabled when LAN access is enabled; upload the gsm.db file instead".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let db_path = req.db_path;
+    let db_base64 = req.db_base64;
+    let lines = tokio::task::spawn_blocking(move || {
+        crate::nlp::gsm_import::load_gsm_raw_lines(db_path.as_deref(), db_base64.as_deref())
+    })
+    .await
+    .map_err(|e| DbError::Validation(format!("GSM reader task failed: {e}")))??;
+
     let device_id = state.db.device_id().to_string();
+    let mappings = req.mappings;
     let (res, to_tokenize) = state
         .db
         .write(DbPriority::High, move |conn| {
-            crate::nlp::apply_gsm_import_conn(conn, &device_id, &req)
+            crate::nlp::gsm_import::apply_gsm_import_lines_conn(
+                conn,
+                &device_id,
+                &mappings,
+                &lines,
+            )
         })
         .await?;
-    if let Some(worker) = state.telemetry.nlp_worker() {
-        for uid in to_tokenize.into_iter().take(2000) {
-            worker.enqueue(uid);
+    if !to_tokenize.is_empty() {
+        if let Some(worker) = state.telemetry.nlp_worker() {
+            worker.spawn_drain_untokenized();
         }
     }
     let db_bg = state.db.clone();
     tokio::spawn(async move {
         let _ = rebuild_stale_rollups(&db_bg).await;
     });
-    Ok(Json(res))
+    Ok(Json(res).into_response())
 }
 
 #[cfg(test)]
@@ -1941,5 +1979,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count_words, 1);
+    }
+
+    #[tokio::test]
+    async fn allow_lan_rejects_local_gsm_db_path() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+        let app = build_router_with_options(
+            db,
+            WebApiOptions {
+                allow_lan: true,
+                scope: ApiScope::Full,
+            },
+        );
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sentences/gsm/preview")
+                    .header("host", "192.168.1.50:48721")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"dbPath":"/etc/passwd"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }

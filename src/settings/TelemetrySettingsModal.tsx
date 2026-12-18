@@ -19,7 +19,7 @@ export function TelemetrySettingsModal({
   onClose,
   onSaved,
 }: TelemetrySettingsModalProps) {
-  const { themeId, setTheme } = useTheme();
+  const { themeId, setTheme, systemPalette } = useTheme();
   const [cfg, setCfg] = useState<TelemetryConfig | null>(null);
   const [rolloverInput, setRolloverInput] = useState("4");
   const [gapInput, setGapInput] = useState("1800");
@@ -322,7 +322,7 @@ export function TelemetrySettingsModal({
                 Theme
               </div>
 
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 {KYARU_THEME_LIST.map((theme) => {
                   const isSelected = themeId === theme.id;
                   return (
@@ -369,6 +369,46 @@ export function TelemetrySettingsModal({
                     </button>
                   );
                 })}
+                <button
+                  type="button"
+                  onClick={() => setTheme("noctalia")}
+                  className={`flex flex-col gap-2 rounded-2xl border p-3.5 text-left transition cursor-pointer ${
+                    themeId === "noctalia"
+                      ? "border-[var(--m3-primary)] bg-[var(--m3-primary-container)]/55 shadow-sm"
+                      : "border-[var(--border-subtle)] bg-[var(--m3-surface-low)] hover:bg-[var(--m3-surface-high)]"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Palette className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
+                      <span className="font-mono text-xs font-semibold text-[var(--m3-on-surface)]">
+                        {systemPalette?.source === "noctalia" ? "noctalia-live" : "system-sync"}
+                      </span>
+                    </div>
+                    <svg
+                      viewBox="0 0 66 16"
+                      className="h-3.5 w-[56px] shrink-0"
+                      aria-label="System palette swatches"
+                    >
+                      {[
+                        systemPalette?.surface ?? "#1a1e30",
+                        systemPalette?.primary ?? "#c2a6ee",
+                        systemPalette?.secondary ?? "#e26e9a",
+                      ].map((hex, idx) => (
+                        <circle
+                          key={`${hex}-${idx}`}
+                          cx={8 + idx * 22}
+                          cy={8}
+                          r={6.5}
+                          fill={hex}
+                          stroke="#000000"
+                          strokeOpacity="0.2"
+                          strokeWidth="1"
+                        />
+                      ))}
+                    </svg>
+                  </div>
+                </button>
               </div>
             </div>
 

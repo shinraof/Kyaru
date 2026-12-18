@@ -5,6 +5,7 @@ import {
   getKyaruThemeTokens,
   hslToHex,
   parseHex,
+  resolveThemeTokens,
   rgbToHsl,
 } from "./colorEngine";
 
@@ -41,6 +42,20 @@ describe("colorEngine", () => {
     expect(darkTokens["--m3-surface-dim"]).not.toBe(darkTokens["--m3-surface"]);
     expect(lightTokens["--m3-surface-lowest"]).toBe("#ffffff");
     expect(lightTokens["--m3-on-primary"]).toBe("#ffffff");
+  });
+
+  it("resolves noctalia system palette tokens", () => {
+    const tokens = resolveThemeTokens("noctalia", {
+      source: "noctalia",
+      mode: "dark",
+      primary: "#bb9af7",
+      secondary: "#7dcfff",
+      surface: "#1a1b26",
+      onSurface: "#c0caf5",
+      error: "#f7768e",
+    });
+    expect(tokens["--m3-on-surface"]).toBe("#c0caf5");
+    expect(tokens["--m3-error"]).toBe("#f7768e");
   });
 
   it("round-trips RGB and HSL within valid bounds", () => {

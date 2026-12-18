@@ -1694,6 +1694,9 @@ mod tests {
                 revision: 1,
                 timestamp_ms: Some(ts + offset),
                 source: None,
+                external_line_id: None,
+                anki_note_id: None,
+                dedupe_consecutive: None,
             }])
             .await
             .unwrap();

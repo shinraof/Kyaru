@@ -174,6 +174,43 @@ impl Drop for DbInner {
     }
 }
 
+pub fn vacuum_backup_conn(conn: &Connection, dest_path: &Path) -> Result<(), DbError> {
+    if dest_path.exists() {
+        let _ = std::fs::remove_file(dest_path);
+    }
+    let dest_str = dest_path.to_string_lossy().to_string();
+    conn.execute("VACUUM INTO ?1", rusqlite::params![dest_str])?;
+    Ok(())
+}
+
+pub fn create_pre_cleanup_backup(conn: &Connection, db_path: &Path) {
+    let ts = chrono::Utc::now().timestamp_millis();
+    let bak_path = db_path.with_file_name(format!("kyaru.pre-cleanup-{ts}.bak"));
+    if vacuum_backup_conn(conn, &bak_path).is_ok() {
+        if let Some(parent) = db_path.parent() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                let mut backups: Vec<std::path::PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| {
+                                n.starts_with("kyaru.pre-cleanup-") && n.ends_with(".bak")
+                            })
+                    })
+                    .collect();
+                backups.sort();
+                if backups.len() > 3 {
+                    let to_remove = backups.len() - 3;
+                    for old in backups.into_iter().take(to_remove) {
+                        let _ = std::fs::remove_file(old);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DbHandle {
     inner: Arc<DbInner>,
@@ -183,24 +220,13 @@ impl DbHandle {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
         let path = path.as_ref().to_path_buf();
 
-        if let Some(found_version) = inspect_user_version_readonly(&path)? {
-            if found_version > CURRENT_SCHEMA_VERSION {
+        let found_version = inspect_user_version_readonly(&path)?;
+        if let Some(v) = found_version {
+            if v > CURRENT_SCHEMA_VERSION {
                 return Err(DbError::SchemaVersionTooNew {
-                    found: found_version,
+                    found: v,
                     supported: CURRENT_SCHEMA_VERSION,
                 });
-            }
-            if found_version > 0 && found_version < CURRENT_SCHEMA_VERSION {
-                let backup_name = format!(
-                    "{}.v{found_version}.bak",
-                    path.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("kyaru.db")
-                );
-                let backup_path = path.with_file_name(backup_name);
-                if !backup_path.exists() {
-                    let _ = std::fs::copy(&path, &backup_path);
-                }
             }
         }
 
@@ -220,6 +246,21 @@ impl DbHandle {
              PRAGMA journal_size_limit = 67108864;",
         )?;
         writer_conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAP);
+
+        if let Some(v) = found_version {
+            if v > 0 && v < CURRENT_SCHEMA_VERSION {
+                let backup_name = format!(
+                    "{}.v{v}.bak",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("kyaru.db")
+                );
+                let backup_path = path.with_file_name(backup_name);
+                if !backup_path.exists() {
+                    let _ = vacuum_backup_conn(&writer_conn, &backup_path);
+                }
+            }
+        }
 
         initialize_or_migrate(&mut writer_conn)?;
         let device_id = ensure_device_id(&writer_conn)?;
@@ -458,7 +499,7 @@ mod tests {
             err,
             DbError::SchemaVersionTooNew {
                 found: 99,
-                supported: 1
+                supported: CURRENT_SCHEMA_VERSION
             }
         ));
 

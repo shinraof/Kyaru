@@ -176,16 +176,42 @@ fn reprice_event_backed_sessions_on_config_change(
 
     // Recompute totals for all event-backed sessions.
     let mut sess_stmt = tx.prepare(
-        "SELECT uid, category, started_at_ms FROM sessions WHERE is_event_backed = 1",
+        "SELECT uid, source, category, started_at_ms FROM sessions WHERE is_event_backed = 1",
     )?;
-    let sessions: Vec<(String, String, Option<i64>)> = sess_stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let sessions: Vec<(String, String, String, Option<i64>)> = sess_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<Vec<_>, _>>()?;
 
-    for (uid, cat_str, started_ms) in sessions {
-        let category = MediaCategory::from_db(&cat_str).map_err(DbError::Validation)?;
-        let acc = rehydrate_accumulator_from_db(tx, &uid, category, cfg)?;
-        let totals = acc.compute_totals(cfg);
+    for (uid, source, cat_str, started_ms) in sessions {
+        let (active_reading_seconds, lookup_seconds, raw_seconds, characters_read, pages_read, lines_count) =
+            if source == "gsm_import" {
+                let mut ev_stmt = tx.prepare(
+                    "SELECT timestamp_ms, cleaned_char_count, pages_delta
+                     FROM reading_events
+                     WHERE session_uid = ?1
+                     ORDER BY timestamp_ms ASC, id ASC",
+                )?;
+                let rows: Vec<(i64, i64, i64)> = ev_stmt
+                    .query_map(params![uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let timestamps: Vec<i64> = rows.iter().map(|r| r.0).collect();
+                let active = crate::nlp::gsm_import::compute_gsm_active_seconds(&timestamps);
+                let chars: i64 = rows.iter().map(|r| r.1).sum();
+                let pages: i64 = rows.iter().map(|r| r.2).sum();
+                (active, 0.0, active, chars, pages, rows.len() as i64)
+            } else {
+                let category = MediaCategory::from_db(&cat_str).map_err(DbError::Validation)?;
+                let acc = rehydrate_accumulator_from_db(tx, &uid, category, cfg)?;
+                let totals = acc.compute_totals(cfg);
+                (
+                    totals.active_reading_seconds,
+                    totals.lookup_seconds,
+                    totals.raw_seconds,
+                    totals.characters_read,
+                    totals.pages_read,
+                    totals.lines_count,
+                )
+            };
         let new_anchor = started_ms.map(|ts| logical_stats_date_str(ts, tz, cfg.day_rollover_hour));
         if let Some(anchor) = new_anchor {
             tx.execute(
@@ -201,12 +227,12 @@ fn reprice_event_backed_sessions_on_config_change(
                 params![
                     uid,
                     anchor,
-                    totals.active_reading_seconds,
-                    totals.lookup_seconds,
-                    totals.raw_seconds,
-                    totals.characters_read,
-                    totals.pages_read,
-                    totals.lines_count,
+                    active_reading_seconds,
+                    lookup_seconds,
+                    raw_seconds,
+                    characters_read,
+                    pages_read,
+                    lines_count,
                 ],
             )?;
         } else {
@@ -221,12 +247,12 @@ fn reprice_event_backed_sessions_on_config_change(
                  WHERE uid = ?1",
                 params![
                     uid,
-                    totals.active_reading_seconds,
-                    totals.lookup_seconds,
-                    totals.raw_seconds,
-                    totals.characters_read,
-                    totals.pages_read,
-                    totals.lines_count,
+                    active_reading_seconds,
+                    lookup_seconds,
+                    raw_seconds,
+                    characters_read,
+                    pages_read,
+                    lines_count,
                 ],
             )?;
         }

@@ -363,6 +363,7 @@ pub fn tokenize_reading_event_conn(
 pub struct NlpWorker {
     db: DbHandle,
     tx: mpsc::Sender<String>,
+    draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl NlpWorker {
@@ -395,11 +396,44 @@ impl NlpWorker {
                 }
             }
         });
-        Self { db, tx }
+        Self {
+            db,
+            tx,
+            draining: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
     }
 
     pub fn enqueue(&self, event_uid: String) {
         let _ = self.tx.try_send(event_uid);
+    }
+
+    pub fn spawn_drain_untokenized(&self) {
+        use std::sync::atomic::Ordering;
+        if self
+            .draining
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let worker = self.clone();
+        tokio::spawn(async move {
+            struct ResetGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for ResetGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ResetGuard(worker.draining.clone());
+            loop {
+                match worker.backfill_untokenized(500).await {
+                    Ok(res) if res.remaining_untokenized > 0 && res.processed_events > 0 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    _ => break,
+                }
+            }
+        });
     }
 
     pub async fn backfill_untokenized(

@@ -2,8 +2,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusqlite::{params, types::Value, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
+use crate::db::models::MediaCategory;
 use crate::db::DbError;
+use crate::telemetry::config::{load_telemetry_config, TelemetryConfig};
 use crate::telemetry::rollups::invalidate_rollup_date;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -11,6 +14,8 @@ use crate::telemetry::rollups::invalidate_rollup_date;
 pub struct SentenceSearchRequest {
     #[serde(default)]
     pub query: Option<String>,
+    #[serde(default)]
+    pub uids: Option<Vec<String>>,
     #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
@@ -365,6 +370,21 @@ pub fn search_sentences(
         format!("?{}", bind_values.len())
     };
 
+    if let Some(ref uids_list) = req.uids {
+        let non_empty: Vec<String> = uids_list
+            .iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if !non_empty.is_empty() {
+            let placeholders: Vec<String> = non_empty
+                .into_iter()
+                .map(|u| next_param(Value::Text(u)))
+                .collect();
+            where_clauses.push(format!("re.uid IN ({})", placeholders.join(", ")));
+        }
+    }
+
     if let Some(ref cat) = req.category {
         let trimmed = cat.trim();
         if !trimmed.is_empty() && trimmed != "all" {
@@ -548,15 +568,28 @@ pub fn search_sentences(
     let where_sql = where_clauses.join(" AND ");
 
     let summary_sql = format!(
-        "SELECT
+        "WITH matched AS (
+            SELECT re.uid, re.cleaned_char_count, re.tokenized, re.unique_word_count, re.anki_note_id
+            FROM reading_events re
+            JOIN works wk ON wk.id = re.work_id
+            LEFT JOIN units u ON u.id = re.unit_id
+            WHERE {where_sql}
+         ),
+         known_per_ev AS (
+            SELECT wo.reading_event_uid AS uid, COUNT(DISTINCT wo.word_id) AS known_cnt
+            FROM word_occurrences wo
+            JOIN words w ON w.id = wo.word_id
+            WHERE wo.reading_event_uid IN (SELECT uid FROM matched WHERE tokenized = 1)
+              AND ({known_pred})
+            GROUP BY wo.reading_event_uid
+         )
+         SELECT
             COUNT(*) AS total_cnt,
-            COALESCE(SUM(re.cleaned_char_count), 0) AS total_chars,
-            COALESCE(SUM(CASE WHEN {mined_expr} THEN 1 ELSE 0 END), 0) AS mined_cnt,
-            COALESCE(SUM(CASE WHEN re.tokenized = 1 AND ({unknown_count_expr}) = 1 THEN 1 ELSE 0 END), 0) AS i1_cnt
-         FROM reading_events re
-         JOIN works wk ON wk.id = re.work_id
-         LEFT JOIN units u ON u.id = re.unit_id
-         WHERE {where_sql}"
+            COALESCE(SUM(m.cleaned_char_count), 0) AS total_chars,
+            COALESCE(SUM(CASE WHEN (m.anki_note_id IS NOT NULL OR EXISTS (SELECT 1 FROM mining_events me WHERE me.reading_event_uid = m.uid)) THEN 1 ELSE 0 END), 0) AS mined_cnt,
+            COALESCE(SUM(CASE WHEN m.tokenized = 1 AND MAX(0, m.unique_word_count - COALESCE(kpe.known_cnt, 0)) = 1 THEN 1 ELSE 0 END), 0) AS i1_cnt
+         FROM matched m
+         LEFT JOIN known_per_ev kpe ON kpe.uid = m.uid"
     );
     let (total_count, total_chars, mined_count, i1_count): (i64, i64, i64, i64) = conn.query_row(
         &summary_sql,
@@ -853,19 +886,34 @@ pub fn get_comprehension_summary(
         });
 
     let known_pred = known_word_predicate(req.familiarity_min_occurrences);
-    let base_where = if work_filter_id.is_some() {
-        "length(trim(re.raw_text)) > 0 AND re.work_id = ?1"
+    let (known_cte_sql, base_where) = if work_filter_id.is_some() {
+        (
+            format!(
+                "SELECT wo.reading_event_uid AS uid, COUNT(DISTINCT wo.word_id) AS known_cnt
+                 FROM word_occurrences wo
+                 JOIN reading_events re_f ON re_f.uid = wo.reading_event_uid
+                 JOIN words w ON w.id = wo.word_id
+                 WHERE re_f.work_id = ?1 AND ({known_pred})
+                 GROUP BY wo.reading_event_uid"
+            ),
+            "length(trim(re.raw_text)) > 0 AND re.work_id = ?1",
+        )
     } else {
-        "length(trim(re.raw_text)) > 0"
+        (
+            format!(
+                "SELECT wo.reading_event_uid AS uid, COUNT(DISTINCT wo.word_id) AS known_cnt
+                 FROM word_occurrences wo
+                 JOIN words w ON w.id = wo.word_id
+                 WHERE {known_pred}
+                 GROUP BY wo.reading_event_uid"
+            ),
+            "length(trim(re.raw_text)) > 0",
+        )
     };
 
     let sql = format!(
         "WITH known_per_ev AS (
-            SELECT wo.reading_event_uid AS uid, COUNT(DISTINCT wo.word_id) AS known_cnt
-            FROM word_occurrences wo
-            JOIN words w ON w.id = wo.word_id
-            WHERE {known_pred}
-            GROUP BY wo.reading_event_uid
+            {known_cte_sql}
          )
          SELECT
             re.work_id,
@@ -890,9 +938,17 @@ pub fn get_comprehension_summary(
     let mut i4_plus_count = 0i64;
     let mut sum_unknown = 0i64;
 
-    // work_uid -> (title, subcategory, tok, i0, i1, i2_3, i4p, sum_unk)
-    let mut by_work_map: HashMap<String, (String, String, i64, i64, i64, i64, i64, i64)> =
-        HashMap::new();
+    struct WorkCompAccum {
+        title: String,
+        subcategory: String,
+        tok: i64,
+        i0: i64,
+        i1: i64,
+        i2_3: i64,
+        i4p: i64,
+        sum_unk: i64,
+    }
+    let mut by_work_map: HashMap<String, WorkCompAccum> = HashMap::new();
     // logical_date -> (tok, i0, i1)
     let mut by_date_map: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
 
@@ -914,11 +970,18 @@ pub fn get_comprehension_summary(
         tokenized_sentences += 1;
         sum_unknown += unk;
 
-        let w_entry = by_work_map
-            .entry(wuid)
-            .or_insert_with(|| (wtitle, subcat, 0, 0, 0, 0, 0, 0));
-        w_entry.2 += 1;
-        w_entry.7 += unk;
+        let w_entry = by_work_map.entry(wuid).or_insert_with(|| WorkCompAccum {
+            title: wtitle,
+            subcategory: subcat,
+            tok: 0,
+            i0: 0,
+            i1: 0,
+            i2_3: 0,
+            i4p: 0,
+            sum_unk: 0,
+        });
+        w_entry.tok += 1;
+        w_entry.sum_unk += unk;
 
         let d_entry = by_date_map.entry(ldate).or_insert((0, 0, 0));
         d_entry.0 += 1;
@@ -926,21 +989,21 @@ pub fn get_comprehension_summary(
         match unk {
             0 => {
                 i0_count += 1;
-                w_entry.3 += 1;
+                w_entry.i0 += 1;
                 d_entry.1 += 1;
             }
             1 => {
                 i1_count += 1;
-                w_entry.4 += 1;
+                w_entry.i1 += 1;
                 d_entry.2 += 1;
             }
             2 | 3 => {
                 i2_3_count += 1;
-                w_entry.5 += 1;
+                w_entry.i2_3 += 1;
             }
             _ => {
                 i4_plus_count += 1;
-                w_entry.6 += 1;
+                w_entry.i4p += 1;
             }
         }
         Ok(())
@@ -968,26 +1031,22 @@ pub fn get_comprehension_summary(
 
     let mut by_work: Vec<WorkComprehensionRow> = by_work_map
         .into_iter()
-        .map(
-            |(work_uid, (work_title, subcategory, tok, i0, i1, i23, i4p, sum_u))| {
-                WorkComprehensionRow {
-                    work_uid,
-                    work_title,
-                    subcategory,
-                    tokenized_sentences: tok,
-                    i0_count: i0,
-                    i1_count: i1,
-                    i2_3_count: i23,
-                    i4_plus_count: i4p,
-                    comprehensible_pct: pct(i0 + i1, tok),
-                    avg_unknown_words: if tok > 0 {
-                        sum_u as f64 / tok as f64
-                    } else {
-                        0.0
-                    },
-                }
+        .map(|(work_uid, acc)| WorkComprehensionRow {
+            work_uid,
+            work_title: acc.title,
+            subcategory: acc.subcategory,
+            tokenized_sentences: acc.tok,
+            i0_count: acc.i0,
+            i1_count: acc.i1,
+            i2_3_count: acc.i2_3,
+            i4_plus_count: acc.i4p,
+            comprehensible_pct: pct(acc.i0 + acc.i1, acc.tok),
+            avg_unknown_words: if acc.tok > 0 {
+                acc.sum_unk as f64 / acc.tok as f64
+            } else {
+                0.0
             },
-        )
+        })
         .collect();
     by_work.sort_by(|a, b| {
         b.tokenized_sentences
@@ -1186,6 +1245,121 @@ pub fn preview_sentence_cleanup(
     })
 }
 
+fn recompute_session_after_sentence_edit(
+    tx: &Connection,
+    sess_uid: &str,
+    cfg: &TelemetryConfig,
+    device_id: &str,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    let sess_info: Option<(String, String, f64, f64, f64)> = tx
+        .query_row(
+            "SELECT source, category, active_reading_seconds, lookup_seconds, raw_seconds
+             FROM sessions
+             WHERE uid = ?1 AND is_event_backed = 1",
+            params![sess_uid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((source, cat_str, cur_active, cur_lookup, cur_raw)) = sess_info else {
+        return Ok(());
+    };
+    let category = MediaCategory::from_db(&cat_str).unwrap_or(MediaCategory::Reading);
+
+    let mut ev_stmt = tx.prepare(
+        "SELECT timestamp_ms, cleaned_char_count, pages_delta
+         FROM reading_events
+         WHERE session_uid = ?1
+         ORDER BY timestamp_ms ASC, id ASC",
+    )?;
+    let ev_rows: Vec<(i64, i64, i64)> = ev_stmt
+        .query_map(params![sess_uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if ev_rows.is_empty() {
+        let linked_cnt: i64 = tx.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM lookup_events WHERE session_uid = ?1)
+                + (SELECT COUNT(*) FROM mining_events WHERE session_uid = ?1)",
+            params![sess_uid],
+            |r| r.get(0),
+        )?;
+        if linked_cnt == 0 {
+            tx.execute("DELETE FROM sessions WHERE uid = ?1", params![sess_uid])?;
+        } else {
+            tx.execute(
+                "UPDATE sessions
+                 SET characters_read = 0, pages_read = 0, lines_count = 0,
+                     active_reading_seconds = 0.0, raw_seconds = 0.0,
+                     updated_at = ?2, updated_by_device_id = ?3
+                 WHERE uid = ?1",
+                params![sess_uid, now_ms, device_id],
+            )?;
+        }
+        return Ok(());
+    }
+
+    let first_ts = ev_rows.first().map(|r| r.0);
+    let last_ts = ev_rows.last().map(|r| r.0);
+    let chars_sum: i64 = ev_rows.iter().map(|r| r.1).sum();
+    let pages_sum: i64 = ev_rows.iter().map(|r| r.2).sum();
+    let lines_cnt = ev_rows.len() as i64;
+    let cards_mined: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM mining_events WHERE session_uid = ?1",
+        params![sess_uid],
+        |r| r.get(0),
+    )?;
+
+    let (active_secs, lookup_secs, raw_secs) = if source == "gsm_import" {
+        let timestamps: Vec<i64> = ev_rows.iter().map(|r| r.0).collect();
+        let active = crate::nlp::gsm_import::compute_gsm_active_seconds(&timestamps);
+        (active, 0.0, active)
+    } else if !category.is_clock_paced() {
+        let acc = crate::telemetry::runtime::rehydrate_accumulator_from_db(
+            tx, sess_uid, category, cfg,
+        )?;
+        let totals = acc.compute_totals(cfg);
+        (
+            totals.active_reading_seconds,
+            totals.lookup_seconds,
+            totals.raw_seconds,
+        )
+    } else {
+        (cur_active, cur_lookup, cur_raw)
+    };
+
+    tx.execute(
+        "UPDATE sessions
+         SET started_at_ms = COALESCE(?2, started_at_ms),
+             ended_at_ms = COALESCE(?3, ended_at_ms),
+             active_reading_seconds = ?4,
+             lookup_seconds = ?5,
+             raw_seconds = ?6,
+             characters_read = ?7,
+             pages_read = ?8,
+             lines_count = ?9,
+             cards_mined = ?10,
+             updated_at = ?11,
+             updated_by_device_id = ?12
+         WHERE uid = ?1",
+        params![
+            sess_uid,
+            first_ts,
+            last_ts,
+            active_secs,
+            lookup_secs,
+            raw_secs,
+            chars_sum,
+            pages_sum,
+            lines_cnt,
+            cards_mined,
+            now_ms,
+            device_id,
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn bulk_modify_sentences_conn(
     conn: &mut Connection,
     device_id: &str,
@@ -1206,7 +1380,15 @@ pub fn bulk_modify_sentences_conn(
         )));
     }
 
-    let target_work: Option<(i64, String, Option<i64>, Option<String>)> =
+    struct TargetWorkInfo {
+        id: i64,
+        uid: String,
+        category: MediaCategory,
+        unit_id: Option<i64>,
+        unit_uid: Option<String>,
+    }
+
+    let target_work: Option<TargetWorkInfo> =
         if action == "reassign_work" {
             let wuid = req
                 .target_work_uid
@@ -1216,10 +1398,15 @@ pub fn bulk_modify_sentences_conn(
                 .ok_or_else(|| {
                     DbError::Validation("targetWorkUid is required for reassign_work".into())
                 })?;
-            let wid: i64 = conn
-                .query_row("SELECT id FROM works WHERE uid = ?1", params![wuid], |r| r.get(0))
+            let (wid, cat_str): (i64, String) = conn
+                .query_row(
+                    "SELECT id, category FROM works WHERE uid = ?1",
+                    params![wuid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .optional()?
                 .ok_or_else(|| DbError::NotFound(format!("Target work '{wuid}' not found")))?;
+            let target_cat = MediaCategory::from_db(&cat_str).unwrap_or(MediaCategory::Reading);
 
             let (unit_id, unit_uid) = if let Some(ref uuid) = req.target_unit_uid {
                 let u_trimmed = uuid.trim();
@@ -1241,100 +1428,196 @@ pub fn bulk_modify_sentences_conn(
             } else {
                 (None, None)
             };
-            Some((wid, wuid.to_string(), unit_id, unit_uid))
+            Some(TargetWorkInfo {
+                id: wid,
+                uid: wuid.to_string(),
+                category: target_cat,
+                unit_id,
+                unit_uid,
+            })
         } else {
             None
         };
 
+    let cfg = load_telemetry_config(conn)?;
     let tx = conn.transaction()?;
     let mut affected_sentences = 0usize;
     let mut affected_sessions: HashSet<String> = HashSet::new();
     let mut invalidated_dates: HashSet<String> = HashSet::new();
     let now = chrono::Utc::now().timestamp_millis();
 
-    for uid in &req.sentence_uids {
-        let info: Option<(String, String)> = tx
-            .query_row(
-                "SELECT session_uid, logical_date FROM reading_events WHERE uid = ?1",
-                params![uid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((sess_uid, logical_date)) = info else {
-            continue;
-        };
-
-        if action == "delete" {
+    if action == "delete" {
+        for uid in &req.sentence_uids {
+            let info: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT session_uid, logical_date FROM reading_events WHERE uid = ?1",
+                    params![uid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((sess_uid, logical_date)) = info else {
+                continue;
+            };
             let deleted = tx.execute("DELETE FROM reading_events WHERE uid = ?1", params![uid])?;
             if deleted > 0 {
                 affected_sentences += deleted;
                 affected_sessions.insert(sess_uid);
                 invalidated_dates.insert(logical_date);
             }
-        } else if let Some((wid, _, unit_id, _)) = &target_work {
-            let updated = tx.execute(
-                "UPDATE reading_events SET work_id = ?2, unit_id = ?3 WHERE uid = ?1",
-                params![uid, wid, unit_id],
-            )?;
-            if updated > 0 {
-                affected_sentences += updated;
-                affected_sessions.insert(sess_uid);
-                invalidated_dates.insert(logical_date);
+        }
+        for sess_uid in &affected_sessions {
+            recompute_session_after_sentence_edit(&tx, sess_uid, &cfg, device_id, now)?;
+        }
+    } else if let Some(ref tw) = target_work {
+        let (target_wid, target_wuid, target_cat, unit_id, unit_uid) =
+            (tw.id, &tw.uid, tw.category, tw.unit_id, &tw.unit_uid);
+        // Group selected sentence UIDs by their original session so partial moves split cleanly.
+        let mut by_session: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut seen_uids: HashSet<String> = HashSet::new();
+        for uid in &req.sentence_uids {
+            if !seen_uids.insert(uid.clone()) {
+                continue;
+            }
+            let info: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT session_uid, logical_date FROM reading_events WHERE uid = ?1",
+                    params![uid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((sess_uid, logical_date)) = info {
+                invalidated_dates.insert(logical_date.clone());
+                by_session
+                    .entry(sess_uid)
+                    .or_default()
+                    .push((uid.clone(), logical_date));
             }
         }
-    }
 
-    // Recompute affected event-backed sessions so characters_read & lines_count stay exact.
-    for sess_uid in &affected_sessions {
-        let (chars_sum, lines_cnt): (i64, i64) = tx.query_row(
-            "SELECT COALESCE(SUM(cleaned_char_count), 0), COUNT(*)
-             FROM reading_events WHERE session_uid = ?1",
-            params![sess_uid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if let Some((wid, ref wuid, unit_id, ref uuid)) = target_work {
-            // If all remaining events in this session now belong to the target work, update the session too.
-            let other_works: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM reading_events WHERE session_uid = ?1 AND work_id != ?2",
-                params![sess_uid, wid],
+        let mut sessions_to_recompute: HashSet<String> = HashSet::new();
+        for (orig_sess_uid, moved) in by_session {
+            let total_in_sess: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM reading_events WHERE session_uid = ?1",
+                params![orig_sess_uid],
                 |r| r.get(0),
             )?;
-            if other_works == 0 {
+            affected_sessions.insert(orig_sess_uid.clone());
+            affected_sentences += moved.len();
+
+            if moved.len() as i64 >= total_in_sess {
+                tx.execute(
+                    "UPDATE reading_events SET work_id = ?2, unit_id = ?3 WHERE session_uid = ?1",
+                    params![orig_sess_uid, target_wid, unit_id],
+                )?;
+                tx.execute(
+                    "UPDATE mining_events SET work_id = ?2, unit_id = ?3 WHERE session_uid = ?1",
+                    params![orig_sess_uid, target_wid, unit_id],
+                )?;
+                tx.execute(
+                    "UPDATE lookup_events SET work_id = ?2, unit_id = ?3 WHERE session_uid = ?1",
+                    params![orig_sess_uid, target_wid, unit_id],
+                )?;
                 tx.execute(
                     "UPDATE sessions
-                     SET work_id = ?2, work_uid = ?3, unit_id = ?4, unit_uid = ?5,
-                         characters_read = ?6, lines_count = ?7,
-                         updated_at = ?8, updated_by_device_id = ?9
-                     WHERE uid = ?1 AND is_event_backed = 1",
+                     SET work_id = ?2, work_uid = ?3, unit_id = ?4, unit_uid = ?5, category = ?6,
+                         updated_at = ?7, updated_by_device_id = ?8
+                     WHERE uid = ?1",
                     params![
-                        sess_uid,
-                        wid,
-                        wuid,
+                        orig_sess_uid,
+                        target_wid,
+                        target_wuid,
                         unit_id,
-                        uuid,
-                        chars_sum,
-                        lines_cnt,
+                        unit_uid,
+                        target_cat.as_str(),
                         now,
                         device_id
                     ],
                 )?;
+                sessions_to_recompute.insert(orig_sess_uid);
             } else {
+                struct OrigSessionMeta {
+                    source: String,
+                    anchor_date: String,
+                    started_at_ms: Option<i64>,
+                    ended_at_ms: Option<i64>,
+                    notes: String,
+                }
+                let orig_meta: Option<OrigSessionMeta> = tx
+                    .query_row(
+                        "SELECT source, anchor_date, started_at_ms, ended_at_ms, notes
+                         FROM sessions WHERE uid = ?1",
+                        params![orig_sess_uid],
+                        |r| {
+                            Ok(OrigSessionMeta {
+                                source: r.get(0)?,
+                                anchor_date: r.get(1)?,
+                                started_at_ms: r.get(2)?,
+                                ended_at_ms: r.get(3)?,
+                                notes: r.get(4)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let meta = orig_meta.unwrap_or_else(|| OrigSessionMeta {
+                    source: "live".to_string(),
+                    anchor_date: moved[0].1.clone(),
+                    started_at_ms: None,
+                    ended_at_ms: None,
+                    notes: String::new(),
+                });
+                let new_anchor = moved
+                    .first()
+                    .map(|(_, d)| d.clone())
+                    .unwrap_or(meta.anchor_date);
+                let new_sess_uid = Uuid::new_v4().to_string();
+
                 tx.execute(
-                    "UPDATE sessions
-                     SET characters_read = ?2, lines_count = ?3,
-                         updated_at = ?4, updated_by_device_id = ?5
-                     WHERE uid = ?1 AND is_event_backed = 1",
-                    params![sess_uid, chars_sum, lines_cnt, now, device_id],
+                    "INSERT INTO sessions (
+                        uid, work_id, work_uid, unit_id, unit_uid, source, source_external_id, category,
+                        started_at_ms, ended_at_ms, anchor_date, date_precision,
+                        active_reading_seconds, lookup_seconds, raw_seconds, media_duration_seconds,
+                        characters_read, pages_read, lines_count, lookups_count, cards_mined,
+                        notes, is_event_backed, updated_at, updated_by_device_id
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', ?7, ?8, ?9, ?10, 'day', 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0, ?11, 1, ?12, ?13)",
+                    params![
+                        new_sess_uid,
+                        target_wid,
+                        target_wuid,
+                        unit_id,
+                        unit_uid,
+                        meta.source,
+                        target_cat.as_str(),
+                        meta.started_at_ms,
+                        meta.ended_at_ms,
+                        new_anchor,
+                        meta.notes,
+                        now,
+                        device_id,
+                    ],
                 )?;
+
+                for (ev_uid, _) in moved {
+                    tx.execute(
+                        "UPDATE reading_events SET session_uid = ?2, work_id = ?3, unit_id = ?4 WHERE uid = ?1",
+                        params![ev_uid, new_sess_uid, target_wid, unit_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE mining_events SET session_uid = ?2, work_id = ?3, unit_id = ?4 WHERE reading_event_uid = ?1",
+                        params![ev_uid, new_sess_uid, target_wid, unit_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE lookup_events SET session_uid = ?2, work_id = ?3, unit_id = ?4 WHERE reading_event_uid = ?1",
+                        params![ev_uid, new_sess_uid, target_wid, unit_id],
+                    )?;
+                }
+
+                sessions_to_recompute.insert(orig_sess_uid);
+                sessions_to_recompute.insert(new_sess_uid);
             }
-        } else {
-            tx.execute(
-                "UPDATE sessions
-                 SET characters_read = ?2, lines_count = ?3,
-                     updated_at = ?4, updated_by_device_id = ?5
-                 WHERE uid = ?1 AND is_event_backed = 1",
-                params![sess_uid, chars_sum, lines_cnt, now, device_id],
-            )?;
+        }
+
+        for sess_uid in sessions_to_recompute {
+            recompute_session_after_sentence_edit(&tx, &sess_uid, &cfg, device_id, now)?;
         }
     }
 
@@ -1373,13 +1656,19 @@ pub fn export_sentences(
         if selected.is_empty() {
             Vec::new()
         } else {
-            let mut out = Vec::new();
-            for uid in selected {
-                if let Ok(ctx) =
-                    get_sentence_context(conn, uid, 1, req.filter.familiarity_min_occurrences)
-                {
-                    out.push(ctx.target);
-                }
+            let mut out = Vec::with_capacity(selected.len());
+            for chunk in selected.chunks(400) {
+                let page = search_sentences(
+                    conn,
+                    &SentenceSearchRequest {
+                        uids: Some(chunk.to_vec()),
+                        familiarity_min_occurrences: req.filter.familiarity_min_occurrences,
+                        limit: Some(chunk.len()),
+                        offset: Some(0),
+                        ..Default::default()
+                    },
+                )?;
+                out.extend(page.items);
             }
             out
         }
@@ -1528,9 +1817,12 @@ mod tests {
     fn hybrid_search_and_i1_comprehension_work_end_to_end() {
         let conn = setup_db();
 
-        // Mark '猫' as known in Anki -> '猫が走る。' has 2 words (猫, 走る) => 1 unknown => i+1!
-        conn.execute("UPDATE words SET in_anki = 1 WHERE headword = '猫'", [])
-            .unwrap();
+        // Mark '猫' and 'が' as known in Anki -> '猫が走る。' has 3 tokens (猫, が, 走る) => 1 unknown (走る) => i+1!
+        conn.execute(
+            "UPDATE words SET in_anki = 1 WHERE headword IN ('猫', 'が')",
+            [],
+        )
+        .unwrap();
 
         // 3+ char query hits FTS5 trigram and respects media category filter
         let res_fts = search_sentences(
@@ -1631,5 +1923,68 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tomb, 1);
+    }
+
+    #[test]
+    fn partial_reassign_splits_session_and_full_delete_removes_empty_session() {
+        let mut conn = setup_db();
+        conn.execute(
+            "INSERT INTO works (uid, title, variant, category, subcategory, status, tracking_status, language, description, created_at, updated_at, updated_by_device_id)
+             VALUES ('w2', 'Target Novel', '', 'Reading', 'Light Novel', 'Active', 'Ongoing', 'Japanese', '', 1, 1, 'dev')",
+            [],
+        )
+        .unwrap();
+
+        // Partially reassign ev2 -> w2; s1 (w1) keeps ev1+ev3, new session on w2 gets ev2
+        let res = bulk_modify_sentences_conn(
+            &mut conn,
+            "dev",
+            &BulkSentenceActionRequest {
+                action: "reassign_work".into(),
+                sentence_uids: vec!["ev2".into()],
+                target_work_uid: Some("w2".into()),
+                target_unit_uid: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.affected_sentences, 1);
+
+        let w1_chars: i64 = conn
+            .query_row(
+                "SELECT characters_read FROM sessions WHERE work_uid = 'w1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let w2_chars: i64 = conn
+            .query_row(
+                "SELECT characters_read FROM sessions WHERE work_uid = 'w2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(w1_chars, 10);
+        assert_eq!(w2_chars, 13);
+
+        // Deleting the sole line in w2's session removes the empty ghost session
+        bulk_modify_sentences_conn(
+            &mut conn,
+            "dev",
+            &BulkSentenceActionRequest {
+                action: "delete".into(),
+                sentence_uids: vec!["ev2".into()],
+                target_work_uid: None,
+                target_unit_uid: None,
+            },
+        )
+        .unwrap();
+        let w2_sessions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE work_uid = 'w2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(w2_sessions, 0);
     }
 }

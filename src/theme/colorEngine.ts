@@ -1,4 +1,6 @@
-export type KyaruThemeId = "kyaru-light" | "kyaru-dark";
+import type { SystemThemePalette } from "../services/types";
+
+export type KyaruThemeId = "kyaru-light" | "kyaru-dark" | "noctalia";
 export type ThemeMode = "dark" | "light";
 
 export interface M3TokenMap {
@@ -35,7 +37,10 @@ export interface KyaruThemeDefinition {
   tokens: M3TokenMap;
 }
 
-export const KYARU_THEMES: Record<KyaruThemeId, KyaruThemeDefinition> = {
+export const KYARU_THEMES: Record<
+  Exclude<KyaruThemeId, "noctalia">,
+  KyaruThemeDefinition
+> = {
   "kyaru-light": {
     id: "kyaru-light",
     mode: "light",
@@ -105,8 +110,28 @@ export const KYARU_THEME_LIST: KyaruThemeDefinition[] = [
   KYARU_THEMES["kyaru-dark"],
 ];
 
-export function getKyaruThemeTokens(themeId: KyaruThemeId): M3TokenMap {
+export function getKyaruThemeTokens(
+  themeId: Exclude<KyaruThemeId, "noctalia">,
+): M3TokenMap {
   return { ...KYARU_THEMES[themeId].tokens };
+}
+
+export function resolveThemeTokens(
+  themeId: KyaruThemeId,
+  systemPalette?: SystemThemePalette | null,
+): M3TokenMap {
+  if (themeId === "noctalia") {
+    const mode: ThemeMode = systemPalette?.mode === "light" ? "light" : "dark";
+    const fallback = KYARU_THEMES[mode === "light" ? "kyaru-light" : "kyaru-dark"];
+    return generateM3Tokens({
+      seedHex: systemPalette?.primary ?? fallback.seedHex,
+      secondaryHex: systemPalette?.secondary ?? fallback.secondaryHex,
+      mode,
+      systemPalette,
+      useSystemSurface: systemPalette?.source === "noctalia",
+    });
+  }
+  return getKyaruThemeTokens(themeId);
 }
 
 interface Hsl {
@@ -202,6 +227,8 @@ export function generateM3Tokens(opts: {
   seedHex: string;
   secondaryHex?: string | null;
   mode: ThemeMode;
+  systemPalette?: SystemThemePalette | null;
+  useSystemSurface?: boolean;
 }): M3TokenMap {
   const [r, g, b] = parseHex(opts.seedHex);
   const hsl = rgbToHsl(r, g, b);
@@ -212,7 +239,10 @@ export function generateM3Tokens(opts: {
 
   if (opts.mode === "dark") {
     const neutralSat = Math.min(0.24, Math.max(0.08, hsl.s * 0.25));
-    const baseDark = hslToHex(hsl.h, neutralSat, 0.06);
+    const baseDark =
+      opts.useSystemSurface && opts.systemPalette?.surface
+        ? mixHex(opts.systemPalette.surface, hslToHex(hsl.h, neutralSat, 0.06), 0.35)
+        : hslToHex(hsl.h, neutralSat, 0.06);
     const primary = hslToHex(hsl.h, Math.max(0.68, Math.min(0.95, hsl.s)), 0.76);
     const secondary = hslToHex(secHsl.h, Math.max(0.45, Math.min(0.85, secHsl.s)), 0.76);
     const tertiary = hslToHex(tertHue, 0.62, 0.74);
@@ -233,10 +263,13 @@ export function generateM3Tokens(opts: {
       "--m3-surface": mixHex(baseDark, hslToHex(hsl.h, neutralSat, 0.16), 0.62),
       "--m3-surface-high": mixHex(baseDark, hslToHex(hsl.h, neutralSat, 0.2), 0.72),
       "--m3-surface-highest": mixHex(baseDark, hslToHex(hsl.h, neutralSat, 0.26), 0.78),
-      "--m3-on-surface": hslToHex(hsl.h, 0.18, 0.92),
+      "--m3-on-surface":
+        opts.useSystemSurface && opts.systemPalette?.onSurface
+          ? opts.systemPalette.onSurface
+          : hslToHex(hsl.h, 0.18, 0.92),
       "--m3-on-surface-variant": hslToHex(hsl.h, 0.14, 0.72),
       "--m3-outline-variant": hslToHex(hsl.h, 0.16, 0.3),
-      "--m3-error": "#f06a8a",
+      "--m3-error": opts.systemPalette?.error ?? "#f06a8a",
       "--m3-success": "#7fd670",
       "--m3-warning": "#e6bf6a",
     };

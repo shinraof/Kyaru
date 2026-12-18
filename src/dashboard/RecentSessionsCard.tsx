@@ -19,9 +19,20 @@ export function RecentSessionsCard({
   const filteredSessions = sessions.filter((s) => {
     if (sourceFilter === "all") return true;
     const src = s.source.toLowerCase();
-    if (sourceFilter === "manual") return src === "manual";
-    if (sourceFilter === "live") return src === "live" || src === "event";
-    return src === "http" || src === "kechimochi" || src === "gsm";
+    if (sourceFilter === "manual") return src === "manual" || src === "csv";
+    if (sourceFilter === "live") {
+      return (
+        src === "live" ||
+        src === "event" ||
+        src.startsWith("reader:") ||
+        src.startsWith("player:")
+      );
+    }
+    return (
+      src.startsWith("http") ||
+      src.includes("kechimochi") ||
+      src.startsWith("gsm")
+    );
   });
 
   return (

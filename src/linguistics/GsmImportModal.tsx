@@ -31,6 +31,14 @@ interface EditableMapping {
   subcategory: string;
 }
 
+function inferCategoryForSubcategory(sub: string): MediaCategory {
+  const lower = sub.trim().toLowerCase();
+  if (lower === "anime" || lower === "movie" || lower === "drama") return "Watching";
+  if (lower === "podcast" || lower === "audiobook") return "Listening";
+  if (lower === "manga" || lower === "novel" || lower === "light novel") return "Reading";
+  return "Playing";
+}
+
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -369,16 +377,21 @@ export function GsmImportModal({
                                       />
                                       <select
                                         value={m.subcategory}
-                                        onChange={(e) =>
-                                          updateMapping(idx, { subcategory: e.target.value })
-                                        }
+                                        onChange={(e) => {
+                                          const nextSub = e.target.value;
+                                          updateMapping(idx, {
+                                            subcategory: nextSub,
+                                            category: inferCategoryForSubcategory(nextSub),
+                                          });
+                                        }}
                                         className="rounded-md border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1 text-xs text-[var(--text-primary)]"
                                       >
-                                        <option value="Game">Game</option>
-                                        <option value="Visual Novel">Visual Novel</option>
-                                        <option value="Anime">Anime</option>
-                                        <option value="Manga">Manga</option>
-                                        <option value="Novel">Novel</option>
+                                        <option value="Game">Playing · Game</option>
+                                        <option value="Visual Novel">Playing · Visual Novel</option>
+                                        <option value="Anime">Watching · Anime</option>
+                                        <option value="Manga">Reading · Manga</option>
+                                        <option value="Novel">Reading · Novel</option>
+                                        <option value="Podcast">Listening · Podcast</option>
                                       </select>
                                     </div>
                                   ) : (

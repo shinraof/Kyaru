@@ -380,18 +380,18 @@ impl TelemetryRuntime {
 
                     // Idempotent deduplication by (source, external_line_id) when supplied.
                     if let Some(ref ext_id) = ext_line_id {
-                        let exists: bool = tx
+                        let existing_uid: Option<String> = tx
                             .query_row(
-                                "SELECT EXISTS(
-                                    SELECT 1 FROM reading_events
-                                    WHERE source = ?1 AND external_line_id = ?2
-                                )",
+                                "SELECT uid FROM reading_events
+                                 WHERE source = ?1 AND external_line_id = ?2",
                                 params![event_source, ext_id],
                                 |r| r.get(0),
                             )
-                            .unwrap_or(false);
-                        if exists && ev.event_uid.is_none() {
-                            continue;
+                            .optional()?;
+                        if let Some(existing) = existing_uid {
+                            if ev.event_uid.as_deref() != Some(existing.as_str()) {
+                                continue;
+                            }
                         }
                     }
 
@@ -411,6 +411,25 @@ impl TelemetryRuntime {
                     if applied {
                         let stored_chars = if is_replay { 0 } else { char_count as i64 };
                         let tokenized_flag = if is_replay || stored_chars == 0 { 1 } else { 0 };
+                        let prev_raw: Option<String> = tx
+                            .query_row(
+                                "SELECT raw_text FROM reading_events WHERE uid = ?1",
+                                params![event_uid],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if let Some(old_raw) = prev_raw {
+                            if old_raw != ev.raw_text {
+                                tx.execute(
+                                    "DELETE FROM word_occurrences WHERE reading_event_uid = ?1",
+                                    params![event_uid],
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM kanji_occurrences WHERE reading_event_uid = ?1",
+                                    params![event_uid],
+                                )?;
+                            }
+                        }
                         tx.execute(
                             "INSERT INTO reading_events (
                                 uid, session_uid, work_id, unit_id, timestamp_ms, logical_date,
@@ -427,6 +446,8 @@ impl TelemetryRuntime {
                                 revision = excluded.revision,
                                 normalized_hash = excluded.normalized_hash,
                                 anki_note_id = COALESCE(excluded.anki_note_id, reading_events.anki_note_id),
+                                token_count = CASE WHEN reading_events.raw_text = excluded.raw_text THEN reading_events.token_count ELSE 0 END,
+                                unique_word_count = CASE WHEN reading_events.raw_text = excluded.raw_text THEN reading_events.unique_word_count ELSE 0 END,
                                 tokenized = CASE WHEN reading_events.raw_text = excluded.raw_text THEN reading_events.tokenized ELSE excluded.tokenized END",
                             params![
                                 event_uid,
