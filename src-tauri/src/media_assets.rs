@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::db::error::DbError;
 use crate::db::library::{get_unit_by_uid, unit_from_row};
-use crate::db::models::{MediaCategory, TrackingStatus, Unit, WorkDetail};
+use crate::db::models::{MediaCategory, TrackingStatus, Unit, UnitKind, WorkDetail};
 use crate::db::priority_writer::{DbHandle, DbPriority};
 
 pub const MANAGED_URI_PREFIX: &str = "managed://";
@@ -264,6 +264,54 @@ pub struct ContinueImmersionEntry {
     pub unit: Unit,
     pub progress: UnitReaderProgress,
     pub last_activity_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BookshelfSurface {
+    Epub,
+    Manga,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookshelfUnit {
+    pub uid: String,
+    pub work_uid: String,
+    pub unit_kind: UnitKind,
+    pub sort_index: i64,
+    pub number_label: String,
+    pub title: String,
+    pub cover_blob_sha256: Option<String>,
+    pub media_asset_uri: Option<String>,
+    pub media_asset_sha256: Option<String>,
+    pub surface: BookshelfSurface,
+    pub asset_badge: Option<String>,
+    pub percent_complete: f64,
+    pub progress_label: String,
+    pub last_opened_at: Option<i64>,
+    pub is_bound: bool,
+    pub is_finished: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookshelfWork {
+    pub uid: String,
+    pub title: String,
+    pub variant: String,
+    pub subcategory: String,
+    pub description: String,
+    pub cover_blob_sha256: Option<String>,
+    pub updated_at: i64,
+    pub last_read_at: i64,
+    pub resume_unit_uid: String,
+    pub resume_unit_label: String,
+    pub overall_percent_complete: f64,
+    pub bookmark_summary: String,
+    pub is_finished: bool,
+    pub bound_unit_count: usize,
+    pub units: Vec<BookshelfUnit>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,6 +579,18 @@ pub fn sanitize_media_asset_info_for_lan(info: &mut MediaAssetInfo) {
     if info.source_kind == MediaAssetSourceKind::LocalPath {
         if let Some(uri) = info.media_asset_uri.as_mut() {
             *uri = redact_local_path(uri);
+        }
+    }
+}
+
+pub fn sanitize_bookshelf_for_lan(works: &mut [BookshelfWork]) {
+    for work in works {
+        for unit in &mut work.units {
+            if let Some(uri) = unit.media_asset_uri.as_mut() {
+                if is_local_filesystem_uri(uri) {
+                    *uri = redact_local_path(uri);
+                }
+            }
         }
     }
 }
@@ -1582,6 +1642,334 @@ pub fn list_continue_immersion(
     Ok(entries)
 }
 
+fn format_bookshelf_unit_label(unit: &Unit) -> String {
+    let kind_prefix = match unit.unit_kind {
+        UnitKind::Volume => "Vol.",
+        UnitKind::Chapter => "Ch.",
+        UnitKind::Episode => "Ep.",
+        UnitKind::Route => "Route",
+        UnitKind::Part => "Part",
+    };
+    let num = unit.number_label.trim();
+    if !num.is_empty() {
+        format!("{kind_prefix} {num}")
+    } else if !unit.title.trim().is_empty() {
+        unit.title.trim().to_string()
+    } else {
+        kind_prefix.to_string()
+    }
+}
+
+fn format_bookshelf_asset_badge(uri: &str, asset_kind: Option<MediaAssetKind>) -> String {
+    let ext = Path::new(uri.split('?').next().unwrap_or(uri).split('#').next().unwrap_or(uri))
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let format_lbl = match (ext, asset_kind) {
+        (Some(e), _) => e,
+        (None, Some(MediaAssetKind::Epub)) => "EPUB".to_string(),
+        (None, Some(MediaAssetKind::Manga)) => "MANGA".to_string(),
+        _ => "FILE".to_string(),
+    };
+    let source_lbl = if uri.starts_with(MANAGED_URI_PREFIX) {
+        "Managed"
+    } else if is_remote_stream_uri(uri) {
+        "Stream"
+    } else {
+        "In-Place"
+    };
+    format!("{format_lbl} · {source_lbl}")
+}
+
+fn is_manga_subcategory(subcategory: &str) -> bool {
+    let lower = subcategory.trim().to_ascii_lowercase();
+    lower.contains("manga")
+        || lower.contains("comic")
+        || lower.contains("manhwa")
+        || lower.contains("webtoon")
+}
+
+pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, DbError> {
+    struct RawRow {
+        work_uid: String,
+        work_title: String,
+        work_variant: String,
+        subcategory: String,
+        description: String,
+        work_cover_blob_sha256: Option<String>,
+        work_updated_at: i64,
+        unit: Unit,
+    }
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT
+            w.uid AS work_uid,
+            w.title AS work_title,
+            w.variant AS work_variant,
+            w.subcategory AS subcategory,
+            w.description AS description,
+            w.cover_blob_sha256 AS work_cover_blob_sha256,
+            w.updated_at AS work_updated_at,
+            u.id, u.uid, u.work_id, u.work_uid, u.unit_kind, u.sort_index,
+            u.number_label, u.title, u.character_count, u.page_count,
+            u.duration_seconds, u.cover_blob_sha256, u.tracking_status,
+            u.media_asset_uri, u.media_asset_sha256, u.reader_progress_json,
+            u.created_at, u.updated_at, u.updated_by_device_id
+         FROM works w
+         INNER JOIN units u ON u.work_id = w.id
+         WHERE w.status = 'Active'
+           AND w.category = ?1
+         ORDER BY w.updated_at DESC, w.id DESC, u.sort_index ASC, u.id ASC",
+    )?;
+
+    let raw_rows = stmt
+        .query_map(params![MediaCategory::Reading.as_str()], |row| {
+            let unit = unit_from_row(row)?;
+            Ok(RawRow {
+                work_uid: row.get("work_uid")?,
+                work_title: row.get("work_title")?,
+                work_variant: row.get("work_variant")?,
+                subcategory: row.get("subcategory")?,
+                description: row.get("description")?,
+                work_cover_blob_sha256: row.get("work_cover_blob_sha256")?,
+                work_updated_at: row.get("work_updated_at")?,
+                unit,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    struct WorkAcc {
+        uid: String,
+        title: String,
+        variant: String,
+        subcategory: String,
+        description: String,
+        cover_blob_sha256: Option<String>,
+        updated_at: i64,
+        units: Vec<(BookshelfUnit, i64, String)>, // (unit, recency_ts, short_label)
+    }
+
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, WorkAcc> = HashMap::new();
+
+    for raw in raw_rows {
+        let trimmed_uri = raw
+            .unit
+            .media_asset_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let asset_meta = trimmed_uri.and_then(infer_asset_kind_and_mime);
+        if matches!(
+            asset_meta,
+            Some((MediaAssetKind::Video | MediaAssetKind::Audio, _, _))
+        ) {
+            continue;
+        }
+
+        let is_bound = trimmed_uri.is_some();
+        let progress = parse_unit_progress(&raw.unit.reader_progress_json);
+        let surface = if matches!(asset_meta, Some((MediaAssetKind::Manga, _, _)))
+            || progress.active_surface.as_deref() == Some("manga")
+            || is_manga_subcategory(&raw.subcategory)
+        {
+            BookshelfSurface::Manga
+        } else {
+            BookshelfSurface::Epub
+        };
+
+        let mut pct = progress.percent_complete;
+        if pct <= 0.0 {
+            if let Some(bm) = progress.epub.as_ref().and_then(|e| e.bookmark.as_ref()) {
+                pct = (bm.progress * 100.0).clamp(0.0, 100.0);
+            } else if let Some(m) = progress.manga.as_ref() {
+                if m.total_pages > 0 {
+                    pct = ((m.current_page as f64 / m.total_pages as f64) * 100.0).clamp(0.0, 100.0);
+                }
+            }
+        }
+        let is_finished = raw.unit.tracking_status == TrackingStatus::Complete || pct >= 99.9;
+        let percent_complete = if is_finished {
+            100.0
+        } else {
+            pct.clamp(0.0, 100.0)
+        };
+
+        let progress_label = if is_finished {
+            "Finished".to_string()
+        } else if !is_bound && percent_complete <= 0.0 {
+            "No file".to_string()
+        } else if let Some(m) = progress.manga.as_ref() {
+            if m.total_pages > 0 && m.current_page > 0 {
+                format!("p. {} / {}", m.current_page, m.total_pages)
+            } else if percent_complete > 0.0 {
+                format!("{}%", percent_complete.round() as i64)
+            } else {
+                "Unread".to_string()
+            }
+        } else if let Some(bm) = progress.epub.as_ref().and_then(|e| e.bookmark.as_ref()) {
+            if percent_complete > 0.0 || bm.chapter_index > 0 {
+                format!(
+                    "Ch. {} · {}%",
+                    bm.chapter_index.max(0) + 1,
+                    percent_complete.round() as i64
+                )
+            } else {
+                "Unread".to_string()
+            }
+        } else if percent_complete > 0.0 {
+            format!("{}%", percent_complete.round() as i64)
+        } else {
+            "Unread".to_string()
+        };
+
+        let asset_badge =
+            trimmed_uri.map(|u| format_bookshelf_asset_badge(u, asset_meta.map(|m| m.0)));
+        let recency = progress.last_opened_at.unwrap_or(0).max(progress.updated_at);
+        let short_label = format_bookshelf_unit_label(&raw.unit);
+
+        let bs_unit = BookshelfUnit {
+            uid: raw.unit.uid,
+            work_uid: raw.unit.work_uid,
+            unit_kind: raw.unit.unit_kind,
+            sort_index: raw.unit.sort_index,
+            number_label: raw.unit.number_label,
+            title: raw.unit.title,
+            cover_blob_sha256: raw.unit.cover_blob_sha256,
+            media_asset_uri: trimmed_uri.map(ToString::to_string),
+            media_asset_sha256: raw.unit.media_asset_sha256,
+            surface,
+            asset_badge,
+            percent_complete,
+            progress_label,
+            last_opened_at: progress.last_opened_at,
+            is_bound,
+            is_finished,
+        };
+
+        let entry = grouped.entry(raw.work_uid.clone()).or_insert_with(|| {
+            order.push(raw.work_uid.clone());
+            WorkAcc {
+                uid: raw.work_uid,
+                title: raw.work_title,
+                variant: raw.work_variant,
+                subcategory: raw.subcategory,
+                description: raw.description,
+                cover_blob_sha256: raw.work_cover_blob_sha256,
+                updated_at: raw.work_updated_at,
+                units: Vec::new(),
+            }
+        });
+        entry.units.push((bs_unit, recency, short_label));
+    }
+
+    let mut result = Vec::new();
+    for work_uid in order {
+        let Some(acc) = grouped.remove(&work_uid) else {
+            continue;
+        };
+        let bound_indices: Vec<usize> = acc
+            .units
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (u, _, _))| u.is_bound.then_some(idx))
+            .collect();
+        if bound_indices.is_empty() {
+            continue;
+        }
+
+        let bound_unit_count = bound_indices.len();
+        let last_read_at = acc
+            .units
+            .iter()
+            .filter(|(u, _, _)| u.is_bound)
+            .map(|(_, ts, _)| *ts)
+            .max()
+            .unwrap_or(0);
+
+        let resume_idx = bound_indices
+            .iter()
+            .copied()
+            .filter(|&i| !acc.units[i].0.is_finished)
+            .max_by(|&a, &b| {
+                acc.units[a]
+                    .1
+                    .cmp(&acc.units[b].1)
+                    .then_with(|| acc.units[b].0.sort_index.cmp(&acc.units[a].0.sort_index))
+            })
+            .or_else(|| {
+                bound_indices
+                    .iter()
+                    .copied()
+                    .max_by(|&a, &b| {
+                        acc.units[a]
+                            .1
+                            .cmp(&acc.units[b].1)
+                            .then_with(|| acc.units[a].0.sort_index.cmp(&acc.units[b].0.sort_index))
+                    })
+            })
+            .unwrap_or(bound_indices[0]);
+
+        let resume_unit = &acc.units[resume_idx].0;
+        let resume_unit_label = acc.units[resume_idx].2.clone();
+        let all_finished = acc.units.iter().all(|(u, _, _)| u.is_finished);
+        let overall_percent_complete = if acc.units.len() <= 1 {
+            resume_unit.percent_complete
+        } else {
+            let sum: f64 = acc.units.iter().map(|(u, _, _)| u.percent_complete).sum();
+            (sum / acc.units.len() as f64).clamp(0.0, 100.0)
+        };
+
+        let bookmark_summary = if all_finished {
+            "Finished".to_string()
+        } else if acc.units.len() <= 1 {
+            if resume_unit.percent_complete > 0.0 || resume_unit.progress_label.starts_with("p. ") {
+                resume_unit.progress_label.clone()
+            } else {
+                "Unread".to_string()
+            }
+        } else if resume_unit.progress_label == "Unread" {
+            format!("{resume_unit_label} · Unread")
+        } else if resume_unit.progress_label == "Finished" {
+            format!("{resume_unit_label} · Finished")
+        } else if resume_unit.progress_label.starts_with("p. ") {
+            format!("{resume_unit_label} · {}", resume_unit.progress_label)
+        } else {
+            format!(
+                "{resume_unit_label} · {}%",
+                resume_unit.percent_complete.round() as i64
+            )
+        };
+
+        result.push(BookshelfWork {
+            uid: acc.uid,
+            title: acc.title,
+            variant: acc.variant,
+            subcategory: acc.subcategory,
+            description: acc.description,
+            cover_blob_sha256: acc.cover_blob_sha256,
+            updated_at: acc.updated_at,
+            last_read_at,
+            resume_unit_uid: resume_unit.uid.clone(),
+            resume_unit_label,
+            overall_percent_complete,
+            bookmark_summary,
+            is_finished: all_finished,
+            bound_unit_count,
+            units: acc.units.into_iter().map(|(u, _, _)| u).collect(),
+        });
+    }
+
+    result.sort_by(|a, b| {
+        b.last_read_at
+            .cmp(&a.last_read_at)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    Ok(result)
+}
+
 /// Parses an RFC 7233 single byte range (`bytes=START-END`, `bytes=START-`, `bytes=-SUFFIX`).
 pub fn parse_single_byte_range(
     header_val: &str,
@@ -1647,7 +2035,7 @@ mod tests {
     use super::*;
     use crate::db::library::{create_work, upsert_unit};
     use crate::db::models::{
-        CreateWorkInput, UnitKind, UpsertUnitInput, WorkStatus,
+        CreateWorkInput, UpsertUnitInput, WorkStatus,
     };
     use crate::db::schema::initialize_or_migrate;
     use tempfile::tempdir;
@@ -1999,5 +2387,272 @@ mod tests {
             "managed://0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF.epub"
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn reading_bookshelf_filters_and_redacts_lan_paths() {
+        let (db, ln_work_uid, ln_u1_uid, dir) = setup_db_and_work();
+        let store = MediaAssetStore::new(dir.path().join("media")).expect("store");
+
+        // Bind Volume 1 EPUB locally and add unbound sibling Volume 2
+        let epub_path = dir.path().join("haruhi_vol1.epub");
+        std::fs::write(&epub_path, b"PK\x03\x04haruhi").expect("write epub");
+        bind_unit_local_path(&db, &store, &ln_u1_uid, &epub_path.to_string_lossy())
+            .await
+            .expect("bind vol1");
+
+        let dev = db.device_id().to_string();
+        db.write(DbPriority::Normal, move |conn| {
+            // Unbound sibling Volume 2 on the included Light Novel
+            upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: ln_work_uid.clone(),
+                    unit_kind: UnitKind::Volume,
+                    sort_index: 2,
+                    number_label: "2".to_string(),
+                    title: "第2巻".to_string(),
+                    character_count: 90_000,
+                    page_count: 0,
+                    duration_seconds: 0,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::NotStarted,
+                },
+            )?;
+
+            // Unbound-only Reading work (must be excluded)
+            let unbound_work = create_work(
+                conn,
+                &dev,
+                CreateWorkInput {
+                    title: "Unbound Novel".to_string(),
+                    variant: String::new(),
+                    category: MediaCategory::Reading,
+                    subcategory: "Light Novel".to_string(),
+                    status: WorkStatus::Active,
+                    tracking_status: TrackingStatus::NotStarted,
+                    language: "Japanese".to_string(),
+                    description: String::new(),
+                    cover_blob_sha256: None,
+                    character_count_target: 0,
+                    unit_count_target: 0,
+                    extra_data: BTreeMap::new(),
+                    tag_uids: Vec::new(),
+                },
+            )?;
+            upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: unbound_work.work.uid,
+                    unit_kind: UnitKind::Volume,
+                    sort_index: 1,
+                    number_label: "1".to_string(),
+                    title: "Vol 1".to_string(),
+                    character_count: 10_000,
+                    page_count: 0,
+                    duration_seconds: 0,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::NotStarted,
+                },
+            )?;
+
+            // Watching work with bound MKV (must be excluded)
+            let anime_work = create_work(
+                conn,
+                &dev,
+                CreateWorkInput {
+                    title: "Some Anime".to_string(),
+                    variant: String::new(),
+                    category: MediaCategory::Watching,
+                    subcategory: "Anime".to_string(),
+                    status: WorkStatus::Active,
+                    tracking_status: TrackingStatus::Ongoing,
+                    language: "Japanese".to_string(),
+                    description: String::new(),
+                    cover_blob_sha256: None,
+                    character_count_target: 0,
+                    unit_count_target: 0,
+                    extra_data: BTreeMap::new(),
+                    tag_uids: Vec::new(),
+                },
+            )?;
+            let anime_ep = upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: anime_work.work.uid,
+                    unit_kind: UnitKind::Episode,
+                    sort_index: 1,
+                    number_label: "1".to_string(),
+                    title: "Ep 1".to_string(),
+                    character_count: 0,
+                    page_count: 0,
+                    duration_seconds: 1440,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::NotStarted,
+                },
+            )?;
+            conn.execute(
+                "UPDATE units SET media_asset_uri = 'https://cdn.example.com/ep1.mkv' WHERE uid = ?1",
+                params![anime_ep.uid],
+            )?;
+
+            // Reading work with ONLY an audio file bound (must be excluded)
+            let audio_reading = create_work(
+                conn,
+                &dev,
+                CreateWorkInput {
+                    title: "Audiobook Reading".to_string(),
+                    variant: String::new(),
+                    category: MediaCategory::Reading,
+                    subcategory: "Light Novel".to_string(),
+                    status: WorkStatus::Active,
+                    tracking_status: TrackingStatus::Ongoing,
+                    language: "Japanese".to_string(),
+                    description: String::new(),
+                    cover_blob_sha256: None,
+                    character_count_target: 0,
+                    unit_count_target: 0,
+                    extra_data: BTreeMap::new(),
+                    tag_uids: Vec::new(),
+                },
+            )?;
+            let audio_unit = upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: audio_reading.work.uid,
+                    unit_kind: UnitKind::Volume,
+                    sort_index: 1,
+                    number_label: "1".to_string(),
+                    title: "Audio 1".to_string(),
+                    character_count: 0,
+                    page_count: 0,
+                    duration_seconds: 3600,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::NotStarted,
+                },
+            )?;
+            conn.execute(
+                "UPDATE units SET media_asset_uri = '/home/alice/book.mp3' WHERE uid = ?1",
+                params![audio_unit.uid],
+            )?;
+
+            // Manga work with managed CBZ (must be included as surface=manga)
+            let manga_work = create_work(
+                conn,
+                &dev,
+                CreateWorkInput {
+                    title: "Yotsuba Manga".to_string(),
+                    variant: String::new(),
+                    category: MediaCategory::Reading,
+                    subcategory: "Manga".to_string(),
+                    status: WorkStatus::Active,
+                    tracking_status: TrackingStatus::Ongoing,
+                    language: "Japanese".to_string(),
+                    description: String::new(),
+                    cover_blob_sha256: None,
+                    character_count_target: 0,
+                    unit_count_target: 0,
+                    extra_data: BTreeMap::new(),
+                    tag_uids: Vec::new(),
+                },
+            )?;
+            let manga_unit = upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: manga_work.work.uid,
+                    unit_kind: UnitKind::Volume,
+                    sort_index: 1,
+                    number_label: "1".to_string(),
+                    title: "Vol 1".to_string(),
+                    character_count: 0,
+                    page_count: 200,
+                    duration_seconds: 0,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::Ongoing,
+                },
+            )?;
+            Ok(manga_unit.uid)
+        })
+        .await
+        .expect("seed bookshelf rows");
+
+        let manga_uid: String = db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT uid FROM units WHERE title = 'Vol 1' AND page_count = 200",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .expect("find manga uid");
+
+        bind_unit_uploaded_bytes(
+            &db,
+            &store,
+            &manga_uid,
+            "yotsuba_1.cbz",
+            b"PK\x03\x04cbz".to_vec(),
+        )
+        .await
+        .expect("upload cbz");
+
+        let mut shelf = db.read(list_reading_bookshelf).await.expect("list bookshelf");
+        assert_eq!(shelf.len(), 2);
+        let titles: Vec<&str> = shelf.iter().map(|w| w.title.as_str()).collect();
+        assert!(titles.contains(&"Yotsuba Manga"));
+        assert!(!titles.contains(&"Unbound Novel"));
+        assert!(!titles.contains(&"Some Anime"));
+        assert!(!titles.contains(&"Audiobook Reading"));
+
+        let ln = shelf
+            .iter()
+            .find(|w| w.units.len() == 2)
+            .expect("ln with unbound sibling");
+        assert_eq!(ln.bound_unit_count, 1);
+        assert!(ln.units[0].is_bound);
+        assert!(!ln.units[1].is_bound);
+        assert_eq!(ln.units[0].surface, BookshelfSurface::Epub);
+
+        let manga = shelf
+            .iter()
+            .find(|w| w.title == "Yotsuba Manga")
+            .expect("manga");
+        assert_eq!(manga.units[0].surface, BookshelfSurface::Manga);
+        let managed_uri = manga.units[0].media_asset_uri.clone().expect("managed uri");
+        assert!(managed_uri.starts_with("managed://"));
+
+        sanitize_bookshelf_for_lan(&mut shelf);
+        let ln_after = shelf.iter().find(|w| w.units.len() == 2).expect("ln");
+        assert_eq!(
+            ln_after.units[0].media_asset_uri.as_deref(),
+            Some("local:///haruhi_vol1.epub")
+        );
+        let manga_after = shelf
+            .iter()
+            .find(|w| w.title == "Yotsuba Manga")
+            .expect("manga");
+        assert_eq!(
+            manga_after.units[0].media_asset_uri.as_deref(),
+            Some(managed_uri.as_str())
+        );
+
+        // Verify zero telemetry or integer rowid fields leak over JSON
+        let json = serde_json::to_value(&shelf).expect("serialize bookshelf");
+        let serialized = serde_json::to_string(&json).expect("json str");
+        assert!(!serialized.contains("loggedSeconds"));
+        assert!(!serialized.contains("characterCount"));
+        assert!(!serialized.contains("sessionCount"));
+        assert!(!serialized.contains("\"workId\""));
     }
 }

@@ -515,7 +515,14 @@ export function ReaderShell({
                   ? {
                       ...prev,
                       units: prev.units.map((u) =>
-                        u.uid === updatedUnit.uid ? updatedUnit : u,
+                        u.uid === updatedUnit.uid
+                          ? {
+                              ...u,
+                              mediaAssetUri: updatedUnit.mediaAssetUri,
+                              mediaAssetSha256: updatedUnit.mediaAssetSha256,
+                              updatedAt: Date.now(),
+                            }
+                          : u,
                       ),
                     }
                   : prev,
@@ -1281,7 +1288,14 @@ export function ReaderShell({
                 ? {
                     ...prev,
                     units: prev.units.map((u) =>
-                      u.uid === updatedUnit.uid ? updatedUnit : u,
+                      u.uid === updatedUnit.uid
+                        ? {
+                            ...u,
+                            mediaAssetUri: updatedUnit.mediaAssetUri,
+                            mediaAssetSha256: updatedUnit.mediaAssetSha256,
+                            updatedAt: Date.now(),
+                          }
+                        : u,
                     ),
                   }
                 : prev,

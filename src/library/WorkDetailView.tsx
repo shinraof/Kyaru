@@ -12,7 +12,6 @@ import {
   Archive,
   ArchiveRestore,
   ArrowLeft,
-  BookOpen,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -21,11 +20,10 @@ import {
   Copy,
   Download,
   Edit3,
-  FolderSync,
   Gauge,
   GitBranch,
   ImagePlus,
-  Link2,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   Trash2,
@@ -40,12 +38,6 @@ import {
 import { QuickLogModal } from "../dashboard/QuickLogModal";
 import { DiffMergeModal } from "../importers/DiffMergeModal";
 import { findRefreshableSource, type ProviderId } from "../importers";
-import { MediaAssetBindModal } from "../reader/MediaAssetBindModal";
-import {
-  formatUnitProgressSummary,
-  getMediaBadgeLabel,
-  parseUnitReaderProgress,
-} from "../reader/progress";
 import type {
   AppServices,
   SessionSummary,
@@ -87,7 +79,6 @@ interface WorkDetailViewProps {
   onDetailChange: (detail: WorkDetail) => void;
   onWorkDeleted: (workUid: string) => void;
   onTitleChange: (title: string) => void;
-  onOpenReader?: (workUid: string, unitUid: string) => void;
 }
 
 const UNIT_KINDS: UnitKind[] = ["volume", "chapter", "episode", "route", "part"];
@@ -129,7 +120,6 @@ export function WorkDetailView({
   onDetailChange,
   onWorkDeleted,
   onTitleChange,
-  onOpenReader,
 }: WorkDetailViewProps) {
   const { activateWorkCover, clearWorkCover } = useTheme();
   const [detail, setDetail] = useState<WorkDetail | null>(null);
@@ -139,6 +129,8 @@ export function WorkDetailView({
   const [showSpeedModal, setShowSpeedModal] = useState(false);
   const [speedSaving, setSpeedSaving] = useState(false);
   const [showVariantModal, setShowVariantModal] = useState(false);
+  const [showOverflowMenu, setShowOverflowMenu] = useState(false);
+  const overflowRef = useRef<HTMLDivElement>(null);
   const [quickBusy, setQuickBusy] = useState(false);
   const [copiedTitle, setCopiedTitle] = useState(false);
   const [coverUploading, setCoverUploading] = useState(false);
@@ -147,11 +139,24 @@ export function WorkDetailView({
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [bindingUnit, setBindingUnit] = useState<Unit | null>(null);
-  const [showRelinkBar, setShowRelinkBar] = useState(false);
-  const [relinkFolder, setRelinkFolder] = useState("");
-  const [relinkBusy, setRelinkBusy] = useState(false);
-  const [relinkMessage, setRelinkMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!showOverflowMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (overflowRef.current && !overflowRef.current.contains(e.target as Node)) {
+        setShowOverflowMenu(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowOverflowMenu(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [showOverflowMenu]);
 
   const [showUnitForm, setShowUnitForm] = useState(false);
   const [editingUnit, setEditingUnit] = useState<Unit | null>(null);
@@ -538,58 +543,27 @@ export function WorkDetailView({
       ? navigationWorks[navIndex + 1]
       : null;
 
-  const resumeUnit =
-    units
-      .filter((u) => u.trackingStatus !== "Complete" && u.trackingStatus !== "Dropped")
-      .sort((a, b) => {
-        const pa = parseUnitReaderProgress(a.readerProgressJson);
-        const pb = parseUnitReaderProgress(b.readerProgressJson);
-        const ta = Math.max(pa.lastOpenedAt ?? 0, pa.updatedAt ?? 0, a.mediaAssetUri ? a.updatedAt : 0);
-        const tb = Math.max(pb.lastOpenedAt ?? 0, pb.updatedAt ?? 0, b.mediaAssetUri ? b.updatedAt : 0);
-        return tb - ta || a.sortIndex - b.sortIndex;
-      })[0] ?? units[0] ?? null;
-
-  const handleRelinkFolderSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    const clean = relinkFolder.trim();
-    if (!clean) return;
-    setRelinkBusy(true);
-    setError(null);
-    setRelinkMessage(null);
-    try {
-      const res = await services.relinkWorkMediaFolder(work.uid, clean);
-      setRelinkMessage(
-        `Matched ${res.matchedCount} unit(s), skipped ${res.skippedCount}, unmatched ${res.unmatchedUnitUids.length}.`,
-      );
-      await loadDetail();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setRelinkBusy(false);
-    }
-  };
-
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-5xl space-y-6 p-6">
+      <div className="mx-auto max-w-6xl space-y-5 px-4 py-5 sm:px-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={onBack}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-4 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] cursor-pointer"
             >
               <ArrowLeft className="h-4 w-4" />
-              Back to Collection
+              <span>Media</span>
             </button>
 
             {navigationWorks.length > 1 && onSelectWork && (
-              <div className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-0.5">
+              <div className="inline-flex h-10 items-center gap-0.5 rounded-full bg-[var(--m3-surface-high)] px-1 text-xs">
                 <button
                   type="button"
                   disabled={!prevWork}
                   onClick={() => prevWork && onSelectWork(prevWork.uid)}
-                  className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] disabled:opacity-35 cursor-pointer"
+                  className="rounded-full p-2 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] hover:text-[var(--m3-on-surface)] disabled:opacity-35 cursor-pointer"
                   aria-label="Previous work"
                   title={prevWork ? `Previous: ${prevWork.title}` : "No previous work"}
                 >
@@ -599,10 +573,10 @@ export function WorkDetailView({
                   value={work.uid}
                   onChange={(e) => onSelectWork(e.target.value)}
                   aria-label="Jump to work"
-                  className="max-w-[200px] truncate bg-transparent px-1 py-0.5 text-xs text-[var(--text-primary)] focus:outline-none"
+                  className="max-w-[180px] truncate bg-transparent px-1 py-0.5 text-xs font-medium text-[var(--m3-on-surface)] focus:outline-none cursor-pointer"
                 >
                   {navigationWorks.map((item) => (
-                    <option key={item.uid} value={item.uid}>
+                    <option key={item.uid} value={item.uid} className="bg-[var(--m3-surface-low)] text-[var(--m3-on-surface)]">
                       {item.variant ? `${item.title} (${item.variant})` : item.title}
                     </option>
                   ))}
@@ -611,7 +585,7 @@ export function WorkDetailView({
                   type="button"
                   disabled={!nextWork}
                   onClick={() => nextWork && onSelectWork(nextWork.uid)}
-                  className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] disabled:opacity-35 cursor-pointer"
+                  className="rounded-full p-2 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] hover:text-[var(--m3-on-surface)] disabled:opacity-35 cursor-pointer"
                   aria-label="Next work"
                   title={nextWork ? `Next: ${nextWork.title}` : "No next work"}
                 >
@@ -622,107 +596,145 @@ export function WorkDetailView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {resumeUnit && onOpenReader && (
-              <button
-                type="button"
-                onClick={() => onOpenReader(work.uid, resumeUnit.uid)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--m3-primary)] px-3.5 py-1.5 text-sm font-semibold text-[var(--m3-on-primary)] hover:opacity-90 cursor-pointer"
-              >
-                <BookOpen className="h-4 w-4" />
-                {resumeUnit.mediaAssetUri || resumeUnit.readerProgressJson !== "{}"
-                  ? "Continue in Reader"
-                  : "Open in Reader"}
-              </button>
-            )}
-            {refreshSource && (
-              <button
-                type="button"
-                onClick={() =>
-                  setImportModalSource({
-                    open: true,
-                    source: {
-                      provider: refreshSource.provider.id,
-                      url: refreshSource.url,
-                    },
-                  })
-                }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-1.5 text-sm font-medium text-[var(--accent)] hover:bg-[var(--accent)]/25 cursor-pointer"
-              >
-                <RefreshCw className="h-4 w-4" />
-                Refresh ({refreshSource.provider.label})
-              </button>
-            )}
             <button
               type="button"
               onClick={() => setShowQuickLog(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-sm font-medium text-white hover:bg-[var(--accent-hover)] cursor-pointer"
+              className="inline-flex h-10 items-center gap-2 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold text-[var(--m3-on-primary)] shadow-sm transition hover:opacity-90 cursor-pointer"
             >
               <Clock className="h-4 w-4" />
-              Log Session
+              <span>Log Session</span>
             </button>
-            <button
-              type="button"
-              onClick={() => setImportModalSource({ open: true, source: null })}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-            >
-              <Download className="h-4 w-4" />
-              Import / Enrich
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowVariantModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-            >
-              <GitBranch className="h-4 w-4" />
-              Create Variant
-            </button>
-            {showSpeedButton && (
-              <button
-                type="button"
-                onClick={() => setShowSpeedModal(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-                title="Set custom reading speed override"
-              >
-                <Gauge className="h-4 w-4" />
-                {manualSpeed !== null
-                  ? `${Math.round(manualSpeed).toLocaleString()} cph`
-                  : "Reading Speed"}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => onEditWork(detail)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-            >
-              <Edit3 className="h-4 w-4" />
-              Edit Work
-            </button>
-            <button
-              type="button"
-              disabled={quickBusy}
-              onClick={() => void handleToggleArchive()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
-            >
-              {work.status === "Archived" ? (
+
+            <div className="inline-flex h-10 items-center rounded-full bg-[var(--m3-surface-high)] p-0.5 text-xs">
+              {refreshSource && (
                 <>
-                  <ArchiveRestore className="h-4 w-4" />
-                  Unarchive
-                </>
-              ) : (
-                <>
-                  <Archive className="h-4 w-4" />
-                  Archive
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setImportModalSource({
+                        open: true,
+                        source: {
+                          provider: refreshSource.provider.id,
+                          url: refreshSource.url,
+                        },
+                      })
+                    }
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full px-3 font-medium text-[var(--m3-primary)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>Refresh ({refreshSource.provider.label})</span>
+                  </button>
+                  <span className="h-4 w-px bg-[var(--m3-outline-variant)]/50" />
                 </>
               )}
-            </button>
-            <button
-              type="button"
-              onClick={handleDeleteWork}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-3 py-1.5 text-sm text-[var(--danger)] hover:bg-[var(--danger)]/20 cursor-pointer"
-            >
-              <Trash2 className="h-4 w-4" />
-              Delete
-            </button>
+              <button
+                type="button"
+                onClick={() => onEditWork(detail)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-full px-3 font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+              >
+                <Edit3 className="h-3.5 w-3.5" />
+                <span>Edit Work</span>
+              </button>
+            </div>
+
+            <div ref={overflowRef} className="relative">
+              <button
+                type="button"
+                aria-label="More work actions"
+                aria-haspopup="menu"
+                aria-expanded={showOverflowMenu}
+                onClick={() => setShowOverflowMenu((v) => !v)}
+                className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-[var(--m3-surface-high)] text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+              >
+                <MoreHorizontal className="h-4 w-4" />
+              </button>
+
+              {showOverflowMenu && (
+                <div
+                  role="menu"
+                  aria-label="More work actions"
+                  className="animate-pop-spring absolute right-0 top-12 z-40 w-60 rounded-2xl border border-[var(--m3-outline-variant)]/60 bg-[var(--m3-surface-low)] p-1.5 text-xs shadow-2xl"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowOverflowMenu(false);
+                      setImportModalSource({ open: true, source: null });
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>Import / Enrich</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowOverflowMenu(false);
+                      setShowVariantModal(true);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                  >
+                    <GitBranch className="h-4 w-4" />
+                    <span>Create Variant</span>
+                  </button>
+                  {showSpeedButton && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setShowOverflowMenu(false);
+                        setShowSpeedModal(true);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                    >
+                      <Gauge className="h-4 w-4" />
+                      <span>
+                        {manualSpeed !== null
+                          ? `${Math.round(manualSpeed).toLocaleString()} cph`
+                          : "Reading Speed"}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={quickBusy}
+                    onClick={() => {
+                      setShowOverflowMenu(false);
+                      void handleToggleArchive();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
+                  >
+                    {work.status === "Archived" ? (
+                      <>
+                        <ArchiveRestore className="h-4 w-4" />
+                        <span>Unarchive</span>
+                      </>
+                    ) : (
+                      <>
+                        <Archive className="h-4 w-4" />
+                        <span>Archive</span>
+                      </>
+                    )}
+                  </button>
+                  <div className="my-1 border-t border-[var(--m3-outline-variant)]/40" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowOverflowMenu(false);
+                      handleDeleteWork();
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[var(--m3-error)] hover:bg-[var(--m3-error)]/15 cursor-pointer"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    <span>Delete</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -931,29 +943,57 @@ export function WorkDetailView({
           )}
 
           {telemetry && (
-            <div className="mt-4 grid grid-cols-2 gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5 text-xs sm:grid-cols-4">
-              <div>
-                <div className="text-[var(--text-muted)]">Logged Immersion</div>
-                <div className="mt-0.5 font-semibold text-[var(--text-primary)]">
+            <div className="mt-5 grid grid-cols-2 gap-3 text-xs lg:grid-cols-4">
+              <div className="m3-card-20 space-y-1 p-4">
+                <div className="text-[var(--m3-on-surface-variant)]">Logged Immersion</div>
+                <div className="m3-display-num text-xl font-bold text-[var(--m3-on-surface)]">
                   {formatDuration(
                     telemetry.totalActiveSeconds + telemetry.totalLookupSeconds,
                   )}
                 </div>
-              </div>
-              <div>
-                <div className="text-[var(--text-muted)]">Chars Read</div>
-                <div className="mt-0.5 font-semibold text-[var(--text-primary)]">
-                  {telemetry.totalCharsRead.toLocaleString()}
-                  {telemetry.effectiveCharacterTarget > 0
-                    ? ` / ${telemetry.effectiveCharacterTarget.toLocaleString()}`
-                    : ""}
+                <div className="m3-display-num text-[11px] text-[var(--m3-on-surface-variant)]">
+                  Active {formatDuration(telemetry.totalActiveSeconds)} · Lookup {formatDuration(telemetry.totalLookupSeconds)}
                 </div>
               </div>
-              <div>
-                <div className="text-[var(--text-muted)]">
+              <div className="m3-card-20 space-y-1.5 p-4">
+                <div className="flex items-center justify-between text-[var(--m3-on-surface-variant)]">
+                  <span>Chars Read</span>
+                  {telemetry.effectiveCharacterTarget > 0 && (
+                    <span className="m3-display-num font-semibold text-[var(--m3-primary)]">
+                      {Math.min(
+                        100,
+                        Math.round(
+                          (telemetry.totalCharsRead / telemetry.effectiveCharacterTarget) * 100,
+                        ),
+                      )}
+                      %
+                    </span>
+                  )}
+                </div>
+                <div className="m3-display-num text-xl font-bold text-[var(--m3-on-surface)]">
+                  {telemetry.totalCharsRead.toLocaleString()}
+                </div>
+                {telemetry.effectiveCharacterTarget > 0 && (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--m3-surface-highest)]">
+                    <div
+                      className="h-full rounded-full bg-[var(--m3-primary)]"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round(
+                            (telemetry.totalCharsRead / telemetry.effectiveCharacterTarget) * 100,
+                          ),
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+              <div className="m3-card-20 space-y-1 p-4">
+                <div className="text-[var(--m3-on-surface-variant)]">
                   {manualSpeed !== null ? "Reading Speed (Custom)" : "Reading / Study Speed"}
                 </div>
-                <div className="mt-0.5 font-semibold text-[var(--text-primary)]">
+                <div className="m3-display-num text-xl font-bold text-[var(--m3-on-surface)]">
                   {formatWorkSpeed(
                     telemetry.category,
                     telemetry.subcategory,
@@ -962,13 +1002,22 @@ export function WorkDetailView({
                     telemetry.studyToRuntimeRatio,
                   )}
                 </div>
+                <div className="text-[11px] text-[var(--m3-on-surface-variant)]">
+                  {manualSpeed !== null ? "Manual override active" : "Adaptive 2.5× cap"}
+                </div>
               </div>
-              <div>
-                <div className="text-[var(--text-muted)]">Estimated Remaining</div>
-                <div className="mt-0.5 font-semibold text-[var(--text-primary)]">
+              <div className="m3-card-20 space-y-1 p-4">
+                <div className="text-[var(--m3-on-surface-variant)]">Estimated Remaining</div>
+                <div className="m3-display-num text-xl font-bold text-[var(--m3-on-surface)]">
                   {telemetry.estimatedHoursRemaining !== null
                     ? `${telemetry.estimatedHoursRemaining.toFixed(1)} hrs`
                     : "—"}
+                </div>
+                <div className="m3-display-num text-[11px] text-[var(--m3-on-surface-variant)]">
+                  Target{" "}
+                  {telemetry.effectiveCharacterTarget > 0
+                    ? `${telemetry.effectiveCharacterTarget.toLocaleString()} chars`
+                    : `${units.length || work.unitCountTarget} units`}
                 </div>
               </div>
             </div>
@@ -983,13 +1032,13 @@ export function WorkDetailView({
                 {Object.entries(work.extraData).map(([k, v]) => (
                   <span
                     key={k}
-                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs"
+                    className="rounded-full bg-[var(--m3-surface)] px-3 py-1 text-xs"
                   >
-                    <span className="font-medium text-[var(--text-primary)]">
+                    <span className="font-medium text-[var(--m3-on-surface)]">
                       {k}
                     </span>
                     {v !== "" && (
-                      <span className="text-[var(--text-secondary)]">: {v}</span>
+                      <span className="text-[var(--m3-on-surface-variant)]">: {v}</span>
                     )}
                   </span>
                 ))}
@@ -998,397 +1047,310 @@ export function WorkDetailView({
           )}
         </section>
 
-        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-6">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-base font-semibold text-[var(--text-primary)]">
-                Units ({units.length.toLocaleString()})
-              </h2>
-              <p className="text-xs text-[var(--text-muted)]">
-                Track individual volumes, chapters, routes, or episodes under this work.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {units.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowRelinkBar((v) => !v);
-                    setRelinkMessage(null);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-                >
-                  <FolderSync className="h-3.5 w-3.5" />
-                  Relink Folder
-                </button>
-              )}
+        <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+          <section className="m3-card-28 p-5 sm:p-6 xl:col-span-7">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-[var(--m3-on-surface)]">
+                  Units ({units.length.toLocaleString()})
+                </h2>
+                <p className="text-xs text-[var(--m3-on-surface-variant)]">
+                  Track completion and stats per volume, chapter, route, or episode.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={openNewUnit}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] cursor-pointer"
+                className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] cursor-pointer"
               >
                 <Plus className="h-3.5 w-3.5" />
-                Add Unit
+                <span>Add Unit</span>
               </button>
             </div>
-          </div>
 
-          {showRelinkBar && (
-            <form
-              onSubmit={handleRelinkFolderSubmit}
-              className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-3"
-            >
-              <input
-                type="text"
-                value={relinkFolder}
-                onChange={(e) => setRelinkFolder(e.target.value)}
-                placeholder="/path/to/series/folder (matches SHA-256 first, then filename/number)"
-                className="min-w-[240px] flex-1 rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)]"
-              />
-              <button
-                type="submit"
-                disabled={relinkBusy || !relinkFolder.trim()}
-                className="rounded-lg bg-[var(--m3-primary)] px-3 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            {showUnitForm && (
+              <form
+                onSubmit={handleSaveUnit}
+                className="mb-4 grid grid-cols-2 gap-3 rounded-2xl bg-[var(--m3-surface)] p-4 sm:grid-cols-6"
               >
-                {relinkBusy ? "Scanning..." : "Scan & Relink"}
-              </button>
-              {relinkMessage && (
-                <span className="w-full text-xs text-[var(--m3-primary)]">
-                  {relinkMessage}
-                </span>
-              )}
-            </form>
-          )}
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--text-secondary)]">Kind</span>
+                  <select
+                    value={unitKind}
+                    onChange={(e) => setUnitKind(e.target.value as UnitKind)}
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    {UNIT_KINDS.map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--text-secondary)]">Number</span>
+                  <input
+                    type="text"
+                    value={numberLabel}
+                    onChange={(e) => setNumberLabel(e.target.value)}
+                    placeholder="1"
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                  />
+                </label>
+                <label className="col-span-2 block">
+                  <span className="mb-1 block text-xs text-[var(--text-secondary)]">Title</span>
+                  <input
+                    type="text"
+                    value={unitTitle}
+                    onChange={(e) => setUnitTitle(e.target.value)}
+                    placeholder="Optional unit title"
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--text-secondary)]">Chars</span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={charCount}
+                    onChange={(e) => setCharCount(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--text-secondary)]">Status</span>
+                  <select
+                    value={unitStatus}
+                    onChange={(e) => setUnitStatus(e.target.value as TrackingStatus)}
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    {TRACKING_STATUSES.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--text-secondary)]">Pages</span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={pageCount}
+                    onChange={(e) => setPageCount(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                  />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-xs text-[var(--text-secondary)]">Duration (s)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={durationSec}
+                    onChange={(e) => setDurationSec(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
+                  />
+                </label>
+                <div className="col-span-2 flex items-end justify-end gap-2 sm:col-span-4">
+                  <button
+                    type="button"
+                    onClick={() => setShowUnitForm(false)}
+                    className="rounded-full bg-[var(--m3-surface-high)] px-3.5 py-1.5 text-xs text-[var(--m3-on-surface-variant)] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-full bg-[var(--m3-primary)] px-4 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] cursor-pointer"
+                  >
+                    {editingUnit ? "Update Unit" : "Save Unit"}
+                  </button>
+                </div>
+              </form>
+            )}
 
-          {showUnitForm && (
-            <form
-              onSubmit={handleSaveUnit}
-              className="mb-4 grid grid-cols-2 gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-4 sm:grid-cols-6"
-            >
-              <label className="block">
-                <span className="mb-1 block text-xs text-[var(--text-secondary)]">Kind</span>
-                <select
-                  value={unitKind}
-                  onChange={(e) => setUnitKind(e.target.value as UnitKind)}
-                  className="w-full rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                >
-                  {UNIT_KINDS.map((k) => (
-                    <option key={k} value={k}>
-                      {k}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="block">
-                <span className="mb-1 block text-xs text-[var(--text-secondary)]">Number</span>
-                <input
-                  type="text"
-                  value={numberLabel}
-                  onChange={(e) => setNumberLabel(e.target.value)}
-                  placeholder="1"
-                  className="w-full rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                />
-              </label>
-              <label className="col-span-2 block">
-                <span className="mb-1 block text-xs text-[var(--text-secondary)]">Title</span>
-                <input
-                  type="text"
-                  value={unitTitle}
-                  onChange={(e) => setUnitTitle(e.target.value)}
-                  placeholder="Optional unit title"
-                  className="w-full rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                />
-              </label>
-              <label className="block">
-                <span className="mb-1 block text-xs text-[var(--text-secondary)]">Chars</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={charCount}
-                  onChange={(e) => setCharCount(e.target.value)}
-                  className="w-full rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                />
-              </label>
-              <label className="block">
-                <span className="mb-1 block text-xs text-[var(--text-secondary)]">Status</span>
-                <select
-                  value={unitStatus}
-                  onChange={(e) => setUnitStatus(e.target.value as TrackingStatus)}
-                  className="w-full rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                >
-                  {TRACKING_STATUSES.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="block">
-                <span className="mb-1 block text-xs text-[var(--text-secondary)]">Pages</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={pageCount}
-                  onChange={(e) => setPageCount(e.target.value)}
-                  className="w-full rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                />
-              </label>
-              <label className="block">
-                <span className="mb-1 block text-xs text-[var(--text-secondary)]">Duration (s)</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={durationSec}
-                  onChange={(e) => setDurationSec(e.target.value)}
-                  className="w-full rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-1.5 text-xs text-[var(--text-primary)]"
-                />
-              </label>
-              <div className="col-span-2 flex items-end justify-end gap-2 sm:col-span-4">
-                <button
-                  type="button"
-                  onClick={() => setShowUnitForm(false)}
-                  className="rounded border border-[var(--border-subtle)] px-3 py-1.5 text-xs text-[var(--text-secondary)]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="rounded bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
-                >
-                  {editingUnit ? "Update Unit" : "Save Unit"}
-                </button>
+            {units.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] py-8 text-center text-sm text-[var(--text-muted)]">
+                No units added yet.
               </div>
-            </form>
-          )}
+            ) : (
+              <div>
+                <div className="grid grid-cols-12 border-b border-[var(--m3-outline-variant)]/35 pb-2 text-xs font-medium text-[var(--m3-on-surface-variant)]">
+                  <div className="col-span-2 pr-2">Unit</div>
+                  <div className="col-span-4 pr-2">Title &amp; Stats</div>
+                  <div className="col-span-2 pr-2 text-right">Chars / Pages</div>
+                  <div className="col-span-2 pr-2">Status</div>
+                  <div className="col-span-2 text-right">Actions</div>
+                </div>
 
-          {units.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-8 text-center text-sm text-[var(--text-muted)]">
-              No units added yet.
-            </div>
-          ) : (
-            <div>
-              <div className="grid grid-cols-12 border-b border-[var(--border-subtle)] pb-2 text-xs font-medium text-[var(--text-muted)]">
-                <div className="col-span-2 pr-2">Unit</div>
-                <div className="col-span-4 pr-2">Title &amp; Media</div>
-                <div className="col-span-1 pr-2 text-right">Chars</div>
-                <div className="col-span-1 pr-2 text-right">Pages</div>
-                <div className="col-span-2 pr-2">Status</div>
-                <div className="col-span-2 text-right">Actions</div>
-              </div>
-
-              <div
-                ref={unitsScrollRef}
-                className="max-h-[520px] overflow-y-auto"
-              >
                 <div
-                  style={{
-                    height: `${unitVirtualizer.getTotalSize()}px`,
-                    width: "100%",
-                    position: "relative",
-                  }}
+                  ref={unitsScrollRef}
+                  className="max-h-[520px] overflow-y-auto"
                 >
-                  {unitVirtualizer.getVirtualItems().map((vRow) => {
-                    const unit = units[vRow.index];
-                    const unitStats = telemetry?.perUnit.find((u) => u.unitUid === unit.uid);
-                    const mediaBadge = getMediaBadgeLabel(unit.mediaAssetUri);
-                    const progressLabel = formatUnitProgressSummary(
-                      parseUnitReaderProgress(unit.readerProgressJson),
-                      work.category,
-                      work.subcategory,
-                    );
-                    return (
-                      <div
-                        key={unit.uid}
-                        style={{
-                          position: "absolute",
-                          top: 0,
-                          left: 0,
-                          width: "100%",
-                          height: `${vRow.size}px`,
-                          transform: `translateY(${vRow.start}px)`,
-                        }}
-                        className="grid grid-cols-12 items-center border-b border-[var(--border-subtle)] text-sm hover:bg-[var(--surface-2)]/50"
-                      >
-                        <div className="col-span-2 truncate pr-2 text-xs font-medium text-[var(--text-secondary)]">
-                          {unit.unitKind} {unit.numberLabel}
-                        </div>
-                        <div className="col-span-4 flex items-center gap-1.5 overflow-hidden pr-2 text-[var(--text-primary)]">
-                          <span className="truncate">{unit.title || "—"}</span>
-                          {mediaBadge && (
-                            <span className="shrink-0 rounded-full bg-[var(--m3-primary-container)] px-1.5 py-0.5 text-[10px] font-bold uppercase text-[var(--m3-on-primary-container)]">
-                              {mediaBadge}
+                  <div
+                    style={{
+                      height: `${unitVirtualizer.getTotalSize()}px`,
+                      width: "100%",
+                      position: "relative",
+                    }}
+                  >
+                    {unitVirtualizer.getVirtualItems().map((vRow) => {
+                      const unit = units[vRow.index];
+                      const unitStats = telemetry?.perUnit.find((u) => u.unitUid === unit.uid);
+                      return (
+                        <div
+                          key={unit.uid}
+                          style={{
+                            position: "absolute",
+                            top: 0,
+                            left: 0,
+                            width: "100%",
+                            height: `${vRow.size}px`,
+                            transform: `translateY(${vRow.start}px)`,
+                          }}
+                          className="grid grid-cols-12 items-center border-b border-[var(--m3-outline-variant)]/20 text-sm hover:bg-[var(--m3-surface)]/70"
+                        >
+                          <div className="col-span-2 truncate pr-2 text-xs font-semibold text-[var(--m3-primary)]">
+                            {unit.unitKind} {unit.numberLabel}
+                          </div>
+                          <div className="col-span-4 flex flex-col justify-center overflow-hidden pr-2 text-[var(--m3-on-surface)]">
+                            <span className="truncate text-xs font-medium sm:text-sm">
+                              {unit.title || "—"}
                             </span>
-                          )}
-                          {progressLabel && (
-                            <span className="shrink-0 rounded-full bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--m3-primary)]">
-                              {progressLabel}
-                            </span>
-                          )}
-                          {unitStats && (unitStats.activeSeconds > 0 || unitStats.charsRead > 0) && (
-                            <span className="hidden truncate text-[11px] text-[var(--text-muted)] xl:inline">
-                              ({formatDuration(unitStats.activeSeconds + unitStats.lookupSeconds)}
-                              {unitStats.charsRead > 0 ? ` · ${unitStats.charsRead.toLocaleString()} ch` : ""}
-                              {unitStats.cph > 0 ? ` · ${Math.round(unitStats.cph).toLocaleString()} CPH` : ""})
-                            </span>
-                          )}
-                        </div>
-                        <div className="col-span-1 pr-2 text-right tabular-nums text-xs text-[var(--text-secondary)]">
-                          {unit.characterCount > 0 ? unit.characterCount.toLocaleString() : "—"}
-                        </div>
-                        <div className="col-span-1 pr-2 text-right tabular-nums text-xs text-[var(--text-secondary)]">
-                          {unit.pageCount > 0 ? unit.pageCount.toLocaleString() : "—"}
-                        </div>
-                        <div className="col-span-2 pr-2">
-                          <select
-                            value={unit.trackingStatus}
-                            onChange={(e) =>
-                              void handleUnitStatusChange(
-                                unit,
-                                e.target.value as TrackingStatus,
-                              )
-                            }
-                            className="w-full rounded border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2 py-1 text-xs text-[var(--text-primary)]"
-                          >
-                            {TRACKING_STATUSES.map((s) => (
-                              <option key={s} value={s}>
-                                {s}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                        <div className="col-span-2 text-right">
-                          <div className="inline-flex items-center gap-0.5">
-                            {onOpenReader && (
+                            {unitStats && (unitStats.activeSeconds > 0 || unitStats.charsRead > 0) && (
+                              <span className="m3-display-num truncate text-[11px] text-[var(--m3-on-surface-variant)]">
+                                {formatDuration(unitStats.activeSeconds + unitStats.lookupSeconds)}
+                                {unitStats.charsRead > 0 ? ` · ${unitStats.charsRead.toLocaleString()} ch` : ""}
+                                {unitStats.cph > 0 ? ` · ${Math.round(unitStats.cph).toLocaleString()} CPH` : ""}
+                              </span>
+                            )}
+                          </div>
+                          <div className="m3-display-num col-span-2 pr-2 text-right text-xs text-[var(--m3-on-surface-variant)]">
+                            {unit.characterCount > 0
+                              ? unit.characterCount.toLocaleString()
+                              : unit.pageCount > 0
+                                ? `${unit.pageCount.toLocaleString()} pp`
+                                : "—"}
+                          </div>
+                          <div className="col-span-2 pr-2">
+                            <select
+                              value={unit.trackingStatus}
+                              onChange={(e) =>
+                                void handleUnitStatusChange(
+                                  unit,
+                                  e.target.value as TrackingStatus,
+                                )
+                              }
+                              className="w-full rounded-full bg-[var(--m3-surface-high)] px-2 py-1 text-xs text-[var(--m3-on-surface)]"
+                            >
+                              {TRACKING_STATUSES.map((s) => (
+                                <option key={s} value={s} className="bg-[var(--m3-surface-low)]">
+                                  {s}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="col-span-2 text-right">
+                            <div className="inline-flex items-center gap-0.5">
                               <button
                                 type="button"
-                                onClick={() => onOpenReader(work.uid, unit.uid)}
-                                className="rounded p-1 text-[var(--m3-primary)] hover:bg-[var(--m3-primary-container)] cursor-pointer"
-                                aria-label="Open unit in reader"
-                                title="Open in Reader"
+                                onClick={() => openEditUnit(unit)}
+                                className="rounded-full p-1.5 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] hover:text-[var(--m3-on-surface)] cursor-pointer"
+                                aria-label="Edit unit"
                               >
-                                <BookOpen className="h-3.5 w-3.5" />
+                                <Edit3 className="h-3.5 w-3.5" />
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => setBindingUnit(unit)}
-                              className={`rounded p-1 hover:bg-[var(--surface-hover)] cursor-pointer ${
-                                unit.mediaAssetUri
-                                  ? "text-[var(--m3-primary)]"
-                                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                              }`}
-                              aria-label="Bind unit media"
-                              title={unit.mediaAssetUri ? "Manage Bound Media" : "Bind Media File / URL"}
-                            >
-                              <Link2 className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => openEditUnit(unit)}
-                              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-                              aria-label="Edit unit"
-                            >
-                              <Edit3 className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteUnit(unit.uid)}
-                              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--danger)]"
-                              aria-label="Delete unit"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteUnit(unit.uid)}
+                                className="rounded-full p-1.5 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] hover:text-[var(--m3-error)] cursor-pointer"
+                                aria-label="Delete unit"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
-        </section>
+            )}
+          </section>
 
-        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-6">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-base font-semibold text-[var(--text-primary)]">
-                Recent Sessions ({workSessions.length})
-              </h2>
-              <p className="text-xs text-[var(--text-muted)]">
-                Individual sessions logged for this work.
-              </p>
+          <section className="m3-card-28 p-5 sm:p-6 xl:col-span-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-[var(--m3-on-surface)]">
+                  Recent Sessions ({workSessions.length})
+                </h2>
+                <p className="text-xs text-[var(--m3-on-surface-variant)]">
+                  Individual sessions logged for this work.
+                </p>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowQuickLog(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] cursor-pointer"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Log Session
-            </button>
-          </div>
 
-          {workSessions.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-6 text-center text-sm text-[var(--text-muted)]">
-              No sessions logged for this work yet.
-            </div>
-          ) : (
-            <div className="divide-y divide-[var(--border-subtle)]">
-              {workSessions.map((s) => {
-                const sourceLabel = formatSessionSourceLabel(s.source);
-                const totalSecs = s.activeReadingSeconds + s.lookupSeconds;
-                return (
-                  <div
-                    key={s.uid}
-                    className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
-                  >
-                    <div className="flex min-w-0 flex-wrap items-center gap-2">
-                      <span className="font-medium tabular-nums text-[var(--text-primary)]">
-                        {formatPrecisionDate(s.anchorDate, s.datePrecision)}
-                      </span>
-                      {sourceLabel && (
-                        <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[10px] font-semibold text-[var(--m3-on-surface-variant)]">
-                          {sourceLabel}
+            {workSessions.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] py-6 text-center text-sm text-[var(--text-muted)]">
+                No sessions logged for this work yet.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {workSessions.map((s) => {
+                  const sourceLabel = formatSessionSourceLabel(s.source);
+                  const totalSecs = s.activeReadingSeconds + s.lookupSeconds;
+                  return (
+                    <div
+                      key={s.uid}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--m3-surface)] px-3.5 py-2.5 text-xs"
+                    >
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="m3-display-num font-semibold text-[var(--m3-on-surface)]">
+                          {formatPrecisionDate(s.anchorDate, s.datePrecision)}
                         </span>
-                      )}
-                      {s.unitLabel && (
-                        <span className="truncate rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                          {s.unitLabel}
+                        {sourceLabel && (
+                          <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[10px] font-semibold text-[var(--m3-on-surface-variant)]">
+                            {sourceLabel}
+                          </span>
+                        )}
+                        {s.unitLabel && (
+                          <span className="truncate rounded-full bg-[var(--m3-primary-container)]/70 px-2 py-0.5 text-[10px] text-[var(--m3-on-primary-container)]">
+                            {s.unitLabel}
+                          </span>
+                        )}
+                        {s.notes && (
+                          <span className="max-w-[200px] truncate text-[var(--m3-on-surface-variant)]">
+                            {s.notes}
+                          </span>
+                        )}
+                      </div>
+                      <div className="m3-display-num flex shrink-0 items-center gap-2.5 text-[var(--m3-on-surface-variant)]">
+                        <span className="font-semibold text-[var(--m3-on-surface)]">
+                          {formatDuration(totalSecs)}
                         </span>
-                      )}
-                      {s.notes && (
-                        <span className="max-w-[260px] truncate text-[var(--text-muted)]">
-                          {s.notes}
-                        </span>
-                      )}
+                        {s.charactersRead > 0 && (
+                          <span>{s.charactersRead.toLocaleString()} ch</span>
+                        )}
+                        {s.pagesRead > 0 && <span>{s.pagesRead} pp</span>}
+                        {s.cardsMined > 0 && <span>{s.cardsMined} mined</span>}
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteSession(s.uid)}
+                          aria-label="Delete session"
+                          title="Delete session"
+                          className="rounded-full p-1 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] hover:text-[var(--m3-error)] cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-3 tabular-nums text-[var(--text-secondary)]">
-                      <span className="font-medium text-[var(--text-primary)]">
-                        {formatDuration(totalSecs)}
-                      </span>
-                      {s.charactersRead > 0 && (
-                        <span>{s.charactersRead.toLocaleString()} chars</span>
-                      )}
-                      {s.pagesRead > 0 && <span>{s.pagesRead} pp</span>}
-                      {s.lookupsCount > 0 && <span>{s.lookupsCount} lookups</span>}
-                      {s.cardsMined > 0 && <span>{s.cardsMined} mined</span>}
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteSession(s.uid)}
-                        aria-label="Delete session"
-                        title="Delete session"
-                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--danger)] cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
       </div>
 
       {showSpeedModal && (
@@ -1435,26 +1397,6 @@ export function WorkDetailView({
             onSessionsChanged?.();
           }}
           onClose={() => setShowQuickLog(false)}
-        />
-      )}
-      {bindingUnit && detail && (
-        <MediaAssetBindModal
-          services={services}
-          work={detail.work}
-          unit={bindingUnit}
-          onClose={() => setBindingUnit(null)}
-          onUnitUpdated={(updatedUnit) => {
-            setBindingUnit(updatedUnit);
-            const nextDetail: WorkDetail = {
-              ...detail,
-              units: detail.units.map((u) =>
-                u.uid === updatedUnit.uid ? updatedUnit : u,
-              ),
-            };
-            setDetail(nextDetail);
-            onDetailChange(nextDetail);
-          }}
-          onOpenReader={onOpenReader}
         />
       )}
     </div>

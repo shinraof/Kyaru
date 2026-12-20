@@ -757,14 +757,14 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
     expect(workSessions.every((s) => s.workUid === loggedWork.uid)).toBe(true);
 
     const savedPrefs = await services.saveLibraryPreferences({
-      viewMode: "list",
+      viewMode: "poster",
       gridZoom: 200,
       includeArchived: true,
       groupByCategory: true,
       sortConfig: null,
     });
     expect(savedPrefs.gridZoom).toBe(150);
-    expect(savedPrefs.viewMode).toBe("list");
+    expect(savedPrefs.viewMode).toBe("poster");
     const loadedPrefs = await services.getLibraryPreferences();
     expect(loadedPrefs).toEqual(savedPrefs);
 
@@ -777,5 +777,25 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
     await expect(
       services.uploadCoverBytes(new TextEncoder().encode("<html>bad</html>")),
     ).rejects.toThrow(/Unsupported or invalid image format/);
+  });
+
+  it("returns only bound active Reading EPUB/Manga works from getReadingBookshelf without telemetry fields", async () => {
+    const services = createMockServices();
+    const shelf = await services.getReadingBookshelf();
+    const titles = shelf.map((w) => w.title);
+
+    expect(titles).toContain("本好きの下剋上");
+    expect(titles).toContain("よつばと!");
+    expect(titles).not.toContain("葬送のフリーレン");
+    expect(titles).not.toContain("ゆる言語学ラジオ");
+    expect(titles).not.toContain("STEINS;GATE");
+    expect(titles).not.toContain("ペルソナ5 ザ・ロイヤル");
+
+    for (const work of shelf) {
+      expect(work.boundUnitCount).toBeGreaterThanOrEqual(1);
+      expect(Object.keys(work)).not.toContain("loggedSeconds");
+      expect(Object.keys(work)).not.toContain("totalCharacters");
+      expect(Object.keys(work)).not.toContain("sessionCount");
+    }
   });
 });

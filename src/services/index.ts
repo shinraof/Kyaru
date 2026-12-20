@@ -184,6 +184,11 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.listContinueImmersion(limit);
       }),
+    getReadingBookshelf: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getReadingBookshelf();
+      }),
     resolveUnitMediaStreamUrl: (unitUid, mediaAssetUri) => {
       if (lastAutoResolvedBackend) {
         return lastAutoResolvedBackend.resolveUnitMediaStreamUrl(

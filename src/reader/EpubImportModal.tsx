@@ -408,7 +408,6 @@ export function EpubImportModal({
                               <span>{item.preview.fileName}</span>
                               <span>{formatBytesShort(item.preview.sizeBytes)}</span>
                               <span>
-                                {item.preview.totalChars.toLocaleString()} chars ·{" "}
                                 {item.preview.chapterCount} ch ·{" "}
                                 {item.preview.direction.toUpperCase()}
                               </span>

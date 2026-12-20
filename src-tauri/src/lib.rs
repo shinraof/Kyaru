@@ -533,6 +533,7 @@ pub fn run() {
             commands::relink_work_media_folder_cmd,
             commands::save_unit_reader_progress_cmd,
             commands::list_continue_immersion_cmd,
+            commands::get_reading_bookshelf_cmd,
             commands::ingest_reading_events_cmd,
             commands::ingest_heartbeat_cmd,
             commands::ingest_break_event_cmd,

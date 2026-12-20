@@ -74,7 +74,7 @@ export interface LibrarySortConfig {
 }
 
 export interface LibraryUiPreferences {
-  viewMode: "grid" | "list";
+  viewMode: "poster" | "grid" | "list";
   gridZoom: number;
   includeArchived: boolean;
   groupByCategory: boolean;
@@ -554,6 +554,7 @@ export interface AppServices {
   ): Promise<RelinkWorkAssetsResult>;
   saveUnitReaderProgress(input: SaveUnitReaderProgressInput): Promise<Unit>;
   listContinueImmersion(limit?: number): Promise<ContinueImmersionEntry[]>;
+  getReadingBookshelf(): Promise<BookshelfWork[]>;
   resolveUnitMediaStreamUrl(
     unitUid: string,
     mediaAssetUri: string | null,
@@ -1586,4 +1587,43 @@ export interface SyncRunResult {
   pulledChunks: number;
   pushedChunks: number;
   invalidatedDates: string[];
+}
+
+export type BookshelfSurface = "epub" | "manga";
+
+export interface BookshelfUnit {
+  uid: string;
+  workUid: string;
+  unitKind: UnitKind;
+  sortIndex: number;
+  numberLabel: string;
+  title: string;
+  coverBlobSha256: string | null;
+  mediaAssetUri: string | null;
+  mediaAssetSha256: string | null;
+  surface: BookshelfSurface;
+  assetBadge: string | null;
+  percentComplete: number;
+  progressLabel: string;
+  lastOpenedAt: number | null;
+  isBound: boolean;
+  isFinished: boolean;
+}
+
+export interface BookshelfWork {
+  uid: string;
+  title: string;
+  variant: string;
+  subcategory: string;
+  description: string;
+  coverBlobSha256: string | null;
+  updatedAt: number;
+  lastReadAt: number;
+  resumeUnitUid: string;
+  resumeUnitLabel: string;
+  overallPercentComplete: number;
+  bookmarkSummary: string;
+  isFinished: boolean;
+  boundUnitCount: number;
+  units: BookshelfUnit[];
 }

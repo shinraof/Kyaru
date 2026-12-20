@@ -47,6 +47,8 @@ interface FilterBuilderProps {
   onResetAll: () => void;
   onChange: (rules: FilterRule[]) => void;
   onClose: () => void;
+  includeArchived?: boolean;
+  onIncludeArchivedChange?: (next: boolean) => void;
 }
 
 const BUILTIN_OPTIONS: Array<{
@@ -112,6 +114,8 @@ export function FilterBuilder({
   onResetAll,
   onChange,
   onClose,
+  includeArchived,
+  onIncludeArchivedChange,
 }: FilterBuilderProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{
@@ -230,6 +234,20 @@ export function FilterBuilder({
 
       {/* Quick Category, Status & Tag Filters */}
       <div className="space-y-3">
+        {onIncludeArchivedChange && (
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-2xl bg-[var(--m3-surface)] px-3.5 py-2.5 text-xs">
+            <span className="font-medium text-[var(--m3-on-surface)]">
+              Include Archived works
+            </span>
+            <input
+              type="checkbox"
+              checked={Boolean(includeArchived)}
+              onChange={(e) => onIncludeArchivedChange(e.target.checked)}
+              className="h-4 w-4 accent-[var(--m3-primary)]"
+            />
+          </label>
+        )}
+
         <div className="space-y-1.5">
           <div className="text-[11px] font-medium text-[var(--text-muted)]">
             Category

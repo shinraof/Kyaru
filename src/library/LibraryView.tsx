@@ -11,25 +11,25 @@ import {
   Archive,
   ArchiveRestore,
   ArrowUpDown,
-  BookOpen,
   CheckCircle2,
   Clock,
   Download,
   Filter,
   GitBranch,
+  Layers,
   LayoutGrid,
   List,
   Minus,
   Plus,
+  Rows3,
   Search,
   Trash2,
+  X,
 } from "lucide-react";
 import { CATEGORY_THEME_COLORS } from "../dashboard/ActivityFlowChart";
 import { formatDuration } from "../dashboard/formatters";
 import { QuickLogModal } from "../dashboard/QuickLogModal";
 import { DiffMergeModal } from "../importers/DiffMergeModal";
-import { EpubImportModal } from "../reader/EpubImportModal";
-import { parseUnitReaderProgress } from "../reader/progress";
 import type {
   AppServices,
   CreateWorkInput,
@@ -55,6 +55,7 @@ import { LibraryContextMenu, type ContextMenuItem } from "./LibraryContextMenu";
 import {
   applyLibrarySort,
   buildVirtualLibraryRows,
+  CATEGORY_GROUP_ORDER,
   DEFAULT_SORT_CONFIG,
   getVisibleWorkOrder,
   normalizeLibrarySortConfig,
@@ -144,7 +145,7 @@ interface LibraryViewProps {
   externalOpenWorkUid?: string | null;
   onExternalWorkHandled?: () => void;
   refreshNonce?: number;
-  onOpenReader?: (workUid: string, unitUid: string) => void;
+  embeddedInStats?: boolean;
 }
 
 export function LibraryView({
@@ -153,14 +154,14 @@ export function LibraryView({
   externalOpenWorkUid = null,
   onExternalWorkHandled,
   refreshNonce = 0,
-  onOpenReader,
+  embeddedInStats = false,
 }: LibraryViewProps) {
   const [works, setWorks] = useState<WorkSummary[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
+  const [viewMode, setViewMode] = useState<"poster" | "grid" | "list">("grid");
   const [gridZoom, setGridZoom] = useState<number>(100);
   const [groupByCategory, setGroupByCategory] = useState(false);
   const [filterState, setFilterState] =
@@ -173,7 +174,6 @@ export function LibraryView({
   const [showSortPopover, setShowSortPopover] = useState(false);
   const [showWorkModal, setShowWorkModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
-  const [showEpubImportModal, setShowEpubImportModal] = useState(false);
   const [editingWork, setEditingWork] = useState<WorkDetail | null>(null);
   const [selectedWorkUid, setSelectedWorkUid] = useState<string | null>(null);
   const [latestEditedDetail, setLatestEditedDetail] =
@@ -234,7 +234,11 @@ export function LibraryView({
       .getLibraryPreferences()
       .then((prefs) => {
         if (!active) return;
-        setViewMode(prefs.viewMode === "list" ? "list" : "grid");
+        setViewMode(
+          prefs.viewMode === "poster" || prefs.viewMode === "list"
+            ? prefs.viewMode
+            : "grid",
+        );
         setGridZoom(clampZoom(prefs.gridZoom));
         setGroupByCategory(Boolean(prefs.groupByCategory));
         setFilterState((prev) => ({
@@ -286,19 +290,25 @@ export function LibraryView({
 
   useEffect(() => {
     if (!selectedWorkUid) {
-      onTitleChange("Collection");
+      onTitleChange(embeddedInStats ? "Stats" : "Collection");
     }
-  }, [selectedWorkUid, onTitleChange]);
+  }, [selectedWorkUid, onTitleChange, embeddedInStats]);
 
   const measureColumns = useCallback(() => {
     const el = scrollParentRef.current;
     if (!el) return;
     const w = el.clientWidth;
     if (w <= 0) return;
-    const cardMinWidth = Math.round(270 * (gridZoom / 100));
+    if (viewMode === "poster") {
+      const cardMinWidth = Math.round(188 * (gridZoom / 100));
+      const cols = Math.max(2, Math.min(8, Math.floor((w + 16) / (cardMinWidth + 16))));
+      setGridColumns(cols);
+      return;
+    }
+    const cardMinWidth = Math.round(290 * (gridZoom / 100));
     const cols = Math.max(1, Math.min(6, Math.floor((w + 12) / (cardMinWidth + 12))));
     setGridColumns(cols);
-  }, [gridZoom]);
+  }, [gridZoom, viewMode]);
 
   useEffect(() => {
     const el = scrollParentRef.current;
@@ -365,6 +375,7 @@ export function LibraryView({
       if (!row) return 100;
       if (row.kind === "header") return 44;
       if (row.kind === "listItem") return 108;
+      if (viewMode === "poster") return Math.round(360 * (gridZoom / 100));
       return Math.round(248 * (gridZoom / 100));
     },
     overscan: 6,
@@ -414,7 +425,7 @@ export function LibraryView({
     }
   }, []);
 
-  const handleViewModeChange = (next: "grid" | "list") => {
+  const handleViewModeChange = (next: "poster" | "grid" | "list") => {
     setViewMode(next);
     persistPreferences({
       viewMode: next,
@@ -587,40 +598,6 @@ export function LibraryView({
     }
   };
 
-  const handleContextOpenReader = async (work: WorkSummary) => {
-    if (!onOpenReader) return;
-    setError(null);
-    try {
-      const detail = await services.getWorkDetail(work.uid);
-      const resumeUnit =
-        detail.units
-          .filter((u) => u.trackingStatus !== "Complete" && u.trackingStatus !== "Dropped")
-          .sort((a, b) => {
-            const pa = parseUnitReaderProgress(a.readerProgressJson);
-            const pb = parseUnitReaderProgress(b.readerProgressJson);
-            const ta = Math.max(
-              pa.lastOpenedAt ?? 0,
-              pa.updatedAt ?? 0,
-              a.mediaAssetUri ? a.updatedAt : 0,
-            );
-            const tb = Math.max(
-              pb.lastOpenedAt ?? 0,
-              pb.updatedAt ?? 0,
-              b.mediaAssetUri ? b.updatedAt : 0,
-            );
-            return tb - ta || a.sortIndex - b.sortIndex;
-          })[0] ?? detail.units[0];
-      if (resumeUnit) {
-        onOpenReader(work.uid, resumeUnit.uid);
-      } else {
-        setLatestEditedDetail(detail);
-        setSelectedWorkUid(work.uid);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
   const handleContextCreateVariant = async (work: WorkSummary) => {
     setError(null);
     try {
@@ -660,21 +637,14 @@ export function LibraryView({
   ) => {
     e.preventDefault();
     e.stopPropagation();
-    const items: ContextMenuItem[] = [];
-    if (onOpenReader) {
-      items.push({
-        id: "open-reader",
-        label: "Open in Reader",
-        icon: <BookOpen className="h-3.5 w-3.5" />,
-        onSelect: () => void handleContextOpenReader(work),
-      });
-    }
-    items.push({
-      id: "log-session",
-      label: "Log Session",
-      icon: <Clock className="h-3.5 w-3.5" />,
-      onSelect: () => setQuickLogWorkUid(work.uid),
-    });
+    const items: ContextMenuItem[] = [
+      {
+        id: "log-session",
+        label: "Log Session",
+        icon: <Clock className="h-3.5 w-3.5" />,
+        onSelect: () => setQuickLogWorkUid(work.uid),
+      },
+    ];
     if (work.trackingStatus !== "Complete") {
       items.push({
         id: "mark-complete",
@@ -740,7 +710,7 @@ export function LibraryView({
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
-      label: "Collection actions",
+      label: "Media catalog actions",
       items: [
         {
           id: "add-work",
@@ -750,12 +720,6 @@ export function LibraryView({
             setEditingWork(null);
             setShowWorkModal(true);
           },
-        },
-        {
-          id: "import-epub",
-          label: "Import EPUB",
-          icon: <BookOpen className="h-3.5 w-3.5" />,
-          onSelect: () => setShowEpubImportModal(true),
         },
         {
           id: "import-metadata",
@@ -805,16 +769,16 @@ export function LibraryView({
             setSelectedWorkUid(null);
           }}
           onTitleChange={onTitleChange}
-          onOpenReader={onOpenReader}
         />
       )}
 
       {/* Keep collection pane mounted (hidden while in detail view) so scroll position and ResizeObserver persist */}
       <div className={selectedWorkUid ? "hidden" : "flex h-full flex-col"}>
-        <div className="bg-[var(--m3-surface-lowest)] px-6 py-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="relative min-w-[240px] max-w-md flex-1">
-              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--m3-on-surface-variant)]" />
+        <div className="space-y-2.5 border-b border-[var(--m3-outline-variant)]/25 bg-[var(--m3-surface-lowest)]/95 px-4 py-3.5 backdrop-blur-md sm:px-6">
+          {/* Row 1: Search Pill + Creation Cluster */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="relative flex min-w-[220px] max-w-lg flex-1 items-center">
+              <Search className="pointer-events-none absolute left-3.5 h-4 w-4 text-[var(--m3-on-surface-variant)]" />
               <input
                 type="search"
                 value={filterState.searchQuery}
@@ -825,20 +789,173 @@ export function LibraryView({
                   }))
                 }
                 placeholder="Search titles, variants, tags, or facets..."
-                className="w-full rounded-full bg-[var(--m3-surface-high)] py-2.5 pl-10 pr-4 text-sm text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:outline-none focus:ring-2 focus:ring-[var(--m3-primary)]"
+                className="h-10 w-full rounded-full bg-[var(--m3-surface-high)] pl-10 pr-20 text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:outline-none focus:ring-2 focus:ring-[var(--m3-primary)] sm:text-sm"
               />
+              <div className="absolute right-2 flex items-center gap-1">
+                {filterState.searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFilterState((prev) => ({ ...prev, searchQuery: "" }))
+                    }
+                    aria-label="Clear search"
+                    className="rounded-full p-1 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <span className="m3-display-num rounded-full bg-[var(--m3-surface-highest)] px-2.5 py-0.5 text-xs font-medium text-[var(--m3-on-surface-variant)]">
+                  {displayedWorks.length}
+                </span>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 text-xs text-[var(--text-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={filterState.includeArchived}
-                  onChange={(e) => handleIncludeArchivedChange(e.target.checked)}
-                  className="accent-[var(--accent)]"
-                />
-                Show Archived
-              </label>
+              <button
+                type="button"
+                onClick={() => setShowImportModal(true)}
+                className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+              >
+                <Download className="h-4 w-4" />
+                <span>Import Metadata</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingWork(null);
+                  setShowWorkModal(true);
+                }}
+                className="m3-fab inline-flex h-10 items-center gap-1.5 px-4 text-xs font-semibold cursor-pointer"
+              >
+                <Plus className="h-4 w-4" />
+                <span>Add Work</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Row 2: Quick Category Pills + Connected View Switcher + Zoom + Group + Sort + Filters */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap py-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  setFilterState((prev) => ({ ...prev, selectedCategories: [] }))
+                }
+                className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium transition cursor-pointer ${
+                  filterState.selectedCategories.length === 0
+                    ? "bg-[var(--m3-primary-container)] font-semibold text-[var(--m3-on-primary-container)]"
+                    : "bg-[var(--m3-surface-high)] text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] hover:text-[var(--m3-on-surface)]"
+                }`}
+              >
+                All
+              </button>
+              {CATEGORY_GROUP_ORDER.map((cat) => {
+                const active = filterState.selectedCategories.includes(cat);
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => toggleCategoryChip(cat)}
+                    className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium transition cursor-pointer ${
+                      active
+                        ? "bg-[var(--m3-primary-container)] font-semibold text-[var(--m3-on-primary-container)]"
+                        : "bg-[var(--m3-surface-high)] text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] hover:text-[var(--m3-on-surface)]"
+                    }`}
+                  >
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{
+                        backgroundColor:
+                          CATEGORY_THEME_COLORS[cat] ?? "var(--m3-primary)",
+                      }}
+                    />
+                    <span>{cat}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="m3-connected-group h-10 text-xs" role="group" aria-label="View mode">
+                <button
+                  type="button"
+                  data-active={viewMode === "poster"}
+                  onClick={() => handleViewModeChange("poster")}
+                  className="m3-connected-btn inline-flex h-8 items-center gap-1.5 px-2.5 cursor-pointer"
+                  aria-label="Poster view"
+                >
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Poster</span>
+                </button>
+                <button
+                  type="button"
+                  data-active={viewMode === "grid"}
+                  onClick={() => handleViewModeChange("grid")}
+                  className="m3-connected-btn inline-flex h-8 items-center gap-1.5 px-2.5 cursor-pointer"
+                  aria-label="Grid view"
+                >
+                  <Rows3 className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Card</span>
+                </button>
+                <button
+                  type="button"
+                  data-active={viewMode === "list"}
+                  onClick={() => handleViewModeChange("list")}
+                  className="m3-connected-btn inline-flex h-8 items-center gap-1.5 px-2.5 cursor-pointer"
+                  aria-label="List view"
+                >
+                  <List className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">List</span>
+                </button>
+              </div>
+
+              {viewMode !== "list" && (
+                <div
+                  className="inline-flex h-10 items-center rounded-full bg-[var(--m3-surface-high)] px-1 text-xs"
+                  aria-label="Grid zoom"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleGridZoomChange(gridZoom - GRID_ZOOM_STEP)}
+                    disabled={gridZoom <= MIN_GRID_ZOOM}
+                    className="rounded-full p-1.5 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] disabled:opacity-40 cursor-pointer"
+                    aria-label="Zoom out grid"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleGridZoomChange(100)}
+                    className="m3-display-num min-w-[44px] text-center font-medium text-[var(--m3-on-surface)] cursor-pointer"
+                    title="Reset grid zoom to 100%"
+                  >
+                    {gridZoom}%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleGridZoomChange(gridZoom + GRID_ZOOM_STEP)}
+                    disabled={gridZoom >= MAX_GRID_ZOOM}
+                    className="rounded-full p-1.5 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] disabled:opacity-40 cursor-pointer"
+                    aria-label="Zoom in grid"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => handleGroupByCategoryChange(!groupByCategory)}
+                className={`inline-flex h-10 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium transition cursor-pointer ${
+                  groupByCategory
+                    ? "bg-[var(--m3-primary-container)] font-semibold text-[var(--m3-on-primary-container)]"
+                    : "bg-[var(--m3-surface-high)] text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)]"
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Group</span>
+              </button>
 
               <div ref={sortPopoverRef} className="relative">
                 <button
@@ -847,14 +964,14 @@ export function LibraryView({
                     setShowSortPopover((v) => !v);
                     setShowFilterPopover(false);
                   }}
-                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium cursor-pointer ${
+                  className={`inline-flex h-10 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium transition cursor-pointer ${
                     groupByCategory
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                      : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                      ? "bg-[var(--m3-primary-container)] font-semibold text-[var(--m3-on-primary-container)]"
+                      : "bg-[var(--m3-surface-high)] text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)]"
                   }`}
                 >
                   <ArrowUpDown className="h-3.5 w-3.5" />
-                  Sort
+                  <span>Sort</span>
                 </button>
                 {showSortPopover && (
                   <SortPopover
@@ -868,70 +985,6 @@ export function LibraryView({
                 )}
               </div>
 
-              {viewMode === "grid" && (
-                <div
-                  className="inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] text-xs"
-                  aria-label="Grid zoom"
-                >
-                  <button
-                    type="button"
-                    onClick={() => handleGridZoomChange(gridZoom - GRID_ZOOM_STEP)}
-                    disabled={gridZoom <= MIN_GRID_ZOOM}
-                    className="rounded-l-xl p-2 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] disabled:opacity-40 cursor-pointer"
-                    aria-label="Zoom out grid"
-                  >
-                    <Minus className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleGridZoomChange(100)}
-                    className="min-w-[44px] px-1.5 py-2 text-center font-medium tabular-nums text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-                    title="Reset grid zoom to 100%"
-                  >
-                    {gridZoom}%
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleGridZoomChange(gridZoom + GRID_ZOOM_STEP)}
-                    disabled={gridZoom >= MAX_GRID_ZOOM}
-                    className="rounded-r-xl p-2 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] disabled:opacity-40 cursor-pointer"
-                    aria-label="Zoom in grid"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              )}
-
-              <div className="m3-connected-group">
-                <button
-                  type="button"
-                  data-active={viewMode === "grid"}
-                  onClick={() => handleViewModeChange("grid")}
-                  className="m3-connected-btn p-1.5 cursor-pointer"
-                  aria-label="Grid view"
-                >
-                  <LayoutGrid className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  data-active={viewMode === "list"}
-                  onClick={() => handleViewModeChange("list")}
-                  className="m3-connected-btn p-1.5 cursor-pointer"
-                  aria-label="List view"
-                >
-                  <List className="h-4 w-4" />
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setShowEpubImportModal(true)}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 py-2 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
-              >
-                <BookOpen className="h-3.5 w-3.5" />
-                Import EPUB
-              </button>
-
               <div ref={filterPopoverRef} className="relative">
                 <button
                   type="button"
@@ -939,16 +992,16 @@ export function LibraryView({
                     setShowFilterPopover((v) => !v);
                     setShowSortPopover(false);
                   }}
-                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium cursor-pointer ${
+                  className={`inline-flex h-10 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium transition cursor-pointer ${
                     activeFilterCount > 0
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                      : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+                      ? "bg-[var(--m3-primary-container)] font-semibold text-[var(--m3-on-primary-container)]"
+                      : "bg-[var(--m3-surface-high)] text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)]"
                   }`}
                 >
                   <Filter className="h-3.5 w-3.5" />
-                  Filters
+                  <span>Filters</span>
                   {activeFilterCount > 0 && (
-                    <span className="rounded-full bg-[var(--accent)] px-1.5 py-0.2 text-[10px] text-white">
+                    <span className="m3-display-num inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[var(--m3-primary)] px-1.5 text-[11px] font-bold text-[var(--m3-on-primary)]">
                       {activeFilterCount}
                     </span>
                   )}
@@ -962,6 +1015,8 @@ export function LibraryView({
                     rules={filterState.rules}
                     facetSchemas={facetSchemas}
                     hasActiveFilters={hasActiveFilters}
+                    includeArchived={filterState.includeArchived}
+                    onIncludeArchivedChange={handleIncludeArchivedChange}
                     onToggleCategory={toggleCategoryChip}
                     onClearCategories={() =>
                       setFilterState((prev) => ({ ...prev, selectedCategories: [] }))
@@ -991,33 +1046,73 @@ export function LibraryView({
                   />
                 )}
               </div>
-
-              <button
-                type="button"
-                onClick={() => setShowImportModal(true)}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 py-2 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Import
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingWork(null);
-                  setShowWorkModal(true);
-                }}
-                className="m3-fab inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold cursor-pointer"
-              >
-                <Plus className="h-4 w-4" />
-                Add Work
-              </button>
             </div>
           </div>
         </div>
 
+        {/* Active Filter Chips Strip */}
+        {(activeFilterCount > 0 || filterState.includeArchived) && (
+          <div className="flex flex-wrap items-center gap-1.5 px-4 pt-3 sm:px-6">
+            {filterState.selectedCategories.map((cat) => (
+              <button
+                key={`cat:${cat}`}
+                type="button"
+                onClick={() => toggleCategoryChip(cat)}
+                className="inline-flex items-center gap-1 rounded-full bg-[var(--m3-primary-container)] px-3 py-1 text-xs font-medium text-[var(--m3-on-primary-container)] cursor-pointer"
+              >
+                <span>{cat}</span>
+                <X className="h-3.5 w-3.5" />
+              </button>
+            ))}
+            {filterState.selectedTrackingStatuses.map((status) => (
+              <button
+                key={`st:${status}`}
+                type="button"
+                onClick={() => toggleStatusChip(status)}
+                className="inline-flex items-center gap-1 rounded-full bg-[var(--m3-primary-container)] px-3 py-1 text-xs font-medium text-[var(--m3-on-primary-container)] cursor-pointer"
+              >
+                <span>Status: {status}</span>
+                <X className="h-3.5 w-3.5" />
+              </button>
+            ))}
+            {filterState.selectedTagUids.map((uid) => {
+              const tag = tagsByUid.get(uid);
+              return (
+                <button
+                  key={`tag:${uid}`}
+                  type="button"
+                  onClick={() => toggleTagPill(uid)}
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--m3-primary-container)] px-3 py-1 text-xs font-medium text-[var(--m3-on-primary-container)] cursor-pointer"
+                >
+                  <span>{tag?.name ?? "Tag"}</span>
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              );
+            })}
+            {filterState.includeArchived && (
+              <button
+                type="button"
+                onClick={() => handleIncludeArchivedChange(false)}
+                className="inline-flex items-center gap-1 rounded-full bg-[var(--m3-tertiary-container)] px-3 py-1 text-xs font-medium text-[var(--m3-tertiary)] cursor-pointer"
+              >
+                <span>Including Archived</span>
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {activeFilterCount > 0 && (
+              <button
+                type="button"
+                onClick={resetActiveFilters}
+                className="rounded-full px-2.5 py-1 text-xs font-semibold text-[var(--m3-primary)] hover:bg-[var(--m3-primary-container)]/40 cursor-pointer"
+              >
+                Reset all
+              </button>
+            )}
+          </div>
+        )}
+
         {error && (
-          <div className="mx-6 mt-4 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-4 py-2.5 text-xs text-[var(--danger)]">
+          <div className="mx-4 mt-4 rounded-2xl bg-[var(--m3-error)]/15 px-4 py-2.5 text-xs text-[var(--m3-error)] sm:mx-6">
             {error}
           </div>
         )}
@@ -1025,20 +1120,20 @@ export function LibraryView({
         <div
           ref={scrollParentRef}
           onContextMenu={handleBackgroundContextMenu}
-          className="flex-1 overflow-y-auto px-6 py-4"
+          className="flex-1 overflow-y-auto px-4 py-4 sm:px-6"
         >
           {loading ? (
-            <div className="py-12 text-center text-sm text-[var(--text-secondary)]">
-              Loading collection...
+            <div className="py-12 text-center text-sm text-[var(--m3-on-surface-variant)]">
+              Loading media catalog...
             </div>
           ) : virtualRows.length === 0 ? (
-            <div className="mx-auto mt-10 max-w-md rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-1)]/50 p-8 text-center">
-              <p className="text-sm font-medium text-[var(--text-primary)]">
+            <div className="m3-card-28 mx-auto mt-10 max-w-md border border-dashed border-[var(--m3-outline-variant)] p-8 text-center">
+              <p className="text-sm font-medium text-[var(--m3-on-surface)]">
                 {works.length === 0
-                  ? "Your collection is empty"
+                  ? "No tracked media yet"
                   : "No works match your current filters"}
               </p>
-              <p className="mt-1 text-xs text-[var(--text-muted)]">
+              <p className="mt-1 text-xs text-[var(--m3-on-surface-variant)]">
                 {works.length === 0
                   ? "Add a novel, manga, anime, or game to start tracking immersion."
                   : "Try clearing search terms, category/status chips, tag pills, or DNF filter rules."}
@@ -1070,11 +1165,18 @@ export function LibraryView({
                       }}
                       className="flex items-end pb-2"
                     >
-                      <div className="flex w-full items-center gap-2 border-b border-[var(--border-subtle)] pb-1.5">
-                        <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--m3-primary)]">
+                      <div className="flex w-full items-center gap-2 border-b border-[var(--m3-outline-variant)]/35 pb-1.5">
+                        <span
+                          className="h-2.5 w-2.5 rounded-full"
+                          style={{
+                            backgroundColor:
+                              CATEGORY_THEME_COLORS[row.category] ?? "var(--m3-primary)",
+                          }}
+                        />
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--m3-on-surface)]">
                           {row.category}
                         </h3>
-                        <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[10px] font-medium tabular-nums text-[var(--m3-on-surface-variant)]">
+                        <span className="m3-display-num rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[11px] font-medium text-[var(--m3-on-surface-variant)]">
                           {row.count}
                         </span>
                       </div>
@@ -1124,7 +1226,7 @@ export function LibraryView({
                               {work.title}
                             </span>
                             {distinctVariant && (
-                              <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                              <span className="rounded-full bg-[var(--m3-surface-highest)] px-2 py-0.5 text-[11px] text-[var(--m3-on-surface-variant)]">
                                 {distinctVariant}
                               </span>
                             )}
@@ -1138,15 +1240,15 @@ export function LibraryView({
                               ).map((group) => (
                                 <div
                                   key={group.namespace}
-                                  className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-2 py-0.5"
+                                  className="inline-flex flex-wrap items-center gap-1 rounded-full bg-[var(--m3-surface-low)] px-2 py-0.5"
                                 >
-                                  <span className="text-[10px] font-medium text-[var(--text-muted)]">
+                                  <span className="text-[10px] font-medium text-[var(--m3-on-surface-variant)]">
                                     {group.label}:
                                   </span>
                                   {group.items.map((t) => (
                                     <span
                                       key={t.uid}
-                                      className="rounded bg-[var(--m3-surface-high)] px-1.5 py-0.5 text-[10px] text-[var(--m3-on-surface-variant)]"
+                                      className="rounded-full bg-[var(--m3-surface-high)] px-1.5 py-0.5 text-[10px] text-[var(--m3-on-surface-variant)]"
                                     >
                                       {t.name}
                                     </span>
@@ -1197,6 +1299,92 @@ export function LibraryView({
                   );
                 }
 
+                if (viewMode === "poster") {
+                  return (
+                    <div
+                      key={row.key}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        height: `${virtualRow.size}px`,
+                        transform: `translateY(${virtualRow.start}px)`,
+                        gridTemplateColumns: `repeat(${gridColumns}, minmax(0, 1fr))`,
+                      }}
+                      className="grid gap-4 pb-4"
+                    >
+                      {row.works.map((work) => {
+                        const mediaType = getWorkMediaType(work);
+                        const distinctVariant = getDistinctVariantLabel(work, mediaType);
+                        const totalUnits = work.unitCount || work.unitCountTarget;
+                        const totalChars = work.totalUnitChars || work.characterCountTarget;
+                        const progressPct =
+                          totalChars > 0
+                            ? Math.min(100, Math.round((work.loggedCharacters / totalChars) * 100))
+                            : totalUnits > 0
+                              ? Math.min(100, Math.round((work.completedUnitCount / totalUnits) * 100))
+                              : 0;
+                        const dotColor = CATEGORY_THEME_COLORS[work.category] ?? "var(--m3-primary)";
+                        return (
+                          <button
+                            key={work.uid}
+                            type="button"
+                            data-work-card="true"
+                            onContextMenu={(e) => handleWorkContextMenu(e, work)}
+                            onClick={() => {
+                              setLatestEditedDetail(null);
+                              setSelectedWorkUid(work.uid);
+                            }}
+                            className="group flex h-full min-w-0 flex-col text-left cursor-pointer"
+                          >
+                            <div className="relative min-h-0 w-full flex-1 overflow-hidden rounded-[22px] bg-[var(--m3-surface)] shadow-md">
+                              <CoverImage
+                                services={services}
+                                sha256={work.coverBlobSha256}
+                                title={work.title}
+                                className="h-full w-full rounded-none transition-transform duration-300 group-hover:scale-[1.03]"
+                              />
+                              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/75 via-black/20 to-transparent" />
+                              <div className="absolute inset-x-0 bottom-0 h-1.5 bg-white/25">
+                                <div
+                                  className="h-full"
+                                  style={{
+                                    width: `${progressPct}%`,
+                                    backgroundColor: dotColor,
+                                  }}
+                                />
+                              </div>
+                            </div>
+                            <div className="min-w-0 shrink-0 space-y-1 px-0.5 pt-2">
+                              <div className="flex items-start justify-between gap-1.5">
+                                <h3 className="line-clamp-2 text-xs font-semibold text-[var(--m3-on-surface)] sm:text-sm">
+                                  {work.title}
+                                </h3>
+                                {distinctVariant && (
+                                  <span className="shrink-0 rounded-full bg-[var(--m3-surface-high)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--m3-on-surface-variant)]">
+                                    {distinctVariant}
+                                  </span>
+                                )}
+                              </div>
+                              {renderStatusAndMediaBadges(work)}
+                              <div className="m3-display-num truncate text-[11px] text-[var(--m3-on-surface-variant)]">
+                                {work.completedUnitCount}/{totalUnits} units
+                                {work.loggedSeconds > 0
+                                  ? ` · ${formatDuration(work.loggedSeconds)}`
+                                  : ""}
+                                {totalChars > 0
+                                  ? ` · ${totalChars.toLocaleString()} ch`
+                                  : ""}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                }
+
                 return (
                   <div
                     key={row.key}
@@ -1209,7 +1397,7 @@ export function LibraryView({
                       transform: `translateY(${virtualRow.start}px)`,
                       gridTemplateColumns: `repeat(${gridColumns}, minmax(0, 1fr))`,
                     }}
-                    className="grid gap-3 pb-3"
+                    className="grid gap-3.5 pb-3.5"
                   >
                     {row.works.map((work) => {
                       const mediaType = getWorkMediaType(work);
@@ -1217,6 +1405,18 @@ export function LibraryView({
                       const resolvedTags = work.tagUids
                         .map((tUid) => tagsByUid.get(tUid))
                         .filter((t): t is Tag => Boolean(t));
+                      const shownTags = resolvedTags.slice(0, 2);
+                      const extraTagCount = Math.max(0, resolvedTags.length - shownTags.length);
+                      const totalUnits = work.unitCount || work.unitCountTarget;
+                      const totalChars = work.totalUnitChars || work.characterCountTarget;
+                      const progressPct =
+                        totalChars > 0
+                          ? Math.min(100, Math.round((work.loggedCharacters / totalChars) * 100))
+                          : totalUnits > 0
+                            ? Math.min(100, Math.round((work.completedUnitCount / totalUnits) * 100))
+                            : 0;
+                      const dotColor = CATEGORY_THEME_COLORS[work.category] ?? "var(--m3-primary)";
+
                       return (
                         <button
                           key={work.uid}
@@ -1227,73 +1427,68 @@ export function LibraryView({
                             setLatestEditedDetail(null);
                             setSelectedWorkUid(work.uid);
                           }}
-                          className="m3-card-28 m3-interactive-card flex h-full flex-col justify-between gap-2.5 p-4 text-left cursor-pointer overflow-hidden"
+                          className="m3-card-28 m3-interactive-card flex h-full flex-col justify-between gap-3 overflow-hidden p-4 text-left cursor-pointer"
                         >
-                          <div className="flex items-start gap-3">
+                          <div className="flex items-start gap-3.5 min-w-0">
                             <CoverImage
                               services={services}
                               sha256={work.coverBlobSha256}
                               title={work.title}
-                              className="h-20 w-14 shrink-0"
+                              className="h-24 w-16 shrink-0 rounded-2xl shadow-sm"
                             />
-                            <div className="min-w-0 flex-1">
+                            <div className="min-w-0 flex-1 space-y-1.5">
                               <div className="flex items-start justify-between gap-2">
-                                <h3 className="line-clamp-2 text-sm font-semibold text-[var(--text-primary)]">
+                                <h3 className="line-clamp-2 text-sm font-semibold text-[var(--m3-on-surface)]">
                                   {work.title}
                                 </h3>
                                 {distinctVariant && (
-                                  <span className="shrink-0 rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                                  <span className="shrink-0 rounded-full bg-[var(--m3-surface-highest)] px-2 py-0.5 text-[10px] font-medium text-[var(--m3-on-surface-variant)]">
                                     {distinctVariant}
                                   </span>
                                 )}
                               </div>
                               {renderStatusAndMediaBadges(work)}
+                              {shownTags.length > 0 && (
+                                <div className="flex flex-nowrap items-center gap-1 overflow-hidden pt-0.5">
+                                  {shownTags.map((t) => (
+                                    <span
+                                      key={t.uid}
+                                      className="truncate rounded-full bg-[var(--m3-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--m3-on-surface-variant)]"
+                                    >
+                                      {t.name}
+                                    </span>
+                                  ))}
+                                  {extraTagCount > 0 && (
+                                    <span className="shrink-0 rounded-full bg-[var(--m3-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--m3-on-surface-variant)]">
+                                      +{extraTagCount}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           </div>
 
                           <div className="space-y-2">
-                            <div className="max-h-[60px] overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5">
-                              {resolvedTags.length > 0 ? (
-                                <div className="space-y-1">
-                                  {groupByTagNamespace(
-                                    resolvedTags,
-                                    (t) => t.namespace,
-                                  ).map((group) => (
-                                    <div
-                                      key={group.namespace}
-                                      className="flex flex-wrap items-center gap-1"
-                                    >
-                                      <span className="text-[9px] font-medium text-[var(--text-muted)]">
-                                        {group.label}:
-                                      </span>
-                                      {group.items.map((t) => (
-                                        <span
-                                          key={t.uid}
-                                          className="rounded-md bg-[var(--m3-surface-high)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--m3-on-surface-variant)]"
-                                        >
-                                          {t.name}
-                                        </span>
-                                      ))}
-                                    </div>
-                                  ))}
-                                </div>
-                              ) : (
-                                <span className="text-[10px] text-[var(--text-muted)]">
-                                  No tags
-                                </span>
-                              )}
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--m3-surface-highest)]">
+                              <div
+                                className="h-full rounded-full"
+                                style={{
+                                  width: `${progressPct}%`,
+                                  backgroundColor: dotColor,
+                                }}
+                              />
                             </div>
-                            <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 text-xs text-[var(--text-secondary)]">
+                            <div className="m3-display-num flex items-center justify-between gap-2 text-xs text-[var(--m3-on-surface-variant)]">
                               <span className="truncate">
-                                {work.completedUnitCount}/{work.unitCount || work.unitCountTarget} units
+                                {work.completedUnitCount}/{totalUnits} units
                                 {work.loggedSeconds > 0 && (
-                                  <span className="ml-1.5 text-[var(--m3-primary)] tabular-nums">
+                                  <span className="ml-1.5 text-[var(--m3-primary)]">
                                     · {formatDuration(work.loggedSeconds)}
                                   </span>
                                 )}
                               </span>
-                              <span className="shrink-0 tabular-nums text-[var(--text-muted)]">
-                                {(work.totalUnitChars || work.characterCountTarget).toLocaleString()} chars
+                              <span className="shrink-0 font-medium text-[var(--m3-on-surface)]">
+                                {totalChars.toLocaleString()} chars
                               </span>
                             </div>
                           </div>
@@ -1358,26 +1553,6 @@ export function LibraryView({
           services={services}
           onApplied={syncSummaryFromDetail}
           onClose={() => setShowImportModal(false)}
-        />
-      )}
-      {showEpubImportModal && (
-        <EpubImportModal
-          services={services}
-          existingWorks={works}
-          onImported={(results) => {
-            for (const item of results) {
-              syncSummaryFromDetail(item.work);
-            }
-          }}
-          onOpenReader={
-            onOpenReader
-              ? (workUid, unitUid) => {
-                  setShowEpubImportModal(false);
-                  onOpenReader(workUid, unitUid);
-                }
-              : undefined
-          }
-          onClose={() => setShowEpubImportModal(false)}
         />
       )}
     </div>

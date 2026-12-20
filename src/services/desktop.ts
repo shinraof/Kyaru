@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppServices,
   ApplyMetadataImportInput,
+  BookshelfWork,
   BreakEventInput,
   ContinueImmersionEntry,
   CreateTagInput,
@@ -410,6 +411,9 @@ export function createDesktopServices(): AppServices {
       return invoke<ContinueImmersionEntry[]>("list_continue_immersion_cmd", {
         limit: limit ?? null,
       });
+    },
+    getReadingBookshelf(): Promise<BookshelfWork[]> {
+      return invoke<BookshelfWork[]>("get_reading_bookshelf_cmd");
     },
     resolveUnitMediaStreamUrl(
       unitUid: string,

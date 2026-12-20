@@ -1,0 +1,861 @@
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  ArrowLeft,
+  BookOpen,
+  FolderSync,
+  Link2,
+  Minus,
+  MoreHorizontal,
+  Play,
+  Plus,
+  Search,
+  X,
+} from "lucide-react";
+import { CoverImage } from "../library/CoverImage";
+import { EpubImportModal } from "../reader/EpubImportModal";
+import { MediaAssetBindModal } from "../reader/MediaAssetBindModal";
+import type {
+  AppServices,
+  BookshelfUnit,
+  BookshelfWork,
+  WorkSummary,
+} from "../services/types";
+
+const SHELF_PREFS_STORAGE_KEY = "kyaru:bookshelf:prefs:v1";
+const MIN_ZOOM = 75;
+const MAX_ZOOM = 150;
+const ZOOM_STEP = 15;
+
+type FormatFilter = "all" | "novel" | "manga";
+type ProgressFilter = "all" | "reading" | "unread" | "finished";
+type ShelfSort = "recent" | "title";
+
+interface BookshelfPrefs {
+  formatFilter: FormatFilter;
+  progressFilter: ProgressFilter;
+  sortBy: ShelfSort;
+  gridZoom: number;
+}
+
+const DEFAULT_PREFS: BookshelfPrefs = {
+  formatFilter: "all",
+  progressFilter: "all",
+  sortBy: "recent",
+  gridZoom: 100,
+};
+
+function clampZoom(z: number): number {
+  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(z)));
+}
+
+function loadShelfPrefs(): BookshelfPrefs {
+  try {
+    if (typeof localStorage === "undefined") return DEFAULT_PREFS;
+    const raw = localStorage.getItem(SHELF_PREFS_STORAGE_KEY);
+    if (!raw) return DEFAULT_PREFS;
+    const parsed = JSON.parse(raw) as Partial<BookshelfPrefs>;
+    return {
+      formatFilter:
+        parsed.formatFilter === "novel" || parsed.formatFilter === "manga"
+          ? parsed.formatFilter
+          : "all",
+      progressFilter:
+        parsed.progressFilter === "reading" ||
+        parsed.progressFilter === "unread" ||
+        parsed.progressFilter === "finished"
+          ? parsed.progressFilter
+          : "all",
+      sortBy: parsed.sortBy === "title" ? "title" : "recent",
+      gridZoom:
+        typeof parsed.gridZoom === "number" ? clampZoom(parsed.gridZoom) : 100,
+    };
+  } catch {
+    return DEFAULT_PREFS;
+  }
+}
+
+function saveShelfPrefs(prefs: BookshelfPrefs): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(SHELF_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    }
+  } catch {
+    // non-fatal UI preference failure
+  }
+}
+
+function isMangaWork(work: BookshelfWork): boolean {
+  const lower = work.subcategory.trim().toLowerCase();
+  return (
+    lower.includes("manga") ||
+    lower.includes("comic") ||
+    lower.includes("manhwa") ||
+    lower.includes("webtoon") ||
+    work.units.some((u) => u.isBound && u.surface === "manga")
+  );
+}
+
+function workProgressBucket(work: BookshelfWork): Exclude<ProgressFilter, "all"> {
+  if (work.isFinished) return "finished";
+  if (work.overallPercentComplete <= 0 && work.bookmarkSummary.endsWith("Unread")) {
+    return "unread";
+  }
+  return "reading";
+}
+
+function formatUnitHeading(unit: BookshelfUnit): string {
+  const prefix =
+    unit.unitKind === "volume"
+      ? "Vol."
+      : unit.unitKind === "chapter"
+        ? "Ch."
+        : unit.unitKind === "episode"
+          ? "Ep."
+          : unit.unitKind === "route"
+            ? "Route"
+            : "Part";
+  const num = unit.numberLabel.trim();
+  return num ? `${prefix} ${num}` : unit.title.trim() || prefix;
+}
+
+export interface BookshelfViewProps {
+  services: AppServices;
+  refreshNonce?: number;
+  onTitleChange: (label: string) => void;
+  onOpenReader: (workUid: string, unitUid: string) => void;
+  onShelfMutated?: () => void;
+}
+
+export function BookshelfView({
+  services,
+  refreshNonce = 0,
+  onTitleChange,
+  onOpenReader,
+  onShelfMutated,
+}: BookshelfViewProps) {
+  const [books, setBooks] = useState<BookshelfWork[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [prefs, setPrefs] = useState<BookshelfPrefs>(() => loadShelfPrefs());
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedSeriesUid, setSelectedSeriesUid] = useState<string | null>(null);
+
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [importExistingWorks, setImportExistingWorks] = useState<WorkSummary[]>([]);
+  const [bindTarget, setBindTarget] = useState<{
+    work: Pick<BookshelfWork, "uid" | "title">;
+    unit: BookshelfUnit;
+  } | null>(null);
+
+  const [showRelinkBar, setShowRelinkBar] = useState(false);
+  const [relinkFolder, setRelinkFolder] = useState("");
+  const [relinkBusy, setRelinkBusy] = useState(false);
+  const [relinkNotice, setRelinkNotice] = useState<string | null>(null);
+
+  const updatePrefs = useCallback((patch: Partial<BookshelfPrefs>) => {
+    setPrefs((prev) => {
+      const next: BookshelfPrefs = {
+        ...prev,
+        ...patch,
+        gridZoom:
+          patch.gridZoom !== undefined ? clampZoom(patch.gridZoom) : prev.gridZoom,
+      };
+      saveShelfPrefs(next);
+      return next;
+    });
+  }, []);
+
+  const loadBookshelf = useCallback(async () => {
+    setError(null);
+    try {
+      const data = await services.getReadingBookshelf();
+      setBooks(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [services]);
+
+  useEffect(() => {
+    void loadBookshelf();
+  }, [loadBookshelf, refreshNonce]);
+
+  const selectedSeries = useMemo(
+    () =>
+      selectedSeriesUid
+        ? books.find((b) => b.uid === selectedSeriesUid) ?? null
+        : null,
+    [books, selectedSeriesUid],
+  );
+
+  useEffect(() => {
+    if (selectedSeries) {
+      onTitleChange(selectedSeries.title);
+    } else {
+      onTitleChange("Bookshelf");
+    }
+  }, [selectedSeries, onTitleChange]);
+
+  const openImportModal = async () => {
+    setError(null);
+    try {
+      const snap = await services.getLibrarySnapshot({ includeArchived: false });
+      setImportExistingWorks(snap.works.filter((w) => w.category === "Reading"));
+    } catch {
+      setImportExistingWorks([]);
+    }
+    setShowImportModal(true);
+  };
+
+  const handleRelinkSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedSeries || !relinkFolder.trim()) return;
+    setRelinkBusy(true);
+    setRelinkNotice(null);
+    setError(null);
+    try {
+      const res = await services.relinkWorkMediaFolder(
+        selectedSeries.uid,
+        relinkFolder.trim(),
+      );
+      setRelinkNotice(
+        `Matched ${res.matchedCount} unit(s), skipped ${res.skippedCount}, unmatched ${res.unmatchedUnitUids.length}.`,
+      );
+      await loadBookshelf();
+      onShelfMutated?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRelinkBusy(false);
+    }
+  };
+
+  const filteredBooks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = books.filter((b) => {
+      if (prefs.formatFilter === "manga" && !isMangaWork(b)) return false;
+      if (prefs.formatFilter === "novel" && isMangaWork(b)) return false;
+      if (
+        prefs.progressFilter !== "all" &&
+        workProgressBucket(b) !== prefs.progressFilter
+      ) {
+        return false;
+      }
+      if (q) {
+        const hay = `${b.title} ${b.variant} ${b.subcategory}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return [...list].sort((a, b) => {
+      if (prefs.sortBy === "title") {
+        return a.title.localeCompare(b.title, "ja");
+      }
+      return b.lastReadAt - a.lastReadAt || b.updatedAt - a.updatedAt;
+    });
+  }, [books, prefs.formatFilter, prefs.progressFilter, prefs.sortBy, searchQuery]);
+
+  const posterMinWidth = Math.round(182 * (prefs.gridZoom / 100));
+
+  if (selectedSeries) {
+    return (
+      <div className="mx-auto max-w-5xl space-y-5 px-4 py-5 sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedSeriesUid(null);
+              setShowRelinkBar(false);
+              setRelinkNotice(null);
+            }}
+            className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-4 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            <span>Bookshelf</span>
+          </button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setShowRelinkBar((v) => !v);
+                setRelinkNotice(null);
+              }}
+              className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+            >
+              <FolderSync className="h-4 w-4" />
+              <span>Relink Folder</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void openImportModal()}
+              className="m3-fab inline-flex h-10 items-center gap-1.5 px-4 text-xs font-semibold cursor-pointer"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Import EPUB</span>
+            </button>
+          </div>
+        </div>
+
+        {error && (
+          <div className="rounded-2xl bg-[var(--m3-error)]/15 px-4 py-2.5 text-xs text-[var(--m3-error)]">
+            {error}
+          </div>
+        )}
+
+        {showRelinkBar && (
+          <form
+            onSubmit={(e) => void handleRelinkSubmit(e)}
+            className="m3-card-20 flex flex-wrap items-center gap-2.5 p-4"
+          >
+            <input
+              type="text"
+              value={relinkFolder}
+              onChange={(e) => setRelinkFolder(e.target.value)}
+              placeholder="/path/to/series/folder (matches SHA-256 first, then filename)"
+              className="h-10 min-w-[220px] flex-1 rounded-full bg-[var(--m3-surface-high)] px-4 font-mono text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:outline-none focus:ring-2 focus:ring-[var(--m3-primary)]"
+            />
+            <button
+              type="submit"
+              disabled={relinkBusy || !relinkFolder.trim()}
+              className="h-10 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold text-[var(--m3-on-primary)] transition hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              {relinkBusy ? "Scanning..." : "Scan & Relink"}
+            </button>
+            {relinkNotice && (
+              <span className="w-full text-xs font-medium text-[var(--m3-primary)]">
+                {relinkNotice}
+              </span>
+            )}
+          </form>
+        )}
+
+        <section className="m3-card-28 flex flex-col items-start gap-6 p-5 sm:flex-row sm:p-6">
+          <CoverImage
+            services={services}
+            sha256={selectedSeries.coverBlobSha256}
+            title={selectedSeries.title}
+            className="h-52 w-36 shrink-0 self-center rounded-2xl shadow-lg sm:self-start"
+          />
+          <div className="min-w-0 flex-1 space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-2xl font-bold tracking-tight text-[var(--m3-on-surface)]">
+                {selectedSeries.title}
+              </h1>
+              <span className="rounded-full bg-[var(--m3-surface-high)] px-3 py-0.5 text-xs font-medium text-[var(--m3-on-surface-variant)]">
+                {selectedSeries.subcategory}
+              </span>
+              <span className="m3-display-num rounded-full bg-[var(--m3-primary-container)] px-3 py-0.5 text-xs font-semibold text-[var(--m3-on-primary-container)]">
+                {selectedSeries.boundUnitCount}/{selectedSeries.units.length} files ready
+              </span>
+            </div>
+            {selectedSeries.description && (
+              <p className="max-w-2xl text-sm leading-relaxed text-[var(--m3-on-surface-variant)]">
+                {selectedSeries.description}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenReader(selectedSeries.uid, selectedSeries.resumeUnitUid)
+                }
+                className="inline-flex h-10 items-center gap-2 rounded-full bg-[var(--m3-primary)] px-5 text-xs font-semibold text-[var(--m3-on-primary)] shadow-md transition hover:opacity-90 cursor-pointer"
+              >
+                <Play className="h-3.5 w-3.5" />
+                <span>Read {selectedSeries.resumeUnitLabel}</span>
+              </button>
+              <span className="text-xs text-[var(--m3-on-surface-variant)]">
+                Bookmark: {selectedSeries.bookmarkSummary}
+              </span>
+            </div>
+          </div>
+        </section>
+
+        <section className="m3-card-28 space-y-3 p-5 sm:p-6">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold text-[var(--m3-on-surface)]">
+              Volumes
+            </h2>
+            <span className="m3-display-num text-xs text-[var(--m3-on-surface-variant)]">
+              {selectedSeries.units.length} volumes
+            </span>
+          </div>
+
+          <div className="space-y-2.5">
+            {selectedSeries.units.map((unit) => {
+              const barPct = unit.isFinished
+                ? 100
+                : Math.max(0, Math.min(100, Math.round(unit.percentComplete)));
+              return (
+                <div
+                  key={unit.uid}
+                  className="flex flex-col justify-between gap-3 rounded-2xl bg-[var(--m3-surface)] px-4 py-3.5 transition hover:bg-[var(--m3-surface-high)] sm:flex-row sm:items-center"
+                >
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="m3-display-num text-xs font-bold text-[var(--m3-primary)]">
+                        {formatUnitHeading(unit)}
+                      </span>
+                      <span className="truncate text-sm font-medium text-[var(--m3-on-surface)]">
+                        {unit.title || formatUnitHeading(unit)}
+                      </span>
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                          unit.isBound
+                            ? "bg-[var(--m3-primary-container)]/80 text-[var(--m3-on-primary-container)]"
+                            : "bg-[var(--m3-surface-highest)] text-[var(--m3-on-surface-variant)]"
+                        }`}
+                      >
+                        {unit.assetBadge ?? "Unbound"}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2.5 text-xs text-[var(--m3-on-surface-variant)]">
+                      <div className="h-1.5 w-28 overflow-hidden rounded-full bg-[var(--m3-surface-highest)]">
+                        <div
+                          className="h-full rounded-full bg-[var(--m3-primary)] transition-all"
+                          style={{ width: `${barPct}%` }}
+                        />
+                      </div>
+                      <span className="m3-display-num">{unit.progressLabel}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBindTarget({
+                          work: {
+                            uid: selectedSeries.uid,
+                            title: selectedSeries.title,
+                          },
+                          unit,
+                        })
+                      }
+                      className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+                    >
+                      <Link2 className="h-3.5 w-3.5" />
+                      <span>Bind File</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!unit.isBound}
+                      onClick={() => onOpenReader(selectedSeries.uid, unit.uid)}
+                      className={`inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold transition ${
+                        unit.isBound
+                          ? "bg-[var(--m3-primary)] text-[var(--m3-on-primary)] hover:opacity-90 cursor-pointer"
+                          : "bg-[var(--m3-surface-highest)] text-[var(--m3-on-surface-variant)] opacity-50 cursor-not-allowed"
+                      }`}
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      <span>Read</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {showImportModal && (
+          <EpubImportModal
+            services={services}
+            existingWorks={importExistingWorks}
+            onImported={() => {
+              void loadBookshelf();
+              onShelfMutated?.();
+            }}
+            onOpenReader={(wUid, uUid) => {
+              setShowImportModal(false);
+              onOpenReader(wUid, uUid);
+            }}
+            onClose={() => setShowImportModal(false)}
+          />
+        )}
+
+        {bindTarget && (
+          <MediaAssetBindModal
+            services={services}
+            work={bindTarget.work}
+            unit={bindTarget.unit}
+            onClose={() => setBindTarget(null)}
+            onUnitUpdated={() => {
+              void loadBookshelf();
+              onShelfMutated?.();
+            }}
+            onOpenReader={(wUid, uUid) => {
+              setBindTarget(null);
+              onOpenReader(wUid, uUid);
+            }}
+          />
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-full flex-col">
+      {/* Unified 40px M3 Tonal Bookshelf Toolbar */}
+      <div className="sticky top-0 z-20 space-y-2.5 border-b border-[var(--m3-outline-variant)]/25 bg-[var(--m3-surface-lowest)]/95 px-4 py-3.5 backdrop-blur-md sm:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="relative flex min-w-[220px] max-w-lg flex-1 items-center">
+            <Search className="pointer-events-none absolute left-3.5 h-4 w-4 text-[var(--m3-on-surface-variant)]" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search books & manga..."
+              className="h-10 w-full rounded-full bg-[var(--m3-surface-high)] pl-10 pr-20 text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:outline-none focus:ring-2 focus:ring-[var(--m3-primary)] sm:text-sm"
+            />
+            <div className="absolute right-2 flex items-center gap-1">
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  aria-label="Clear search"
+                  className="rounded-full p-1 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+              <span className="m3-display-num rounded-full bg-[var(--m3-surface-highest)] px-2.5 py-0.5 text-xs font-medium text-[var(--m3-on-surface-variant)]">
+                {filteredBooks.length}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="m3-connected-group h-10 text-xs"
+              role="group"
+              aria-label="Bookshelf sort"
+            >
+              <button
+                type="button"
+                data-active={prefs.sortBy === "recent"}
+                onClick={() => updatePrefs({ sortBy: "recent" })}
+                className="m3-connected-btn h-8 px-3 cursor-pointer"
+              >
+                Recent
+              </button>
+              <button
+                type="button"
+                data-active={prefs.sortBy === "title"}
+                onClick={() => updatePrefs({ sortBy: "title" })}
+                className="m3-connected-btn h-8 px-3 cursor-pointer"
+              >
+                Title
+              </button>
+            </div>
+
+            <div
+              className="hidden h-10 items-center rounded-full bg-[var(--m3-surface-high)] px-1 text-xs sm:inline-flex"
+              aria-label="Cover zoom"
+            >
+              <button
+                type="button"
+                disabled={prefs.gridZoom <= MIN_ZOOM}
+                onClick={() => updatePrefs({ gridZoom: prefs.gridZoom - ZOOM_STEP })}
+                aria-label="Zoom out covers"
+                className="rounded-full p-1.5 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] disabled:opacity-40 cursor-pointer"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => updatePrefs({ gridZoom: 100 })}
+                title="Reset cover zoom to 100%"
+                className="m3-display-num min-w-[44px] text-center font-medium text-[var(--m3-on-surface)] cursor-pointer"
+              >
+                {prefs.gridZoom}%
+              </button>
+              <button
+                type="button"
+                disabled={prefs.gridZoom >= MAX_ZOOM}
+                onClick={() => updatePrefs({ gridZoom: prefs.gridZoom + ZOOM_STEP })}
+                aria-label="Zoom in covers"
+                className="rounded-full p-1.5 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] disabled:opacity-40 cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void openImportModal()}
+              className="m3-fab inline-flex h-10 items-center gap-1.5 px-4 text-xs font-semibold cursor-pointer"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Import</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div
+            className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap"
+            role="group"
+            aria-label="Format filter"
+          >
+            {(
+              [
+                ["all", "All"],
+                ["novel", "Novels"],
+                ["manga", "Manga"],
+              ] as Array<[FormatFilter, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => updatePrefs({ formatFilter: id })}
+                className={`h-9 shrink-0 rounded-full px-3.5 font-medium transition cursor-pointer ${
+                  prefs.formatFilter === id
+                    ? "bg-[var(--m3-primary-container)] font-semibold text-[var(--m3-on-primary-container)]"
+                    : "bg-[var(--m3-surface-high)] text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div
+            className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap"
+            role="group"
+            aria-label="Bookmark filter"
+          >
+            {(
+              [
+                ["all", "All"],
+                ["reading", "In Progress"],
+                ["unread", "Unread"],
+                ["finished", "Finished"],
+              ] as Array<[ProgressFilter, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => updatePrefs({ progressFilter: id })}
+                className={`h-9 shrink-0 rounded-full px-3.5 font-medium transition cursor-pointer ${
+                  prefs.progressFilter === id
+                    ? "bg-[var(--m3-surface-highest)] font-semibold text-[var(--m3-on-surface)] ring-1 ring-[var(--m3-primary)]/40"
+                    : "bg-[var(--m3-surface-high)] text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {error && (
+        <div className="mx-4 mt-4 rounded-2xl bg-[var(--m3-error)]/15 px-4 py-2.5 text-xs text-[var(--m3-error)] sm:mx-6">
+          {error}
+        </div>
+      )}
+
+      {/* 2:3 Poster Bookshelf Grid */}
+      <div className="flex-1 px-4 py-6 sm:px-6">
+        {loading ? (
+          <div className="py-12 text-center text-sm text-[var(--m3-on-surface-variant)]">
+            Loading bookshelf...
+          </div>
+        ) : filteredBooks.length === 0 ? (
+          <div className="m3-card-28 mx-auto mt-10 max-w-md space-y-3 p-8 text-center">
+            <BookOpen className="mx-auto h-8 w-8 text-[var(--m3-primary)]" />
+            <p className="text-sm font-semibold text-[var(--m3-on-surface)]">
+              {books.length === 0
+                ? "Your bookshelf is empty"
+                : "No matching books on your shelf"}
+            </p>
+            <p className="text-xs text-[var(--m3-on-surface-variant)]">
+              {books.length === 0
+                ? "Import .epub novels to start reading."
+                : "Try clearing search terms or switching your format and bookmark filters."}
+            </p>
+            <button
+              type="button"
+              onClick={() => void openImportModal()}
+              className="m3-fab inline-flex h-10 items-center gap-1.5 px-4 text-xs font-semibold cursor-pointer"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Import EPUB</span>
+            </button>
+          </div>
+        ) : (
+          <div
+            className="grid gap-5"
+            style={{
+              gridTemplateColumns: `repeat(auto-fill, minmax(min(44vw, ${posterMinWidth}px), 1fr))`,
+            }}
+          >
+            {filteredBooks.map((book) => {
+              const isSingle = book.units.length <= 1;
+              const singleUnit = isSingle ? book.units[0] ?? null : null;
+              const barPct = book.isFinished
+                ? 100
+                : Math.max(0, Math.min(100, Math.round(book.overallPercentComplete)));
+              const topBadge = book.isFinished
+                ? "Finished"
+                : isSingle
+                  ? ""
+                  : `${book.units.length} vols`;
+              const hoverLabel = isSingle
+                ? book.isFinished
+                  ? "Read again"
+                  : book.overallPercentComplete > 0
+                    ? `Read · ${Math.round(book.overallPercentComplete)}%`
+                    : "Read"
+                : `Read ${book.resumeUnitLabel}`;
+
+              return (
+                <div
+                  key={book.uid}
+                  className="group flex min-w-0 flex-col"
+                >
+                  <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[22px] bg-[var(--m3-surface)] shadow-md">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isSingle && singleUnit) {
+                          if (singleUnit.isBound) {
+                            onOpenReader(book.uid, singleUnit.uid);
+                          } else {
+                            setBindTarget({
+                              work: { uid: book.uid, title: book.title },
+                              unit: singleUnit,
+                            });
+                          }
+                        } else {
+                          setSelectedSeriesUid(book.uid);
+                        }
+                      }}
+                      className="block h-full w-full cursor-pointer text-left"
+                    >
+                      <CoverImage
+                        services={services}
+                        sha256={book.coverBlobSha256}
+                        title={book.title}
+                        className="h-full w-full rounded-none transition-transform duration-300 group-hover:scale-[1.03]"
+                      />
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
+                      {topBadge && (
+                        <span
+                          className={`absolute left-2.5 top-2.5 rounded-full px-2.5 py-0.5 text-xs font-semibold backdrop-blur-md ${
+                            book.isFinished
+                              ? "bg-emerald-500/85 text-white"
+                              : "bg-black/65 text-white"
+                          }`}
+                        >
+                          {topBadge}
+                        </span>
+                      )}
+                      <div className="pointer-events-none absolute inset-x-3 bottom-5 flex translate-y-1.5 items-center justify-center opacity-0 transition-all duration-200 group-hover:translate-y-0 group-hover:opacity-100">
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-3.5 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] shadow-lg">
+                          <Play className="h-3.5 w-3.5" />
+                          <span>{hoverLabel}</span>
+                        </span>
+                      </div>
+                      <div className="absolute inset-x-0 bottom-0 h-1.5 bg-white/25">
+                        <div
+                          className="h-full bg-[var(--m3-primary)] transition-all"
+                          style={{ width: `${barPct}%` }}
+                        />
+                      </div>
+                    </button>
+
+                    {isSingle && singleUnit && (
+                      <button
+                        type="button"
+                        aria-label="Bind media file"
+                        title="Bind media file"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setBindTarget({
+                            work: { uid: book.uid, title: book.title },
+                            unit: singleUnit,
+                          });
+                        }}
+                        className="absolute right-2.5 top-2.5 flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-md transition hover:bg-black/85 cursor-pointer"
+                      >
+                        <MoreHorizontal className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isSingle && singleUnit) {
+                        if (singleUnit.isBound) {
+                          onOpenReader(book.uid, singleUnit.uid);
+                        } else {
+                          setBindTarget({
+                            work: { uid: book.uid, title: book.title },
+                            unit: singleUnit,
+                          });
+                        }
+                      } else {
+                        setSelectedSeriesUid(book.uid);
+                      }
+                    }}
+                    className="min-w-0 space-y-1 px-0.5 pt-2.5 text-left cursor-pointer"
+                  >
+                    <h3 className="line-clamp-2 text-sm font-semibold leading-snug text-[var(--m3-on-surface)]">
+                      {book.title}
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 font-medium text-[var(--m3-on-surface-variant)]">
+                        {book.subcategory}
+                      </span>
+                      <span className="m3-display-num text-[var(--m3-on-surface-variant)]">
+                        {book.bookmarkSummary}
+                      </span>
+                    </div>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {showImportModal && (
+        <EpubImportModal
+          services={services}
+          existingWorks={importExistingWorks}
+          onImported={() => {
+            void loadBookshelf();
+            onShelfMutated?.();
+          }}
+          onOpenReader={(wUid, uUid) => {
+            setShowImportModal(false);
+            onOpenReader(wUid, uUid);
+          }}
+          onClose={() => setShowImportModal(false)}
+        />
+      )}
+
+      {bindTarget && (
+        <MediaAssetBindModal
+          services={services}
+          work={bindTarget.work}
+          unit={bindTarget.unit}
+          onClose={() => setBindTarget(null)}
+          onUnitUpdated={() => {
+            void loadBookshelf();
+            onShelfMutated?.();
+          }}
+          onOpenReader={(wUid, uUid) => {
+            setBindTarget(null);
+            onOpenReader(wUid, uUid);
+          }}
+        />
+      )}
+    </div>
+  );
+}

@@ -9,6 +9,9 @@ import type {
   AnkiSyncResult,
   AppServices,
   ApplyMetadataImportInput,
+  BookshelfSurface,
+  BookshelfUnit,
+  BookshelfWork,
   BulkSentenceActionRequest,
   BulkSentenceActionResult,
   ComprehensionQueryRequest,
@@ -1046,7 +1049,10 @@ export function createMockServices(): AppServices {
   const normalizeMockLibraryPrefs = (
     raw: Partial<LibraryUiPreferences> | null | undefined,
   ): LibraryUiPreferences => ({
-    viewMode: raw?.viewMode === "list" ? "list" : "grid",
+    viewMode:
+      raw?.viewMode === "poster" || raw?.viewMode === "list"
+        ? raw.viewMode
+        : "grid",
     gridZoom: Math.min(
       150,
       Math.max(75, Math.round(typeof raw?.gridZoom === "number" ? raw.gridZoom : 100)),
@@ -4122,6 +4128,202 @@ export function createMockServices(): AppServices {
       }
       entries.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
       return entries.slice(0, Math.max(1, Math.min(32, limit)));
+    },
+
+    async getReadingBookshelf(): Promise<BookshelfWork[]> {
+      const avExtRe = /\.(mp4|m4v|mkv|webm|avi|mov|mp3|m4a|m4b|flac|ogg|opus|wav|aac)(?:[?#]|$)/i;
+      const mangaExtRe = /\.(cbz|cbr|zip|pdf|mokuro)(?:[?#]|$)/i;
+      const formatUnitLabel = (u: Unit): string => {
+        const prefixMap: Record<Unit["unitKind"], string> = {
+          volume: "Vol.",
+          chapter: "Ch.",
+          episode: "Ep.",
+          route: "Route",
+          part: "Part",
+        };
+        const prefix = prefixMap[u.unitKind];
+        const num = u.numberLabel.trim();
+        if (num) return `${prefix} ${num}`;
+        if (u.title.trim()) return u.title.trim();
+        return prefix;
+      };
+      const formatAssetBadge = (uri: string, surface: BookshelfSurface): string => {
+        const cleaned = uri.split("?")[0].split("#")[0];
+        const extMatch = /\.([a-z0-9]+)$/i.exec(cleaned);
+        const fmt = extMatch
+          ? extMatch[1].toUpperCase()
+          : surface === "manga"
+            ? "MANGA"
+            : "EPUB";
+        const src = uri.startsWith("managed://")
+          ? "Managed"
+          : /^https?:\/\//i.test(uri)
+            ? "Stream"
+            : "In-Place";
+        return `${fmt} · ${src}`;
+      };
+
+      const result: BookshelfWork[] = [];
+      for (const work of works.values()) {
+        if (work.status !== "Active" || work.category !== "Reading") continue;
+        const wUnits = Array.from(units.values())
+          .filter((u) => u.workUid === work.uid)
+          .sort((a, b) => a.sortIndex - b.sortIndex || a.uid.localeCompare(b.uid));
+
+        const acc: Array<{ unit: BookshelfUnit; recency: number; shortLabel: string }> = [];
+        for (const u of wUnits) {
+          const trimmedUri = u.mediaAssetUri?.trim() || null;
+          if (trimmedUri && avExtRe.test(trimmedUri)) {
+            continue;
+          }
+          const isBound = Boolean(trimmedUri);
+          let progress: UnitReaderProgress = {
+            schemaVersion: 1,
+            percentComplete: 0,
+            updatedAt: 0,
+            lastOpenedAt: null,
+          };
+          const trimmedJson = (u.readerProgressJson || "").trim();
+          if (trimmedJson && trimmedJson !== "{}") {
+            try {
+              progress = {
+                ...progress,
+                ...(JSON.parse(trimmedJson) as Partial<UnitReaderProgress>),
+              };
+            } catch {
+              // ignore malformed progress JSON
+            }
+          }
+
+          const surface: BookshelfSurface =
+            (trimmedUri && mangaExtRe.test(trimmedUri)) ||
+            progress.activeSurface === "manga" ||
+            isMangaSubcategory(work.subcategory)
+              ? "manga"
+              : "epub";
+
+          let pct = progress.percentComplete ?? 0;
+          if (pct <= 0) {
+            if (progress.epub?.bookmark) {
+              pct = Math.max(0, Math.min(100, progress.epub.bookmark.progress * 100));
+            } else if (progress.manga && progress.manga.totalPages > 0) {
+              pct = Math.max(
+                0,
+                Math.min(100, (progress.manga.currentPage / progress.manga.totalPages) * 100),
+              );
+            }
+          }
+          const isFinished = u.trackingStatus === "Complete" || pct >= 99.9;
+          const percentComplete = isFinished ? 100 : Math.max(0, Math.min(100, pct));
+
+          let progressLabel: string;
+          if (isFinished) {
+            progressLabel = "Finished";
+          } else if (!isBound && percentComplete <= 0) {
+            progressLabel = "No file";
+          } else if (progress.manga && progress.manga.totalPages > 0 && progress.manga.currentPage > 0) {
+            progressLabel = `p. ${progress.manga.currentPage} / ${progress.manga.totalPages}`;
+          } else if (progress.epub?.bookmark && (percentComplete > 0 || progress.epub.bookmark.chapterIndex > 0)) {
+            progressLabel = `Ch. ${Math.max(0, progress.epub.bookmark.chapterIndex) + 1} · ${Math.round(percentComplete)}%`;
+          } else if (percentComplete > 0) {
+            progressLabel = `${Math.round(percentComplete)}%`;
+          } else {
+            progressLabel = "Unread";
+          }
+
+          const recency = Math.max(progress.lastOpenedAt ?? 0, progress.updatedAt ?? 0);
+          acc.push({
+            unit: {
+              uid: u.uid,
+              workUid: u.workUid,
+              unitKind: u.unitKind,
+              sortIndex: u.sortIndex,
+              numberLabel: u.numberLabel,
+              title: u.title,
+              coverBlobSha256: u.coverBlobSha256,
+              mediaAssetUri: trimmedUri,
+              mediaAssetSha256: u.mediaAssetSha256,
+              surface,
+              assetBadge: trimmedUri ? formatAssetBadge(trimmedUri, surface) : null,
+              percentComplete,
+              progressLabel,
+              lastOpenedAt: progress.lastOpenedAt ?? null,
+              isBound,
+              isFinished,
+            },
+            recency,
+            shortLabel: formatUnitLabel(u),
+          });
+        }
+
+        const bound = acc.filter((item) => item.unit.isBound);
+        if (bound.length === 0) continue;
+
+        const unfinishedBound = bound.filter((item) => !item.unit.isFinished);
+        const candidates = unfinishedBound.length > 0 ? unfinishedBound : bound;
+        candidates.sort((a, b) => {
+          if (b.recency !== a.recency) return b.recency - a.recency;
+          return unfinishedBound.length > 0
+            ? a.unit.sortIndex - b.unit.sortIndex
+            : b.unit.sortIndex - a.unit.sortIndex;
+        });
+        const resume = candidates[0];
+        const allFinished = acc.every((item) => item.unit.isFinished);
+        const overallPercentComplete =
+          acc.length <= 1
+            ? resume.unit.percentComplete
+            : Math.max(
+                0,
+                Math.min(
+                  100,
+                  acc.reduce((sum, item) => sum + item.unit.percentComplete, 0) / acc.length,
+                ),
+              );
+
+        let bookmarkSummary: string;
+        if (allFinished) {
+          bookmarkSummary = "Finished";
+        } else if (acc.length <= 1) {
+          bookmarkSummary =
+            resume.unit.percentComplete > 0 || resume.unit.progressLabel.startsWith("p. ")
+              ? resume.unit.progressLabel
+              : "Unread";
+        } else if (resume.unit.progressLabel === "Unread") {
+          bookmarkSummary = `${resume.shortLabel} · Unread`;
+        } else if (resume.unit.progressLabel === "Finished") {
+          bookmarkSummary = `${resume.shortLabel} · Finished`;
+        } else if (resume.unit.progressLabel.startsWith("p. ")) {
+          bookmarkSummary = `${resume.shortLabel} · ${resume.unit.progressLabel}`;
+        } else {
+          bookmarkSummary = `${resume.shortLabel} · ${Math.round(resume.unit.percentComplete)}%`;
+        }
+
+        result.push({
+          uid: work.uid,
+          title: work.title,
+          variant: work.variant,
+          subcategory: work.subcategory,
+          description: work.description,
+          coverBlobSha256: work.coverBlobSha256,
+          updatedAt: work.updatedAt,
+          lastReadAt: bound.reduce((max, item) => Math.max(max, item.recency), 0),
+          resumeUnitUid: resume.unit.uid,
+          resumeUnitLabel: resume.shortLabel,
+          overallPercentComplete,
+          bookmarkSummary,
+          isFinished: allFinished,
+          boundUnitCount: bound.length,
+          units: acc.map((item) => item.unit),
+        });
+      }
+
+      result.sort(
+        (a, b) =>
+          b.lastReadAt - a.lastReadAt ||
+          b.updatedAt - a.updatedAt ||
+          a.title.localeCompare(b.title),
+      );
+      return result;
     },
 
     resolveUnitMediaStreamUrl(

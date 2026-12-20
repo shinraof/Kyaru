@@ -259,7 +259,7 @@ export type LibraryVirtualRow =
 
 export function buildVirtualLibraryRows(
   works: WorkSummary[],
-  viewMode: "grid" | "list",
+  viewMode: "poster" | "grid" | "list",
   gridColumns: number,
   groupByCategory: boolean,
 ): LibraryVirtualRow[] {

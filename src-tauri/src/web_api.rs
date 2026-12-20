@@ -378,6 +378,7 @@ pub fn build_router_with_services(
                 post(force_publish_local_handler),
             )
             .route("/api/v1/reader/continue", get(list_continue_immersion_handler))
+            .route("/api/v1/bookshelf", get(get_reading_bookshelf_handler))
             .route(
                 "/api/v1/works/{uid}/media/relink-folder",
                 post(relink_work_media_folder_handler),
@@ -2037,6 +2038,19 @@ async fn list_continue_immersion_handler(
         }
     }
     Ok(Json(entries))
+}
+
+async fn get_reading_bookshelf_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut works = state
+        .db
+        .read(media_assets::list_reading_bookshelf)
+        .await?;
+    if state.allow_lan {
+        media_assets::sanitize_bookshelf_for_lan(&mut works);
+    }
+    Ok(Json(works))
 }
 
 #[derive(Deserialize)]

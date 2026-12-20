@@ -525,7 +525,7 @@ impl Default for LibraryUiPreferences {
 impl LibraryUiPreferences {
     pub fn normalized(&self) -> Self {
         let view_mode = match self.view_mode.as_str() {
-            "grid" | "list" => self.view_mode.clone(),
+            "poster" | "grid" | "list" => self.view_mode.clone(),
             _ => default_library_view_mode(),
         };
         Self {

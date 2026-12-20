@@ -3,19 +3,17 @@ import {
   BarChart3,
   BookOpen,
   Moon,
-  Plus,
   Radio,
   Settings,
   Sun,
 } from "lucide-react";
+import { BookshelfView } from "./bookshelf/BookshelfView";
 import { KyaruLogo } from "./components/KyaruLogo";
 import { LogoStudioModal } from "./components/LogoStudioModal";
 import { formatDuration } from "./dashboard/formatters";
-import { QuickLogModal } from "./dashboard/QuickLogModal";
 import { StatsView, type StatsTabId } from "./dashboard/StatsView";
-import { LibraryView } from "./library/LibraryView";
 import { initServices } from "./services";
-import type { AppServices, LiveStatsSnapshot, WorkSummary } from "./services/types";
+import type { AppServices, LiveStatsSnapshot } from "./services/types";
 import { ReaderShell } from "./reader/ReaderShell";
 import { TelemetrySettingsModal } from "./settings/TelemetrySettingsModal";
 import { ThemeProvider, useTheme } from "./theme/ThemeContext";
@@ -29,7 +27,7 @@ const TABS: Array<{
   windowLabel: string;
   icon: typeof BookOpen;
 }> = [
-  { id: "collection", label: "Collection", shortLabel: "Library", windowLabel: "Collection", icon: BookOpen },
+  { id: "collection", label: "Bookshelf", shortLabel: "Library", windowLabel: "Bookshelf", icon: BookOpen },
   { id: "dashboard", label: "Stats", shortLabel: "Stats", windowLabel: "Stats", icon: BarChart3 },
 ];
 
@@ -47,9 +45,7 @@ function AppShell({ services }: { services: AppServices }) {
   const [activeTab, setActiveTab] = useState<AppTab>("collection");
   const [statsSubTab, setStatsSubTab] = useState<StatsTabId>("overview");
   const [showSettings, setShowSettings] = useState(false);
-  const [showQuickLog, setShowQuickLog] = useState(false);
   const [showLogoStudio, setShowLogoStudio] = useState(false);
-  const [quickLogWorks, setQuickLogWorks] = useState<WorkSummary[]>([]);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [externalOpenWorkUid, setExternalOpenWorkUid] = useState<string | null>(null);
   const [liveStats, setLiveStats] = useState<LiveStatsSnapshot | null>(null);
@@ -67,10 +63,8 @@ function AppShell({ services }: { services: AppServices }) {
 
   useEffect(() => {
     const tab = TABS.find((t) => t.id === activeTab);
-    if (tab && activeTab !== "collection") {
+    if (tab) {
       handleWindowTitle(tab.windowLabel);
-    } else if (activeTab === "collection") {
-      handleWindowTitle("Collection");
     }
   }, [activeTab, handleWindowTitle]);
 
@@ -113,22 +107,13 @@ function AppShell({ services }: { services: AppServices }) {
     };
   }, [services]);
 
-  const openGlobalQuickLog = async () => {
-    try {
-      const snap = await services.getLibrarySnapshot({ includeArchived: false });
-      setQuickLogWorks(snap.works);
-    } catch {
-      setQuickLogWorks([]);
-    }
-    setShowQuickLog(true);
-  };
-
   const hasActiveSession = Boolean(liveStats?.activeSessionUid && liveStats?.activeWorkUid);
 
   const handleJumpToActiveWork = () => {
     if (!liveStats?.activeWorkUid) return;
     setExternalOpenWorkUid(liveStats.activeWorkUid);
-    setActiveTab("collection");
+    setStatsSubTab("media");
+    setActiveTab("dashboard");
   };
 
   if (activeReaderTarget) {
@@ -146,11 +131,9 @@ function AppShell({ services }: { services: AppServices }) {
           }
           onClose={() => {
             setActiveReaderTarget(null);
-            setExternalOpenWorkUid(null);
-            setStatsSubTab("overview");
-            setActiveTab("dashboard");
+            setActiveTab("collection");
             setRefreshNonce((n) => n + 1);
-            handleWindowTitle("Stats");
+            handleWindowTitle("Bookshelf");
           }}
         />
       </div>
@@ -159,9 +142,9 @@ function AppShell({ services }: { services: AppServices }) {
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[var(--m3-surface-dim)] text-[var(--m3-on-surface)] md:flex-row">
-      {/* Desktop Left M3 Navigation Rail */}
-      <aside className="hidden w-[92px] shrink-0 flex-col items-center justify-between bg-[var(--m3-surface-lowest)] py-5 md:flex">
-        <div className="flex flex-col items-center gap-5">
+      {/* Desktop Left M3 Navigation Rail (zero global + Log FAB) */}
+      <aside className="hidden w-[90px] shrink-0 flex-col items-center justify-between bg-[var(--m3-surface-lowest)] py-5 md:flex">
+        <div className="flex flex-col items-center gap-6">
           {/* Brand Crest */}
           <button
             type="button"
@@ -177,19 +160,8 @@ function AppShell({ services }: { services: AppServices }) {
             </span>
           </button>
 
-          {/* Primary FAB */}
-          <button
-            type="button"
-            onClick={() => void openGlobalQuickLog()}
-            title="Log Immersion Session"
-            className="m3-fab flex h-14 w-14 flex-col items-center justify-center gap-0.5 cursor-pointer"
-          >
-            <Plus className="h-5 w-5" />
-            <span className="text-[10px] font-semibold">Log</span>
-          </button>
-
           {/* Navigation Items */}
-          <nav className="mt-1 flex flex-col items-center gap-3" aria-label="Primary navigation">
+          <nav className="flex flex-col items-center gap-3.5" aria-label="Primary navigation">
             {TABS.map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
@@ -199,7 +171,7 @@ function AppShell({ services }: { services: AppServices }) {
                   type="button"
                   data-active={isActive}
                   onClick={() => {
-                    if (tab.id !== "collection") {
+                    if (tab.id !== "dashboard") {
                       setExternalOpenWorkUid(null);
                     }
                     setActiveTab(tab.id);
@@ -230,9 +202,9 @@ function AppShell({ services }: { services: AppServices }) {
           </nav>
         </div>
 
-        {/* Bottom Rail Controls */}
+        {/* Bottom Rail Controls (live session pulse shown ONLY on Stats) */}
         <div className="flex flex-col items-center gap-2.5">
-          {hasActiveSession && liveStats && (
+          {hasActiveSession && liveStats && activeTab === "dashboard" && (
             <button
               type="button"
               onClick={handleJumpToActiveWork}
@@ -267,36 +239,16 @@ function AppShell({ services }: { services: AppServices }) {
 
       {/* Main Content Stage */}
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Live Active Session Pulse Capsule (Desktop Top-Right) */}
-        {hasActiveSession && liveStats && (
-          <div className="pointer-events-none fixed right-6 top-4 z-30 hidden md:flex">
-            <button
-              type="button"
-              onClick={handleJumpToActiveWork}
-              className="pointer-events-auto flex items-center gap-2.5 rounded-full bg-[var(--m3-surface-high)] px-4 py-2 text-xs shadow-lg transition hover:bg-[var(--m3-surface-highest)] cursor-pointer"
-            >
-              <span className="h-2 w-2 rounded-full bg-[var(--m3-tertiary)] animate-pulse" />
-              <span className="max-w-[180px] truncate font-semibold text-[var(--m3-on-surface)]">
-                {liveStats.activeWorkTitle ?? "Active Session"}
-              </span>
-              <span className="m3-display-num text-[var(--m3-tertiary)]">
-                {formatDuration(liveStats.activeReadingSeconds)}
-              </span>
-            </button>
-          </div>
-        )}
-
         <main className="min-h-0 flex-1 overflow-y-auto pb-24 md:pb-0">
           {activeTab === "collection" && (
-            <LibraryView
+            <BookshelfView
               services={services}
-              onTitleChange={handleWindowTitle}
-              externalOpenWorkUid={externalOpenWorkUid}
-              onExternalWorkHandled={() => setExternalOpenWorkUid(null)}
               refreshNonce={refreshNonce}
+              onTitleChange={handleWindowTitle}
               onOpenReader={(workUid, unitUid) =>
                 setActiveReaderTarget({ workUid, unitUid })
               }
+              onShelfMutated={() => setRefreshNonce((n) => n + 1)}
             />
           )}
           {activeTab === "dashboard" && (
@@ -305,11 +257,16 @@ function AppShell({ services }: { services: AppServices }) {
               refreshNonce={refreshNonce}
               activeSubTab={statsSubTab}
               onSubTabChange={setStatsSubTab}
+              liveStats={liveStats}
+              onJumpToActiveWork={handleJumpToActiveWork}
+              onTitleChange={handleWindowTitle}
+              externalOpenWorkUid={externalOpenWorkUid}
+              onExternalWorkHandled={() => setExternalOpenWorkUid(null)}
             />
           )}
         </main>
 
-        {/* Mobile / Narrow Split Floating Bottom Capsule Navigation */}
+        {/* Mobile / Narrow Floating Bottom Capsule Navigation (zero global + Log FAB) */}
         <div className="pointer-events-none fixed inset-x-0 bottom-3 z-30 flex items-center justify-center px-3 md:hidden">
           <div className="pointer-events-auto flex items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)]/95 px-2.5 py-1.5 shadow-xl backdrop-blur-md">
             <button
@@ -339,14 +296,6 @@ function AppShell({ services }: { services: AppServices }) {
                 </button>
               );
             })}
-            <button
-              type="button"
-              onClick={() => void openGlobalQuickLog()}
-              title="Log Session"
-              className="m3-fab flex h-9 w-9 items-center justify-center cursor-pointer"
-            >
-              <Plus className="h-4 w-4" />
-            </button>
             <button
               type="button"
               onClick={toggleMode}
@@ -379,17 +328,6 @@ function AppShell({ services }: { services: AppServices }) {
         />
       )}
 
-      {showQuickLog && (
-        <QuickLogModal
-          services={services}
-          works={quickLogWorks}
-          onLogged={() => {
-            setShowQuickLog(false);
-            setRefreshNonce((n) => n + 1);
-          }}
-          onClose={() => setShowQuickLog(false)}
-        />
-      )}
       {showLogoStudio && (
         <LogoStudioModal onClose={() => setShowLogoStudio(false)} />
       )}

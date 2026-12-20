@@ -921,6 +921,13 @@ pub async fn list_continue_immersion_cmd(
 }
 
 #[tauri::command]
+pub async fn get_reading_bookshelf_cmd(
+    db: State<'_, DbHandle>,
+) -> Result<Vec<crate::media_assets::BookshelfWork>, DbError> {
+    db.read(crate::media_assets::list_reading_bookshelf).await
+}
+
+#[tauri::command]
 pub async fn ingest_reading_events_cmd(
     telemetry: State<'_, TelemetryRuntime>,
     events: Vec<crate::telemetry::runtime::ReadingEventInput>,

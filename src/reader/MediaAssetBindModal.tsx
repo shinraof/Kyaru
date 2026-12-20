@@ -19,10 +19,16 @@ import type {
 
 export interface MediaAssetBindModalProps {
   services: AppServices;
-  work: Work;
-  unit: Unit;
+  work: Pick<Work, "uid" | "title">;
+  unit: Pick<
+    Unit,
+    "uid" | "unitKind" | "numberLabel" | "title" | "mediaAssetUri" | "mediaAssetSha256"
+  >;
   onClose: () => void;
-  onUnitUpdated: (unit: Unit, info?: MediaAssetInfo) => void;
+  onUnitUpdated: (
+    unit: Pick<Unit, "uid" | "mediaAssetUri" | "mediaAssetSha256">,
+    info?: MediaAssetInfo,
+  ) => void;
   onOpenReader?: (workUid: string, unitUid: string) => void;
 }
 
@@ -127,13 +133,14 @@ export function MediaAssetBindModal({
 
   const applyUpdatedInfo = (nextInfo: MediaAssetInfo) => {
     setInfo(nextInfo);
-    const updatedUnit: Unit = {
-      ...unit,
-      mediaAssetUri: nextInfo.mediaAssetUri,
-      mediaAssetSha256: nextInfo.mediaAssetSha256,
-      updatedAt: Date.now(),
-    };
-    onUnitUpdated(updatedUnit, nextInfo);
+    onUnitUpdated(
+      {
+        uid: unit.uid,
+        mediaAssetUri: nextInfo.mediaAssetUri,
+        mediaAssetSha256: nextInfo.mediaAssetSha256,
+      },
+      nextInfo,
+    );
   };
 
   useEffect(() => {
@@ -340,10 +347,7 @@ export function MediaAssetBindModal({
                     <span className="font-semibold text-[var(--m3-on-surface)]">
                       {epubManifest.title}
                     </span>
-                    <span>
-                      {epubManifest.totalChars.toLocaleString()} chars ·{" "}
-                      {epubManifest.spine.length} ch
-                    </span>
+                    <span>{epubManifest.spine.length} chapters</span>
                   </div>
                 </div>
               )}

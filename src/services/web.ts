@@ -1,6 +1,7 @@
 import type {
   AppServices,
   ApplyMetadataImportInput,
+  BookshelfWork,
   BreakEventInput,
   ContinueImmersionEntry,
   CreateTagInput,
@@ -525,6 +526,9 @@ export function createWebServices(baseUrl = ""): AppServices {
     listContinueImmersion(limit?: number): Promise<ContinueImmersionEntry[]> {
       const qs = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
       return requestJson<ContinueImmersionEntry[]>(api(`/reader/continue${qs}`));
+    },
+    getReadingBookshelf(): Promise<BookshelfWork[]> {
+      return requestJson<BookshelfWork[]>(api("/bookshelf"));
     },
     resolveUnitMediaStreamUrl(
       unitUid: string,
