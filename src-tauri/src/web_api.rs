@@ -4052,46 +4052,35 @@ mod tests {
             "localFolderPath": folder.path().to_string_lossy().to_string(),
         })
         .to_string();
-        let webdav_payload = serde_json::json!({
-            "enabled": true,
-            "transportKind": "webdav",
-            "profileId": "default",
-            "endpointUrl": "https://dav.example.com/kyaru",
-            "username": "user",
-        })
-        .to_string();
+        let put_resp = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/sync/config")
+                    .header("host", "192.168.1.50:48721")
+                    .header("content-type", "application/json")
+                    .body(Body::from(local_payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::FORBIDDEN);
 
-        for body in [&local_payload, &webdav_payload] {
-            let put_resp = lan_app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("PUT")
-                        .uri("/api/v1/sync/config")
-                        .header("host", "192.168.1.50:48721")
-                        .header("content-type", "application/json")
-                        .body(Body::from(body.clone()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(put_resp.status(), StatusCode::FORBIDDEN);
-
-            let test_resp = lan_app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/v1/sync/test")
-                        .header("host", "192.168.1.50:48721")
-                        .header("content-type", "application/json")
-                        .body(Body::from(body.clone()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(test_resp.status(), StatusCode::FORBIDDEN);
-        }
+        let test_resp = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync/test")
+                    .header("host", "192.168.1.50:48721")
+                    .header("content-type", "application/json")
+                    .body(Body::from(local_payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(test_resp.status(), StatusCode::FORBIDDEN);
 
         let backup_import_resp = lan_app
             .clone()

@@ -3698,16 +3698,6 @@ export function createMockServices(): AppServices {
         transportKind: config.transportKind,
         profileId: config.profileId.trim() || "default",
         localFolderPath: config.localFolderPath.trim(),
-        endpointUrl: config.endpointUrl.trim(),
-        bucket: config.bucket.trim(),
-        region: config.region.trim() || "auto",
-        prefix: config.prefix.trim(),
-        username: config.username.trim(),
-        hasSecret:
-          config.secret !== undefined && config.secret !== null
-            ? config.secret.length > 0
-            : mockSyncConfig.hasSecret,
-        forcePathStyle: config.forcePathStyle,
         autoSyncIntervalMinutes: config.autoSyncIntervalMinutes,
       };
       if (config.profileId.trim() === "conflict-demo" && mockSyncConflicts.length === 0) {
@@ -3740,12 +3730,6 @@ export function createMockServices(): AppServices {
       }
       if (target.transportKind === "local_folder" && !target.localFolderPath.trim()) {
         throw new Error("Local folder path is required");
-      }
-      if (
-        (target.transportKind === "webdav" || target.transportKind === "s3") &&
-        !target.endpointUrl.trim()
-      ) {
-        throw new Error("Remote endpoint URL is required");
       }
       return {
         ok: true,
@@ -5507,13 +5491,6 @@ let mockSyncConfig: import("./types").SyncConfig = {
   transportKind: "disabled",
   profileId: "default",
   localFolderPath: "",
-  endpointUrl: "",
-  bucket: "",
-  region: "auto",
-  prefix: "",
-  username: "",
-  hasSecret: false,
-  forcePathStyle: false,
   autoSyncIntervalMinutes: 0,
 };
 let mockRemoteGeneration: number | null = null;

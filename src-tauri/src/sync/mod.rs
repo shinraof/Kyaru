@@ -1,6 +1,5 @@
 pub mod local_folder;
 pub mod merge;
-pub mod object_storage;
 pub mod orchestrator;
 pub mod snapshot;
 pub mod transport;

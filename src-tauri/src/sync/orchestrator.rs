@@ -21,7 +21,6 @@ use super::merge::{
     apply_conflict_resolutions, remap_event_payload, three_way_merge, EntityUidRemap, MergeOutcome,
     SyncConflict, SyncConflictResolution,
 };
-use super::object_storage::{ObjectStorageConfig, ObjectStorageMode, ObjectStorageTransport};
 use super::snapshot::{
     build_incremental_event_chunks, capture_aggregate_snapshot_conn, compress_json_gzip,
     decompress_json_gzip, load_local_events_conn, materialize_snapshot_to_db_conn,
@@ -30,7 +29,6 @@ use super::snapshot::{
 use super::transport::{RemoteFileMeta, SyncError, SyncTransport};
 
 const SETTINGS_SYNC_CONFIG: &str = "__sync_config";
-const SETTINGS_SYNC_SECRET: &str = "__sync_secret";
 const SETTINGS_SYNC_COMMIT_MARKER: &str = "__sync_apply_commit_marker";
 const MAX_CAS_RETRIES: usize = 3;
 
@@ -40,8 +38,6 @@ pub enum SyncTransportKind {
     #[default]
     Disabled,
     LocalFolder,
-    Webdav,
-    S3,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,27 +52,11 @@ struct StoredSyncConfig {
     #[serde(default)]
     pub local_folder_path: String,
     #[serde(default)]
-    pub endpoint_url: String,
-    #[serde(default)]
-    pub bucket: String,
-    #[serde(default = "default_region")]
-    pub region: String,
-    #[serde(default)]
-    pub prefix: String,
-    #[serde(default)]
-    pub username: String,
-    #[serde(default)]
-    pub force_path_style: bool,
-    #[serde(default)]
     pub auto_sync_interval_minutes: u32,
 }
 
 fn default_profile_id() -> String {
     "default".to_string()
-}
-
-fn default_region() -> String {
-    "auto".to_string()
 }
 
 impl Default for StoredSyncConfig {
@@ -86,12 +66,6 @@ impl Default for StoredSyncConfig {
             transport_kind: SyncTransportKind::Disabled,
             profile_id: default_profile_id(),
             local_folder_path: String::new(),
-            endpoint_url: String::new(),
-            bucket: String::new(),
-            region: default_region(),
-            prefix: String::new(),
-            username: String::new(),
-            force_path_style: false,
             auto_sync_interval_minutes: 0,
         }
     }
@@ -104,13 +78,6 @@ pub struct SyncConfig {
     pub transport_kind: SyncTransportKind,
     pub profile_id: String,
     pub local_folder_path: String,
-    pub endpoint_url: String,
-    pub bucket: String,
-    pub region: String,
-    pub prefix: String,
-    pub username: String,
-    pub has_secret: bool,
-    pub force_path_style: bool,
     pub auto_sync_interval_minutes: u32,
 }
 
@@ -123,20 +90,6 @@ pub struct SyncConfigUpdate {
     pub profile_id: String,
     #[serde(default)]
     pub local_folder_path: String,
-    #[serde(default)]
-    pub endpoint_url: String,
-    #[serde(default)]
-    pub bucket: String,
-    #[serde(default = "default_region")]
-    pub region: String,
-    #[serde(default)]
-    pub prefix: String,
-    #[serde(default)]
-    pub username: String,
-    #[serde(default)]
-    pub secret: Option<String>,
-    #[serde(default)]
-    pub force_path_style: bool,
     #[serde(default)]
     pub auto_sync_interval_minutes: u32,
 }
@@ -287,27 +240,16 @@ fn validate_profile_id(raw: &str) -> Result<String, SyncError> {
 
 fn normalize_stored_config(update: &SyncConfigUpdate) -> Result<StoredSyncConfig, SyncError> {
     let profile_id = validate_profile_id(&update.profile_id)?;
-    let region = if update.region.trim().is_empty() {
-        "auto".to_string()
-    } else {
-        update.region.trim().to_string()
-    };
     Ok(StoredSyncConfig {
         enabled: update.enabled,
         transport_kind: update.transport_kind,
         profile_id,
         local_folder_path: update.local_folder_path.trim().to_string(),
-        endpoint_url: update.endpoint_url.trim().to_string(),
-        bucket: update.bucket.trim().to_string(),
-        region,
-        prefix: update.prefix.trim().to_string(),
-        username: update.username.trim().to_string(),
-        force_path_style: update.force_path_style,
         auto_sync_interval_minutes: update.auto_sync_interval_minutes,
     })
 }
 
-fn build_transport(cfg: &StoredSyncConfig, secret: &str) -> Result<Box<dyn SyncTransport>, SyncError> {
+fn build_transport(cfg: &StoredSyncConfig) -> Result<Box<dyn SyncTransport>, SyncError> {
     match cfg.transport_kind {
         SyncTransportKind::Disabled => Err(SyncError::Validation(
             "Multi-device sync transport is currently disabled".into(),
@@ -315,34 +257,6 @@ fn build_transport(cfg: &StoredSyncConfig, secret: &str) -> Result<Box<dyn SyncT
         SyncTransportKind::LocalFolder => {
             Ok(Box::new(LocalFolderTransport::new(&cfg.local_folder_path)?))
         }
-        SyncTransportKind::Webdav => Ok(Box::new(ObjectStorageTransport::new(
-            ObjectStorageConfig {
-                mode: ObjectStorageMode::WebDav,
-                endpoint_url: cfg.endpoint_url.clone(),
-                bucket: String::new(),
-                region: String::new(),
-                prefix: cfg.prefix.clone(),
-                username: cfg.username.clone(),
-                secret: secret.to_string(),
-                force_path_style: false,
-            },
-        )?)),
-        SyncTransportKind::S3 => Ok(Box::new(ObjectStorageTransport::new(
-            ObjectStorageConfig {
-                mode: ObjectStorageMode::S3,
-                endpoint_url: cfg.endpoint_url.clone(),
-                bucket: cfg.bucket.clone(),
-                region: if cfg.region.trim().is_empty() {
-                    "us-east-1".to_string()
-                } else {
-                    cfg.region.clone()
-                },
-                prefix: cfg.prefix.clone(),
-                username: cfg.username.clone(),
-                secret: secret.to_string(),
-                force_path_style: cfg.force_path_style,
-            },
-        )?)),
     }
 }
 
@@ -551,7 +465,7 @@ impl SyncController {
         }
     }
 
-    async fn load_config_and_secret(&self) -> Result<(StoredSyncConfig, String, String), SyncError> {
+    async fn load_config(&self) -> Result<(StoredSyncConfig, String), SyncError> {
         self.db
             .read(|conn| {
                 let raw_cfg: Option<String> = conn
@@ -564,13 +478,6 @@ impl SyncController {
                 let cfg = raw_cfg
                     .and_then(|s| serde_json::from_str::<StoredSyncConfig>(&s).ok())
                     .unwrap_or_default();
-                let secret: String = conn
-                    .query_row(
-                        "SELECT value FROM settings WHERE key = ?1",
-                        params![SETTINGS_SYNC_SECRET],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_default();
                 let device_id: String = conn
                     .query_row(
                         "SELECT value FROM settings WHERE key = 'device_id'",
@@ -578,14 +485,14 @@ impl SyncController {
                         |r| r.get(0),
                     )
                     .unwrap_or_else(|_| "local".to_string());
-                Ok((cfg, secret, device_id))
+                Ok((cfg, device_id))
             })
             .await
             .map_err(SyncError::from)
     }
 
     async fn compute_status(&self) -> Result<SyncStatus, SyncError> {
-        let (cfg, secret, _) = self.load_config_and_secret().await?;
+        let (cfg, _) = self.load_config().await?;
         let meta = self.read_runtime_meta();
         let pending = self.load_pending_state()?;
         let dirty = self.db.is_sync_dirty();
@@ -611,13 +518,6 @@ impl SyncController {
                 transport_kind: cfg.transport_kind,
                 profile_id: cfg.profile_id,
                 local_folder_path: cfg.local_folder_path,
-                endpoint_url: cfg.endpoint_url,
-                bucket: cfg.bucket,
-                region: cfg.region,
-                prefix: cfg.prefix,
-                username: cfg.username,
-                has_secret: !secret.is_empty(),
-                force_path_style: cfg.force_path_style,
                 auto_sync_interval_minutes: cfg.auto_sync_interval_minutes,
             },
             state,
@@ -637,30 +537,17 @@ impl SyncController {
     pub async fn update_config(&self, update: SyncConfigUpdate) -> Result<SyncStatus, SyncError> {
         let _guard = self.coord.lock.lock().await;
         let normalized = normalize_stored_config(&update)?;
-        if normalized.enabled && normalized.transport_kind == SyncTransportKind::LocalFolder {
-            if normalized.local_folder_path.is_empty() {
-                return Err(SyncError::Validation(
-                    "Local folder path is required for folder sync".into(),
-                ));
-            }
-        } else if normalized.enabled
-            && matches!(
-                normalized.transport_kind,
-                SyncTransportKind::Webdav | SyncTransportKind::S3
-            )
+        if normalized.enabled
+            && normalized.transport_kind == SyncTransportKind::LocalFolder
+            && normalized.local_folder_path.is_empty()
         {
-            // Validate endpoint/bucket upfront
-            let (_, existing_secret, _) = self.load_config_and_secret().await?;
-            let effective_secret = match update.secret.as_deref() {
-                Some(s) => s,
-                None => existing_secret.as_str(),
-            };
-            let _ = build_transport(&normalized, effective_secret)?;
+            return Err(SyncError::Validation(
+                "Local folder path is required for folder sync".into(),
+            ));
         }
 
         let cfg_json = serde_json::to_string(&normalized)
             .map_err(|e| SyncError::Validation(format!("Serialize config failed: {e}")))?;
-        let new_secret = update.secret;
 
         self.db
             .write_internal(DbPriority::High, move |conn| {
@@ -682,24 +569,6 @@ impl SyncController {
                        updated_by_device_id = excluded.updated_by_device_id",
                     params![SETTINGS_SYNC_CONFIG, cfg_json, now, device_id],
                 )?;
-                if let Some(sec) = new_secret {
-                    if sec.is_empty() {
-                        tx.execute(
-                            "DELETE FROM settings WHERE key = ?1",
-                            params![SETTINGS_SYNC_SECRET],
-                        )?;
-                    } else {
-                        tx.execute(
-                            "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
-                             VALUES (?1, ?2, ?3, ?4)
-                             ON CONFLICT(key) DO UPDATE SET
-                               value = excluded.value,
-                               updated_at = excluded.updated_at,
-                               updated_by_device_id = excluded.updated_by_device_id",
-                            params![SETTINGS_SYNC_SECRET, sec, now, device_id],
-                        )?;
-                    }
-                }
                 tx.commit()?;
                 Ok(())
             })
@@ -723,16 +592,14 @@ impl SyncController {
         &self,
         draft: Option<SyncConfigUpdate>,
     ) -> Result<SyncConnectionTestResult, SyncError> {
-        let (stored_cfg, stored_secret, _) = self.load_config_and_secret().await?;
-        let (cfg, secret) = if let Some(upd) = draft {
-            let norm = normalize_stored_config(&upd)?;
-            let sec = upd.secret.unwrap_or(stored_secret);
-            (norm, sec)
+        let (stored_cfg, _) = self.load_config().await?;
+        let cfg = if let Some(upd) = draft {
+            normalize_stored_config(&upd)?
         } else {
-            (stored_cfg, stored_secret)
+            stored_cfg
         };
 
-        let transport = build_transport(&cfg, &secret)?;
+        let transport = build_transport(&cfg)?;
         let files: Vec<RemoteFileMeta> = transport.list_files("kyaru-").await?;
         let m_key = manifest_key(&cfg.profile_id);
         let manifest_opt = transport.get_bytes(&m_key).await?;
@@ -888,11 +755,11 @@ impl SyncController {
             }
         }
 
-        let (cfg, secret, device_id) = self.load_config_and_secret().await?;
+        let (cfg, device_id) = self.load_config().await?;
         if !cfg.enabled || cfg.transport_kind == SyncTransportKind::Disabled {
             return Err(SyncError::Validation("Sync is disabled".into()));
         }
-        let transport = build_transport(&cfg, &secret)?;
+        let transport = build_transport(&cfg)?;
 
         for attempt in 0..MAX_CAS_RETRIES {
             let dirty = self.db.is_sync_dirty();
@@ -1076,11 +943,11 @@ impl SyncController {
         &self,
         mut pending: PendingSyncState,
     ) -> Result<SyncRunResult, SyncError> {
-        let (cfg, secret, device_id) = self.load_config_and_secret().await?;
+        let (cfg, device_id) = self.load_config().await?;
         if !cfg.enabled || cfg.transport_kind == SyncTransportKind::Disabled {
             return Err(SyncError::Validation("Sync is disabled".into()));
         }
-        let transport = build_transport(&cfg, &secret)?;
+        let transport = build_transport(&cfg)?;
 
         for attempt in 0..MAX_CAS_RETRIES {
             let captured_gen = self.db.write_generation();
@@ -1271,8 +1138,8 @@ impl SyncController {
 
     pub async fn replace_local_from_remote(&self) -> Result<SyncRunResult, SyncError> {
         let _guard = self.coord.lock.lock().await;
-        let (cfg, secret, device_id) = self.load_config_and_secret().await?;
-        let transport = build_transport(&cfg, &secret)?;
+        let (cfg, device_id) = self.load_config().await?;
+        let transport = build_transport(&cfg)?;
 
         let (remote_manifest, _remote_etag, remote_snapshot) =
             self.fetch_remote_state(&*transport, &cfg.profile_id).await?;
@@ -1377,8 +1244,8 @@ impl SyncController {
 
     pub async fn force_publish_local(&self) -> Result<SyncRunResult, SyncError> {
         let _guard = self.coord.lock.lock().await;
-        let (cfg, secret, device_id) = self.load_config_and_secret().await?;
-        let transport = build_transport(&cfg, &secret)?;
+        let (cfg, device_id) = self.load_config().await?;
+        let transport = build_transport(&cfg)?;
 
         // Always create an atomic emergency ZIP backup before force-overwriting remote state.
         let _backup_file = create_emergency_zip_backup(
@@ -1985,7 +1852,7 @@ impl SyncController {
         now_ms: i64,
         last_attempt_ms: &mut i64,
     ) -> Result<bool, SyncError> {
-        let (cfg, _, _) = self.load_config_and_secret().await?;
+        let (cfg, _) = self.load_config().await?;
         if !cfg.enabled
             || cfg.transport_kind == SyncTransportKind::Disabled
             || cfg.auto_sync_interval_minutes == 0
@@ -2034,8 +1901,8 @@ impl SyncController {
                 if let Err(err) = ctrl.run_auto_sync_tick(now_ms, &mut last_attempt_ms).await {
                     eprintln!("[kyaru-sync] auto-sync tick failed: {err}");
                 }
-                let wait_dur = match ctrl.load_config_and_secret().await {
-                    Ok((cfg, _, _))
+                let wait_dur = match ctrl.load_config().await {
+                    Ok((cfg, _))
                         if cfg.enabled
                             && cfg.transport_kind != SyncTransportKind::Disabled
                             && cfg.auto_sync_interval_minutes > 0 =>
@@ -2166,13 +2033,6 @@ mod tests {
                 transport_kind: SyncTransportKind::LocalFolder,
                 profile_id: "default".into(),
                 local_folder_path: sync_folder.to_string_lossy().to_string(),
-                endpoint_url: String::new(),
-                bucket: String::new(),
-                region: "auto".into(),
-                prefix: String::new(),
-                username: String::new(),
-                secret: None,
-                force_path_style: false,
                 auto_sync_interval_minutes: 0,
             })
             .await
@@ -2725,13 +2585,6 @@ mod tests {
                     transport_kind: SyncTransportKind::LocalFolder,
                     profile_id: "default".into(),
                     local_folder_path: sync_dir.path().to_string_lossy().to_string(),
-                    endpoint_url: String::new(),
-                    bucket: String::new(),
-                    region: "auto".into(),
-                    prefix: String::new(),
-                    username: String::new(),
-                    secret: None,
-                    force_path_style: false,
                     auto_sync_interval_minutes: 0,
                 })
                 .await
@@ -2740,8 +2593,8 @@ mod tests {
 
             let base_stored = ctrl_b.load_base_snapshot("default").unwrap();
             let rem_manifest = {
-                let (cfg, secret, _) = ctrl_b.load_config_and_secret().await.unwrap();
-                let tr = build_transport(&cfg, &secret).unwrap();
+                let (cfg, _) = ctrl_b.load_config().await.unwrap();
+                let tr = build_transport(&cfg).unwrap();
                 let (m, _, _) = ctrl_b.fetch_remote_state(&*tr, "default").await.unwrap();
                 m
             };
@@ -2888,13 +2741,6 @@ mod tests {
                 transport_kind: SyncTransportKind::LocalFolder,
                 profile_id: "default".into(),
                 local_folder_path: sync_dir.path().to_string_lossy().to_string(),
-                endpoint_url: String::new(),
-                bucket: String::new(),
-                region: "auto".into(),
-                prefix: String::new(),
-                username: String::new(),
-                secret: None,
-                force_path_style: false,
                 auto_sync_interval_minutes: 5,
             })
             .await
@@ -3057,5 +2903,63 @@ mod tests {
             .unwrap();
         assert_eq!(b_uri_after.as_deref(), Some("/home/bob/library/vol1.epub"));
         assert_eq!(b_prog_after, "{\"cfi\":\"epubcfi(/6/8)\",\"pct\":0.75}");
+    }
+
+    #[tokio::test]
+    async fn load_config_handles_legacy_extra_fields_and_unknown_transport() {
+        let sync_dir = tempdir().unwrap();
+        let dev = TestDevice::new(sync_dir.path()).await;
+
+        let legacy_local = serde_json::json!({
+            "enabled": true,
+            "transportKind": "local_folder",
+            "profileId": "custom-prof",
+            "localFolderPath": "/tmp/legacy-sync",
+            "legacyExtraField": "ignored",
+            "legacyFlag": false,
+            "autoSyncIntervalMinutes": 30
+        })
+        .to_string();
+        dev.db
+            .write_internal(DbPriority::High, move |conn| {
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
+                     VALUES (?1, ?2, 1000, 'test')
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![SETTINGS_SYNC_CONFIG, legacy_local],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (cfg, _) = dev.ctrl.load_config().await.unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.transport_kind, SyncTransportKind::LocalFolder);
+        assert_eq!(cfg.profile_id, "custom-prof");
+        assert_eq!(cfg.local_folder_path, "/tmp/legacy-sync");
+        assert_eq!(cfg.auto_sync_interval_minutes, 30);
+
+        let legacy_removed = serde_json::json!({
+            "enabled": true,
+            "transportKind": "removed_legacy_transport",
+            "profileId": "default",
+            "localFolderPath": ""
+        })
+        .to_string();
+        dev.db
+            .write_internal(DbPriority::High, move |conn| {
+                conn.execute(
+                    "UPDATE settings SET value = ?2 WHERE key = ?1",
+                    params![SETTINGS_SYNC_CONFIG, legacy_removed],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (fallback, _) = dev.ctrl.load_config().await.unwrap();
+        assert!(!fallback.enabled);
+        assert_eq!(fallback.transport_kind, SyncTransportKind::Disabled);
     }
 }

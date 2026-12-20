@@ -1596,24 +1596,13 @@ export interface MediaCsvApplyResult {
   keptCount: number;
 }
 
-export type SyncTransportKind =
-  | "disabled"
-  | "local_folder"
-  | "webdav"
-  | "s3";
+export type SyncTransportKind = "disabled" | "local_folder";
 
 export interface SyncConfig {
   enabled: boolean;
   transportKind: SyncTransportKind;
   profileId: string;
   localFolderPath: string;
-  endpointUrl: string;
-  bucket: string;
-  region: string;
-  prefix: string;
-  username: string;
-  hasSecret: boolean;
-  forcePathStyle: boolean;
   autoSyncIntervalMinutes: number;
 }
 
@@ -1622,13 +1611,6 @@ export interface SyncConfigUpdate {
   transportKind: SyncTransportKind;
   profileId: string;
   localFolderPath: string;
-  endpointUrl: string;
-  bucket: string;
-  region: string;
-  prefix: string;
-  username: string;
-  secret?: string | null;
-  forcePathStyle: boolean;
   autoSyncIntervalMinutes: number;
 }
 

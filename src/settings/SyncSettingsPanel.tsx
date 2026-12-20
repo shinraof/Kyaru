@@ -34,13 +34,6 @@ function configToUpdate(cfg: SyncConfig): SyncConfigUpdate {
     transportKind: cfg.transportKind,
     profileId: cfg.profileId || "default",
     localFolderPath: cfg.localFolderPath,
-    endpointUrl: cfg.endpointUrl,
-    bucket: cfg.bucket,
-    region: cfg.region || "auto",
-    prefix: cfg.prefix,
-    username: cfg.username,
-    secret: null,
-    forcePathStyle: cfg.forcePathStyle,
     autoSyncIntervalMinutes: cfg.autoSyncIntervalMinutes,
   };
 }
@@ -102,8 +95,6 @@ export function SyncSettingsPanel({
   const [status, setStatus] = useState<SyncStatus | null>(null);
   const [draft, setDraft] = useState<SyncConfigUpdate | null>(null);
   const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
-  const [secretInput, setSecretInput] = useState("");
-  const [clearSavedSecret, setClearSavedSecret] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -129,8 +120,6 @@ export function SyncSettingsPanel({
       setConflicts(nextConflicts);
       if (resetDraft) {
         setDraft(configToUpdate(nextStatus.config));
-        setSecretInput("");
-        setClearSavedSecret(false);
       }
       setRenameDrafts((prev) => {
         const next: Record<string, { targetWorkUid: string; newVariant: string }> = {
@@ -185,22 +174,13 @@ export function SyncSettingsPanel({
     };
   }, [services, applyLoadedState]);
 
-  const buildEffectiveUpdate = (): SyncConfigUpdate | null => {
-    if (!draft) return null;
-    return {
-      ...draft,
-      secret: clearSavedSecret ? "" : secretInput.length > 0 ? secretInput : null,
-    };
-  };
-
   const handleSaveConfig = async () => {
-    const payload = buildEffectiveUpdate();
-    if (!payload) return;
+    if (!draft) return;
     setSaving(true);
     setError(null);
     setNotice(null);
     try {
-      const nextStatus = await services.updateSyncConfig(payload);
+      const nextStatus = await services.updateSyncConfig(draft);
       const nextConflicts = await services.getSyncConflicts();
       applyLoadedState(nextStatus, nextConflicts, true);
       setNotice("Sync configuration saved.");
@@ -212,13 +192,12 @@ export function SyncSettingsPanel({
   };
 
   const handleTestConnection = async () => {
-    const payload = buildEffectiveUpdate();
-    if (!payload) return;
+    if (!draft) return;
     setTesting(true);
     setError(null);
     setTestResult(null);
     try {
-      const res = await services.testSyncConnection(payload);
+      const res = await services.testSyncConnection(draft);
       setTestResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -312,18 +291,10 @@ export function SyncSettingsPanel({
   const badge = stateBadgeInfo(status.state);
   const savedBaseline = configToUpdate(status.config);
   const hasUnsavedConfig =
-    clearSavedSecret ||
-    secretInput.length > 0 ||
     draft.enabled !== savedBaseline.enabled ||
     draft.transportKind !== savedBaseline.transportKind ||
     draft.profileId.trim() !== savedBaseline.profileId.trim() ||
     draft.localFolderPath.trim() !== savedBaseline.localFolderPath.trim() ||
-    draft.endpointUrl.trim() !== savedBaseline.endpointUrl.trim() ||
-    draft.bucket.trim() !== savedBaseline.bucket.trim() ||
-    draft.region.trim() !== savedBaseline.region.trim() ||
-    draft.prefix.trim() !== savedBaseline.prefix.trim() ||
-    draft.username.trim() !== savedBaseline.username.trim() ||
-    draft.forcePathStyle !== savedBaseline.forcePathStyle ||
     draft.autoSyncIntervalMinutes !== savedBaseline.autoSyncIntervalMinutes;
   const canRunSync =
     status.config.enabled &&
@@ -669,13 +640,11 @@ export function SyncSettingsPanel({
           </label>
         </div>
 
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-2">
           {(
             [
               { id: "disabled", label: "Disabled" },
               { id: "local_folder", label: "Syncthing / Folder" },
-              { id: "webdav", label: "WebDAV" },
-              { id: "s3", label: "S3-Compatible" },
             ] as Array<{ id: SyncTransportKind; label: string }>
           ).map((opt) => {
             const active = draft.transportKind === opt.id;
@@ -755,135 +724,6 @@ export function SyncSettingsPanel({
               Uses atomic temp-file writes with fsync + rename for Syncthing &amp; Nextcloud folder
               safety.
             </p>
-          </div>
-        )}
-
-        {(draft.transportKind === "webdav" || draft.transportKind === "s3") && (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <label className="block sm:col-span-2">
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                {draft.transportKind === "s3" ? "S3 Endpoint URL" : "WebDAV URL"}
-              </span>
-              <input
-                type="url"
-                value={draft.endpointUrl}
-                onChange={(e) => setDraft({ ...draft, endpointUrl: e.target.value })}
-                placeholder={
-                  draft.transportKind === "s3"
-                    ? "https://s3.us-east-1.amazonaws.com or https://<account>.r2.cloudflarestorage.com"
-                    : "https://cloud.example.com/remote.php/dav/files/alice/Kyaru"
-                }
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-              />
-            </label>
-
-            {draft.transportKind === "s3" && (
-              <>
-                <label className="block">
-                  <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                    Bucket Name
-                  </span>
-                  <input
-                    type="text"
-                    value={draft.bucket}
-                    onChange={(e) => setDraft({ ...draft, bucket: e.target.value })}
-                    placeholder="kyaru-sync"
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-                  />
-                </label>
-
-                <label className="block">
-                  <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                    Region
-                  </span>
-                  <input
-                    type="text"
-                    value={draft.region}
-                    onChange={(e) => setDraft({ ...draft, region: e.target.value })}
-                    placeholder="auto"
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-                  />
-                </label>
-              </>
-            )}
-
-            <label className="block">
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                Object / Subfolder Prefix (Optional)
-              </span>
-              <input
-                type="text"
-                value={draft.prefix}
-                onChange={(e) => setDraft({ ...draft, prefix: e.target.value })}
-                placeholder="kyaru-v1"
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-              />
-            </label>
-
-            <label className="block">
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                {draft.transportKind === "s3" ? "Access Key ID" : "Username"}
-              </span>
-              <input
-                type="text"
-                value={draft.username}
-                onChange={(e) => setDraft({ ...draft, username: e.target.value })}
-                placeholder={draft.transportKind === "s3" ? "AKIA..." : "alice"}
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-              />
-            </label>
-
-            <div className="sm:col-span-2">
-              <div className="mb-1 flex items-center justify-between">
-                <span className="font-medium text-[var(--text-secondary)]">
-                  {draft.transportKind === "s3"
-                    ? "Secret Access Key"
-                    : "Password / App Password"}
-                </span>
-                {status.config.hasSecret && !clearSavedSecret && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setClearSavedSecret(true);
-                      setSecretInput("");
-                    }}
-                    className="text-[11px] text-[var(--danger)] hover:underline cursor-pointer"
-                  >
-                    Clear saved secret
-                  </button>
-                )}
-              </div>
-              <input
-                type="password"
-                value={secretInput}
-                onChange={(e) => {
-                  setClearSavedSecret(false);
-                  setSecretInput(e.target.value);
-                }}
-                placeholder={
-                  clearSavedSecret
-                    ? "Secret will be cleared on save"
-                    : status.config.hasSecret
-                      ? "Saved — leave blank to keep current secret"
-                      : "Enter credential secret"
-                }
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-              />
-            </div>
-
-            {draft.transportKind === "s3" && (
-              <label className="flex cursor-pointer items-center gap-2 sm:col-span-2 text-[var(--text-primary)]">
-                <input
-                  type="checkbox"
-                  checked={draft.forcePathStyle}
-                  onChange={(e) =>
-                    setDraft({ ...draft, forcePathStyle: e.target.checked })
-                  }
-                  className="accent-[var(--accent)]"
-                />
-                Force Path-Style Addressing (MinIO, Garage, Self-hosted S3)
-              </label>
-            )}
           </div>
         )}
 

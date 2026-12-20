@@ -349,19 +349,12 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
     // Sync config, test connection, and conflict resolution lifecycle
     const status = await services.updateSyncConfig({
       enabled: true,
-      transportKind: "webdav",
+      transportKind: "local_folder",
       profileId: "conflict-demo",
-      localFolderPath: "",
-      endpointUrl: "https://dav.example.com/kyaru",
-      bucket: "",
-      region: "auto",
-      prefix: "profile",
-      username: "user",
-      secret: "pass",
-      forcePathStyle: false,
+      localFolderPath: "/tmp/kyaru-sync",
       autoSyncIntervalMinutes: 15,
     });
-    expect(status.config.hasSecret).toBe(true);
+    expect(status.config.localFolderPath).toBe("/tmp/kyaru-sync");
     expect(status.state).toBe("conflict");
 
     const connTest = await services.testSyncConnection();
