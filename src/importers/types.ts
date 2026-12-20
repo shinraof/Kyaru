@@ -10,7 +10,11 @@ export type ProviderId =
   | "vndb"
   | "bookmeter"
   | "backloggd"
-  | "dmm";
+  | "dmm"
+  | "imdb"
+  | "bookwalker"
+  | "cmoa"
+  | "shonenjumpplus";
 
 export type FieldProvenance = "direct" | "entireSeries";
 

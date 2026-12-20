@@ -5,6 +5,10 @@ import type {
   RangeBucket,
   RangeGroupBy,
 } from "../services/types";
+import {
+  groupByTagNamespace,
+  stripTagNamespacePrefix,
+} from "../library/tagGroups";
 import { formatDuration } from "./formatters";
 
 interface ActivityFlowChartProps {
@@ -211,23 +215,69 @@ export function ActivityFlowChart({
             </svg>
           </div>
 
-          {seriesKeys.length > 0 && (
-            <div className="mt-3 flex flex-wrap gap-3 text-xs text-[var(--text-secondary)]">
-              {seriesKeys.slice(0, 10).map((key) => (
-                <span key={key} className="inline-flex items-center gap-1.5">
-                  <svg viewBox="0 0 10 10" className="h-2.5 w-2.5 shrink-0" aria-hidden="true">
-                    <rect
-                      width="10"
-                      height="10"
-                      rx="2.5"
-                      fill={colorByKey.get(key) ?? "var(--m3-primary)"}
-                    />
-                  </svg>
-                  {seriesLabelByKey.get(key) ?? key}
-                </span>
-              ))}
-            </div>
-          )}
+          {seriesKeys.length > 0 &&
+            (groupBy === "tag" ? (
+              <div className="mt-3 space-y-1.5 text-xs text-[var(--text-secondary)]">
+                {groupByTagNamespace(
+                  seriesKeys.slice(0, 10).map((key) => ({
+                    key,
+                    parsed: stripTagNamespacePrefix(
+                      seriesLabelByKey.get(key) ?? key,
+                    ),
+                  })),
+                  (item) => item.parsed.namespace,
+                ).map((group) => (
+                  <div
+                    key={group.namespace}
+                    className="flex flex-wrap items-center gap-3"
+                  >
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      {group.label}:
+                    </span>
+                    {group.items.map(({ key, parsed }) => (
+                      <span
+                        key={key}
+                        className="inline-flex items-center gap-1.5"
+                      >
+                        <svg
+                          viewBox="0 0 10 10"
+                          className="h-2.5 w-2.5 shrink-0"
+                          aria-hidden="true"
+                        >
+                          <rect
+                            width="10"
+                            height="10"
+                            rx="2.5"
+                            fill={colorByKey.get(key) ?? "var(--m3-primary)"}
+                          />
+                        </svg>
+                        {parsed.name}
+                      </span>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="mt-3 flex flex-wrap gap-3 text-xs text-[var(--text-secondary)]">
+                {seriesKeys.slice(0, 10).map((key) => (
+                  <span key={key} className="inline-flex items-center gap-1.5">
+                    <svg
+                      viewBox="0 0 10 10"
+                      className="h-2.5 w-2.5 shrink-0"
+                      aria-hidden="true"
+                    >
+                      <rect
+                        width="10"
+                        height="10"
+                        rx="2.5"
+                        fill={colorByKey.get(key) ?? "var(--m3-primary)"}
+                      />
+                    </svg>
+                    {seriesLabelByKey.get(key) ?? key}
+                  </span>
+                ))}
+              </div>
+            ))}
         </>
       )}
     </section>

@@ -6,6 +6,47 @@ import type {
 } from "../services/types";
 
 export type ReaderSurface = "epub" | "manga" | "video" | "audio";
+export type KyaruReaderTheme = "kyaru-light" | "kyaru-dark";
+export type EpubFuriganaMode = "visible" | "dimmed" | "hover" | "hidden";
+
+export function normalizeEpubReaderTheme(
+  raw: string | null | undefined,
+  fallbackMode: "light" | "dark",
+): KyaruReaderTheme {
+  const clean = raw?.trim().toLowerCase();
+  if (
+    clean === "kyaru-light" ||
+    clean === "light" ||
+    clean === "paper" ||
+    clean === "sepia"
+  ) {
+    return "kyaru-light";
+  }
+  if (
+    clean === "kyaru-dark" ||
+    clean === "dark" ||
+    clean === "night" ||
+    clean === "oled"
+  ) {
+    return "kyaru-dark";
+  }
+  return fallbackMode === "light" ? "kyaru-light" : "kyaru-dark";
+}
+
+export function normalizeFuriganaMode(
+  raw: string | null | undefined,
+): EpubFuriganaMode {
+  const clean = raw?.trim().toLowerCase();
+  if (
+    clean === "visible" ||
+    clean === "dimmed" ||
+    clean === "hover" ||
+    clean === "hidden"
+  ) {
+    return clean;
+  }
+  return "visible";
+}
 
 export const DEFAULT_READER_PROGRESS: UnitReaderProgress = {
   schemaVersion: 1,

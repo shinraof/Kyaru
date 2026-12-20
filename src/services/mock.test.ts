@@ -523,4 +523,259 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
       1,
     );
   });
+
+  it("opens seeded Bookworm EPUB, loads chapters, excludes furigana from counts, and searches text", async () => {
+    const services = createMockServices();
+    const manifest = await services.openUnitEpub("unit-bw-3");
+
+    expect(manifest.title).toContain("本好きの下剋上");
+    expect(manifest.direction).toBe("rtl");
+    expect(manifest.spine).toHaveLength(5);
+    expect(manifest.totalChars).toBeGreaterThan(200);
+    expect(manifest.toc.length).toBeGreaterThanOrEqual(5);
+
+    const ch0 = await services.loadUnitEpubChapter("unit-bw-3", 0);
+    expect(ch0.bodyHtml).toContain("<ruby>");
+    expect(ch0.bodyHtml).not.toContain("<script");
+    // Furigana "あき" / "さぎょうば" inside <rt> must not inflate countable chapter chars
+    expect(ch0.bodyHtml).toContain("作業場");
+    expect(ch0.charCount).toBe(manifest.spine[0].charCount);
+
+    const ch4 = await services.loadUnitEpubChapter("unit-bw-3", 4);
+    expect(ch4.cumulativeCharStart).toBe(manifest.spine[4].cumulativeCharStart);
+    expect(ch4.bodyHtml).toContain("洗礼式");
+
+    const hits = await services.searchUnitEpub("unit-bw-3", "植物紙");
+    expect(hits.length).toBeGreaterThanOrEqual(2);
+    expect(hits[0].chapterIndex).toBe(0);
+    expect(hits[0].matchText).toBe("植物紙");
+
+    const currentCfg = await services.getTelemetryConfig();
+    expect(currentCfg.config.epubStripPublisherTags).toBe(true);
+    expect(manifest.strippedTags.length).toBeGreaterThan(0);
+
+    await services.updateTelemetryConfig({
+      ...currentCfg.config,
+      epubStripPublisherTags: false,
+    });
+    const rawManifest = await services.openUnitEpub("unit-bw-3");
+    expect(rawManifest.title).toContain("TOブックス");
+    expect(rawManifest.strippedTags).toEqual([]);
+  });
+
+  it("inspects and imports uploaded EPUB files with stripped tags and series grouping", async () => {
+    const services = createMockServices();
+    const buildStoredZip = (entries: Array<{ name: string; data: Uint8Array }>): Uint8Array => {
+      const enc = new TextEncoder();
+      const crcTable = new Uint32Array(256);
+      for (let i = 0; i < 256; i += 1) {
+        let c = i;
+        for (let k = 0; k < 8; k += 1) {
+          c = (c & 1) ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        }
+        crcTable[i] = c >>> 0;
+      }
+      const crc32 = (buf: Uint8Array): number => {
+        let c = 0xffffffff;
+        for (const b of buf) {
+          c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+        }
+        return (c ^ 0xffffffff) >>> 0;
+      };
+
+      const localChunks: Uint8Array[] = [];
+      const cdChunks: Uint8Array[] = [];
+      let offset = 0;
+      for (const entry of entries) {
+        const nameBytes = enc.encode(entry.name);
+        const crc = crc32(entry.data);
+        const local = new Uint8Array(30 + nameBytes.length);
+        const lv = new DataView(local.buffer);
+        lv.setUint32(0, 0x04034b50, true);
+        lv.setUint16(4, 20, true);
+        lv.setUint16(8, 0, true);
+        lv.setUint32(14, crc, true);
+        lv.setUint32(18, entry.data.length, true);
+        lv.setUint32(22, entry.data.length, true);
+        lv.setUint16(26, nameBytes.length, true);
+        local.set(nameBytes, 30);
+
+        const cd = new Uint8Array(46 + nameBytes.length);
+        const cv = new DataView(cd.buffer);
+        cv.setUint32(0, 0x02014b50, true);
+        cv.setUint16(4, 20, true);
+        cv.setUint16(6, 20, true);
+        cv.setUint32(16, crc, true);
+        cv.setUint32(20, entry.data.length, true);
+        cv.setUint32(24, entry.data.length, true);
+        cv.setUint16(28, nameBytes.length, true);
+        cv.setUint32(42, offset, true);
+        cd.set(nameBytes, 46);
+
+        localChunks.push(local, entry.data);
+        cdChunks.push(cd);
+        offset += local.length + entry.data.length;
+      }
+      const cdSize = cdChunks.reduce((acc, b) => acc + b.length, 0);
+      const eocd = new Uint8Array(22);
+      const ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(8, entries.length, true);
+      ev.setUint16(10, entries.length, true);
+      ev.setUint32(12, cdSize, true);
+      ev.setUint32(16, offset, true);
+
+      const all = new Uint8Array(offset + cdSize + eocd.length);
+      let cursor = 0;
+      for (const b of [...localChunks, ...cdChunks, eocd]) {
+        all.set(b, cursor);
+        cursor += b.length;
+      }
+      return all;
+    };
+
+    const enc = new TextEncoder();
+    const epubBytes = buildStoredZip([
+      {
+        name: "META-INF/container.xml",
+        data: enc.encode(
+          '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+        ),
+      },
+      {
+        name: "content.opf",
+        data: enc.encode(
+          '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>魔法の料理店 第1巻【電子特典付き】 (GA文庫)</dc:title><dc:language>ja</dc:language></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>',
+        ),
+      },
+      {
+        name: "ch1.xhtml",
+        data: enc.encode(
+          '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>おいしいスープを作る。</p></body></html>',
+        ),
+      },
+    ]);
+
+    const file = new File([epubBytes as BlobPart], "料理店1【電子特典付き】.epub", {
+      type: "application/epub+zip",
+    });
+    const preview = await services.inspectUploadedEpubFile(file);
+    expect(preview.rawTitle).toBe("魔法の料理店 第1巻【電子特典付き】 (GA文庫)");
+    expect(preview.cleanedTitle).toBe("魔法の料理店 第1巻");
+    expect(preview.strippedTags).toEqual(["【電子特典付き】", "(GA文庫)"]);
+    expect(preview.suggestedWorkTitle).toBe("魔法の料理店");
+    expect(preview.suggestedNumberLabel).toBe("1");
+
+    const imported = await services.importUploadedEpubFile(file);
+    expect(imported.createdWork).toBe(true);
+    expect(imported.work.work.title).toBe("魔法の料理店");
+    expect(imported.unit.title).toBe("魔法の料理店 第1巻");
+    expect(imported.unit.characterCount).toBe(11);
+  });
+
+  it("stores split kyaru:epub sentences and deduplicates duplicate (source, externalLineId) events", async () => {
+    const services = createMockServices();
+    const before = await services.getLiveStats();
+
+    const first = await services.ingestReadingEvents([
+      {
+        workUid: "work-bookworm",
+        unitUid: "unit-bw-3",
+        category: "Reading",
+        subcategory: "Light Novel",
+        rawText: "植物紙の試作を始める。",
+        pagesDelta: 1,
+        source: "kyaru:epub",
+        externalLineId: "unit-bw-3:ch0:0",
+        timestampMs: 1_700_000_000_000,
+      },
+      {
+        workUid: "work-bookworm",
+        unitUid: "unit-bw-3",
+        category: "Reading",
+        subcategory: "Light Novel",
+        rawText: "　次は洗礼式だ！",
+        pagesDelta: 0,
+        source: "kyaru:epub",
+        externalLineId: "unit-bw-3:ch0:11",
+        timestampMs: 1_700_000_005_000,
+      },
+    ]);
+
+    // 11 + 7 = 18 countable non-whitespace chars
+    expect(first.todayTotalCharacters).toBe(before.todayTotalCharacters + 18);
+
+    const stored = await services.searchSentences({
+      workUid: "work-bookworm",
+      unitUid: "unit-bw-3",
+    });
+    const epubItems = stored.items.filter((s) => s.source === "kyaru:epub");
+    expect(epubItems).toHaveLength(2);
+    expect(epubItems.map((s) => s.rawText)).toEqual([
+      "　次は洗礼式だ！",
+      "植物紙の試作を始める。",
+    ]);
+    expect(epubItems[0].cleanedCharCount).toBe(7);
+    expect(epubItems[1].cleanedCharCount).toBe(11);
+    expect(epubItems[0].readabilityBucket).toBe("untokenized");
+
+    // Re-submitting the same (source, externalLineId) must be idempotent
+    const afterDup = await services.ingestReadingEvents([
+      {
+        workUid: "work-bookworm",
+        unitUid: "unit-bw-3",
+        category: "Reading",
+        subcategory: "Light Novel",
+        rawText: "植物紙の試作を始める。",
+        pagesDelta: 1,
+        source: "kyaru:epub",
+        externalLineId: "unit-bw-3:ch0:0",
+        timestampMs: 1_700_000_010_000,
+      },
+    ]);
+    expect(afterDup.todayTotalCharacters).toBe(first.todayTotalCharacters);
+    const storedAfterDup = await services.searchSentences({
+      workUid: "work-bookworm",
+      unitUid: "unit-bw-3",
+    });
+    expect(
+      storedAfterDup.items.filter((s) => s.source === "kyaru:epub"),
+    ).toHaveLength(2);
+  });
+
+  it("supports WorkSummary activity metrics, library prefs, cover upload validation, and work sessions", async () => {
+    const services = createMockServices();
+    const snap = await services.getLibrarySnapshot({ includeArchived: true });
+    const loggedWork = snap.works.find((w) => w.sessionCount > 0)!;
+    expect(loggedWork).toBeTruthy();
+    expect(loggedWork.firstActivityDate).toBeTruthy();
+    expect(loggedWork.lastActivityDate).toBeTruthy();
+    expect(loggedWork.loggedSeconds).toBeGreaterThan(0);
+
+    const workSessions = await services.listWorkSessions(loggedWork.uid, 5);
+    expect(workSessions.length).toBeGreaterThan(0);
+    expect(workSessions.every((s) => s.workUid === loggedWork.uid)).toBe(true);
+
+    const savedPrefs = await services.saveLibraryPreferences({
+      viewMode: "list",
+      gridZoom: 200,
+      includeArchived: true,
+      groupByCategory: true,
+      sortConfig: null,
+    });
+    expect(savedPrefs.gridZoom).toBe(150);
+    expect(savedPrefs.viewMode).toBe("list");
+    const loadedPrefs = await services.getLibraryPreferences();
+    expect(loadedPrefs).toEqual(savedPrefs);
+
+    const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const sha = await services.uploadCoverBytes(pngHeader);
+    expect(sha).toBeTruthy();
+    const loadedCover = await services.loadCoverUrl(sha);
+    expect(loadedCover?.startsWith("data:image/png;base64,")).toBe(true);
+
+    await expect(
+      services.uploadCoverBytes(new TextEncoder().encode("<html>bad</html>")),
+    ).rejects.toThrow(/Unsupported or invalid image format/);
+  });
 });

@@ -10,6 +10,7 @@ import {
   FolderOpen,
   Highlighter,
   Images,
+  PanelRight,
   Plus,
   Radio,
   Save,
@@ -26,6 +27,7 @@ import type {
   UnitReaderProgress,
   WorkDetail,
 } from "../services/types";
+import { HoshiEpubReader } from "./epub/HoshiEpubReader";
 import { MediaAssetBindModal } from "./MediaAssetBindModal";
 import {
   computePercentComplete,
@@ -72,6 +74,9 @@ export function ReaderShell({
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showBindModal, setShowBindModal] = useState(false);
+  const [sidePanelOverride, setSidePanelOverride] = useState<boolean | null>(
+    null,
+  );
 
   // Playback ref & state
   const mediaRef = useRef<HTMLVideoElement & HTMLAudioElement>(null);
@@ -131,6 +136,16 @@ export function ReaderShell({
     );
   }, [services, unit, assetInfo?.mediaAssetUri]);
 
+  const hasReadableEpub =
+    surface === "epub" &&
+    Boolean(
+      assetInfo &&
+        assetInfo.exists &&
+        (assetInfo.sourceKind === "managed" ||
+          assetInfo.sourceKind === "local_path"),
+    );
+  const showSidePanel = sidePanelOverride ?? !hasReadableEpub;
+
   const flushProgress = useCallback(
     async (
       targetUnitUid: string,
@@ -171,14 +186,20 @@ export function ReaderShell({
   );
 
   const scheduleProgressUpdate = useCallback(
-    (updater: (prev: UnitReaderProgress) => UnitReaderProgress) => {
+    (
+      updater: (prev: UnitReaderProgress) => UnitReaderProgress,
+      explicitPercent?: number,
+    ) => {
       setProgress((prev) => {
         const next = updater(prev);
         next.activeSurface = surface;
-        next.percentComplete = computePercentComplete({
-          ...next,
-          percentComplete: 0,
-        });
+        next.percentComplete =
+          typeof explicitPercent === "number" && Number.isFinite(explicitPercent)
+            ? Math.max(0, Math.min(100, explicitPercent))
+            : computePercentComplete({
+                ...next,
+                percentComplete: 0,
+              });
         progressRef.current = next;
         return next;
       });
@@ -200,6 +221,7 @@ export function ReaderShell({
     setMediaLoadError(null);
     setInitialSeekApplied(false);
     setIsPlaying(false);
+    setSidePanelOverride(null);
 
     Promise.all([
       services.getWorkDetail(workUid),
@@ -450,6 +472,63 @@ export function ReaderShell({
   const badgeExt = getMediaBadgeLabel(assetInfo?.mediaAssetUri ?? unit?.mediaAssetUri);
   const pct = computePercentComplete(progress);
 
+  if (!loading && detail && unit && surface === "epub" && hasReadableEpub) {
+    return (
+      <div className="relative h-full w-full overflow-hidden">
+        <HoshiEpubReader
+          services={services}
+          workUid={workUid}
+          workCategory={detail.work.category}
+          workSubcategory={detail.work.subcategory}
+          unit={unit}
+          epubProgress={progress.epub}
+          onUpdateEpubProgress={(epubUpdater, bookPct) =>
+            scheduleProgressUpdate(
+              (prev) => ({
+                ...prev,
+                epub: epubUpdater(prev.epub ?? { highlights: [] }),
+              }),
+              bookPct,
+            )
+          }
+          onFlushProgress={() =>
+            flushProgress(unitUid, { autoSetOngoing: true })
+          }
+          onLiveStats={setLiveStats}
+          onBack={() => void handleCloseShell()}
+          liveStats={liveStats}
+          assetInfo={assetInfo}
+          sortedUnits={sortedUnits}
+          onSelectUnit={(nextUid) => void handleSwitchUnit(nextUid)}
+          onOpenBindModal={() => setShowBindModal(true)}
+        />
+        {showBindModal && (
+          <MediaAssetBindModal
+            services={services}
+            work={detail.work}
+            unit={unit}
+            onClose={() => setShowBindModal(false)}
+            onUnitUpdated={(updatedUnit, nextInfo) => {
+              if (nextInfo) setAssetInfo(nextInfo);
+              setDetail((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      units: prev.units.map((u) =>
+                        u.uid === updatedUnit.uid ? updatedUnit : u,
+                      ),
+                    }
+                  : prev,
+              );
+              setMediaLoadError(null);
+              setInitialSeekApplied(false);
+            }}
+          />
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full w-full flex-col bg-[var(--m3-surface)] text-[var(--m3-on-surface)]">
       {/* Immersive Top App Bar */}
@@ -461,7 +540,7 @@ export function ReaderShell({
             className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 py-1.5 text-xs font-semibold text-[var(--m3-on-surface)] hover:bg-[var(--m3-primary-container)] hover:text-[var(--m3-on-primary-container)] cursor-pointer"
           >
             <ArrowLeft className="h-4 w-4" />
-            Exit Reader
+            Back to Dashboard
           </button>
 
           <div className="min-w-0">
@@ -555,6 +634,23 @@ export function ReaderShell({
               {assetInfo?.sourceKind === "none" ? "Bind Media" : "Manage Asset"}
             </button>
           )}
+
+          {unit && (
+            <button
+              type="button"
+              onClick={() => setSidePanelOverride(!showSidePanel)}
+              aria-pressed={showSidePanel}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                showSidePanel
+                  ? "border-[var(--m3-primary)] bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                  : "border-[var(--m3-outline-variant)] bg-[var(--m3-surface-high)] hover:bg-[var(--m3-primary-container)]"
+              }`}
+              title="Toggle Telemetry & Manual Tools Panel"
+            >
+              <PanelRight className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Telemetry &amp; Tools</span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -571,9 +667,15 @@ export function ReaderShell({
             Opening unit workspace…
           </div>
         ) : (
-          <div className="mx-auto grid max-w-6xl gap-6 lg:grid-cols-3">
-            {/* Primary Consumption Surface (2 cols) */}
-            <section className="space-y-4 lg:col-span-2">
+          <div
+            className={`mx-auto grid ${
+              hasReadableEpub ? "max-w-7xl" : "max-w-6xl"
+            } gap-6 ${showSidePanel ? "lg:grid-cols-3" : "grid-cols-1"}`}
+          >
+            {/* Primary Consumption Surface */}
+            <section
+              className={`space-y-4 ${showSidePanel ? "lg:col-span-2" : ""}`}
+            >
               {(!assetInfo || assetInfo.sourceKind === "none") && (
                 <div className="m3-card-20 border border-dashed border-[var(--m3-outline-variant)] bg-[var(--m3-surface-lowest)] p-8 text-center">
                   <SurfaceIcon className="mx-auto h-10 w-10 text-[var(--m3-primary)]" />
@@ -595,14 +697,14 @@ export function ReaderShell({
               )}
 
               {assetInfo && assetInfo.sourceKind !== "none" && !assetInfo.exists && (
-                <div className="m3-card-16 flex items-center justify-between gap-3 border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-200">
+                <div className="m3-card-16 flex items-center justify-between gap-3 border border-[var(--m3-warning)]/50 bg-[var(--m3-secondary-container)] p-4 text-xs text-[var(--m3-on-secondary-container)]">
                   <div className="flex items-center gap-2.5">
-                    <AlertTriangle className="h-5 w-5 shrink-0 text-amber-400" />
+                    <AlertTriangle className="h-5 w-5 shrink-0 text-[var(--m3-warning)]" />
                     <div>
                       <div className="font-semibold">
                         Bound media file is missing at its previous path
                       </div>
-                      <div className="font-mono text-[11px] opacity-85">
+                      <div className="font-mono text-xs opacity-85">
                         {assetInfo.mediaAssetUri}
                       </div>
                     </div>
@@ -610,7 +712,7 @@ export function ReaderShell({
                   <button
                     type="button"
                     onClick={() => setShowBindModal(true)}
-                    className="shrink-0 rounded-full bg-amber-500 px-3 py-1 font-semibold text-slate-950 cursor-pointer"
+                    className="shrink-0 rounded-full bg-[var(--m3-primary)] px-3 py-1 font-semibold text-[var(--m3-on-primary)] cursor-pointer"
                   >
                     Relink
                   </button>
@@ -711,12 +813,12 @@ export function ReaderShell({
                         }
                       />
                     ) : (
-                      <div className="p-6 text-white">
+                      <div className="bg-[var(--m3-surface-lowest)] p-6 text-[var(--m3-on-surface)]">
                         <div className="mb-3 flex items-center justify-between">
                           <span className="text-sm font-semibold">
                             {assetInfo.fileName ?? unit.title}
                           </span>
-                          <span className="text-xs text-slate-300">
+                          <span className="text-xs text-[var(--m3-on-surface-variant)]">
                             {formatTimestampSeconds(
                               progress.playback?.positionSeconds ?? 0,
                             )}{" "}
@@ -779,16 +881,21 @@ export function ReaderShell({
                       </div>
                     )}
                     {mediaLoadError && (
-                      <div className="border-t border-amber-500/30 bg-amber-950/60 px-4 py-2.5 text-xs text-amber-200">
+                      <div className="border-t border-[var(--m3-warning)]/40 bg-[var(--m3-secondary-container)] px-4 py-2.5 text-xs text-[var(--m3-on-secondary-container)]">
                         {mediaLoadError}
                       </div>
                     )}
                   </div>
                 )}
 
-              {/* Hoshi EPUB Surface (M7 Hoshi-Reader-Desktop integration target) */}
-              {surface === "epub" && (
+              {/* Unbound or remote-URL EPUB fallback controls */}
+              {surface === "epub" && !hasReadableEpub && (
                 <div className="m3-card-20 space-y-5 border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-lowest)] p-5">
+                  {assetInfo?.sourceKind === "remote_stream" && (
+                    <div className="rounded-xl border border-[var(--m3-warning)]/40 bg-[var(--m3-secondary-container)] p-3 text-xs text-[var(--m3-on-secondary-container)]">
+                      Remote URLs cannot be unpacked into the EPUB reader directly. Use Manage Asset to bind a local or uploaded .epub archive.
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--m3-primary)]">
@@ -957,7 +1064,7 @@ export function ReaderShell({
                             onClick={() => setHlColor(c)}
                             title={HOSHI_HIGHLIGHT_SWATCHES[c].label}
                             className={`h-5 w-5 rounded-full border-2 cursor-pointer ${
-                              hlColor === c ? "border-white scale-110" : "border-transparent opacity-70"
+                              hlColor === c ? "border-[var(--m3-on-surface)] scale-110" : "border-transparent opacity-70"
                             }`}
                             style={{ backgroundColor: HOSHI_HIGHLIGHT_SWATCHES[c].dotHex }}
                           />
@@ -1091,70 +1198,72 @@ export function ReaderShell({
             </section>
 
             {/* Right Rail: Live Immersion Telemetry & Asset Diagnostics */}
-            <aside className="space-y-4">
-              <div className="m3-card-20 border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-lowest)] p-4">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--m3-primary)]">
-                  Emit Live Telemetry Event
-                </h3>
-                <p className="mt-1 text-[11px] text-[var(--m3-on-surface-variant)]">
-                  Sends a real ReadingEvent into Rust LiveSessionTracker &amp; lindera NLP corpus.
-                </p>
-                <form onSubmit={handleSubmitReadingEvent} className="mt-3 space-y-2.5">
-                  <textarea
-                    rows={3}
-                    value={passageText}
-                    onChange={(e) => setPassageText(e.target.value)}
-                    placeholder="日本語の文やセリフを入力..."
-                    className="w-full rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-high)] px-3 py-2 text-xs focus:border-[var(--m3-primary)] focus:outline-none"
-                  />
-                  {surface === "manga" && (
-                    <label className="flex items-center justify-between text-xs text-[var(--m3-on-surface-variant)]">
-                      <span>Pages delta</span>
-                      <input
-                        type="number"
-                        min={0}
-                        value={passagePages}
-                        onChange={(e) =>
-                          setPassagePages(Math.max(0, Number.parseInt(e.target.value, 10) || 0))
-                        }
-                        className="w-20 rounded-lg border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-high)] px-2 py-1 text-right text-xs text-[var(--m3-on-surface)]"
-                      />
-                    </label>
-                  )}
-                  <button
-                    type="submit"
-                    disabled={loggingEvent || !passageText.trim()}
-                    className="w-full rounded-full bg-[var(--m3-primary)] py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] hover:opacity-90 cursor-pointer disabled:opacity-50"
-                  >
-                    {loggingEvent ? "Recording..." : "Record Passage"}
-                  </button>
-                </form>
-              </div>
+            {showSidePanel && (
+              <aside className="space-y-4">
+                <div className="m3-card-20 border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-lowest)] p-4">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--m3-primary)]">
+                    Emit Live Telemetry Event
+                  </h3>
+                  <p className="mt-1 text-[11px] text-[var(--m3-on-surface-variant)]">
+                    Sends a real ReadingEvent into Rust LiveSessionTracker &amp; lindera NLP corpus.
+                  </p>
+                  <form onSubmit={handleSubmitReadingEvent} className="mt-3 space-y-2.5">
+                    <textarea
+                      rows={3}
+                      value={passageText}
+                      onChange={(e) => setPassageText(e.target.value)}
+                      placeholder="日本語の文やセリフを入力..."
+                      className="w-full rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-high)] px-3 py-2 text-xs focus:border-[var(--m3-primary)] focus:outline-none"
+                    />
+                    {surface === "manga" && (
+                      <label className="flex items-center justify-between text-xs text-[var(--m3-on-surface-variant)]">
+                        <span>Pages delta</span>
+                        <input
+                          type="number"
+                          min={0}
+                          value={passagePages}
+                          onChange={(e) =>
+                            setPassagePages(Math.max(0, Number.parseInt(e.target.value, 10) || 0))
+                          }
+                          className="w-20 rounded-lg border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-high)] px-2 py-1 text-right text-xs text-[var(--m3-on-surface)]"
+                        />
+                      </label>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={loggingEvent || !passageText.trim()}
+                      className="w-full rounded-full bg-[var(--m3-primary)] py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] hover:opacity-90 cursor-pointer disabled:opacity-50"
+                    >
+                      {loggingEvent ? "Recording..." : "Record Passage"}
+                    </button>
+                  </form>
+                </div>
 
-              <div className="m3-card-20 space-y-2 border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-lowest)] p-4 text-xs">
-                <h3 className="font-bold uppercase tracking-wider text-[var(--m3-on-surface-variant)]">
-                  Stream &amp; Integrity Diagnostics
-                </h3>
-                <div className="flex justify-between">
-                  <span className="text-[var(--m3-on-surface-variant)]">Source Kind</span>
-                  <span className="font-medium">{assetInfo?.sourceKind ?? "none"}</span>
+                <div className="m3-card-20 space-y-2 border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-lowest)] p-4 text-xs">
+                  <h3 className="font-bold uppercase tracking-wider text-[var(--m3-on-surface-variant)]">
+                    Stream &amp; Integrity Diagnostics
+                  </h3>
+                  <div className="flex justify-between">
+                    <span className="text-[var(--m3-on-surface-variant)]">Source Kind</span>
+                    <span className="font-medium">{assetInfo?.sourceKind ?? "none"}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[var(--m3-on-surface-variant)]">Resolved Stream</span>
+                    <span className="max-w-[170px] truncate font-mono text-[11px]">
+                      {streamUrl ?? "—"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[var(--m3-on-surface-variant)]">SHA-256</span>
+                    <span className="font-mono text-[11px]">
+                      {assetInfo?.mediaAssetSha256
+                        ? `${assetInfo.mediaAssetSha256.slice(0, 12)}…`
+                        : "Pending / Stream"}
+                    </span>
+                  </div>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-[var(--m3-on-surface-variant)]">Resolved Stream</span>
-                  <span className="max-w-[170px] truncate font-mono text-[11px]">
-                    {streamUrl ?? "—"}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[var(--m3-on-surface-variant)]">SHA-256</span>
-                  <span className="font-mono text-[11px]">
-                    {assetInfo?.mediaAssetSha256
-                      ? `${assetInfo.mediaAssetSha256.slice(0, 12)}…`
-                      : "Pending / Stream"}
-                  </span>
-                </div>
-              </div>
-            </aside>
+              </aside>
+            )}
           </div>
         )}
       </div>

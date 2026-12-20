@@ -15,6 +15,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { formatSessionSourceLabel } from "../dashboard/formatters";
 import type {
   AppServices,
   MediaCategory,
@@ -1191,10 +1192,12 @@ export function SentenceCorpusBrowser({
                                 </span>
                               </>
                             )}
-                            {s.source === "gsm_import" && (
+                            {(s.source === "gsm_import" ||
+                              s.source === "manual" ||
+                              s.source.startsWith("kyaru:epub")) && (
                               <>
                                 <span aria-hidden="true">·</span>
-                                <span>GSM</span>
+                                <span>{formatSessionSourceLabel(s.source)}</span>
                               </>
                             )}
                             {s.unknownWords.length > 0 && (

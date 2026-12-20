@@ -71,6 +71,8 @@ pub struct HoshiHighlight {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_furigana: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub color: HoshiHighlightColor,
     pub created_at: i64,
 }
@@ -107,6 +109,18 @@ pub struct HoshiEpubProgress {
     pub font_size: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_height: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub furigana_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizontal_padding: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -646,7 +660,7 @@ pub fn build_media_asset_info(unit: &Unit, store: &MediaAssetStore) -> MediaAsse
     }
 }
 
-fn validate_local_media_file(raw_path: &str) -> Result<(PathBuf, u64), DbError> {
+pub fn validate_local_media_file(raw_path: &str) -> Result<(PathBuf, u64), DbError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err(DbError::Validation(
@@ -869,7 +883,73 @@ pub async fn bind_unit_local_path(
         spawn_background_file_hash(db.clone(), unit.uid.clone(), canonical);
     }
 
-    Ok(build_media_asset_info(&unit, store))
+    let updated = maybe_backfill_unit_epub_metadata(db, store, &unit.uid).await;
+    Ok(build_media_asset_info(updated.as_ref().unwrap_or(&unit), store))
+}
+
+pub async fn maybe_backfill_unit_epub_metadata(
+    db: &DbHandle,
+    store: &MediaAssetStore,
+    unit_uid: &str,
+) -> Option<Unit> {
+    let uid_owned = unit_uid.trim().to_string();
+    if uid_owned.is_empty() {
+        return None;
+    }
+    let store_clone = store.clone();
+    let check = db
+        .read(move |conn| {
+            let unit = get_unit_by_uid(conn, &uid_owned)?;
+            let needs_title = unit.title.trim().is_empty();
+            let needs_chars = unit.character_count <= 0;
+            if !needs_title && !needs_chars {
+                return Ok(None);
+            }
+            let Some(path) = resolve_unit_backing_file(&unit, &store_clone)? else {
+                return Ok(None);
+            };
+            let is_epub = infer_asset_kind_and_mime(&path.to_string_lossy())
+                .map(|(k, _, _)| k == MediaAssetKind::Epub)
+                .unwrap_or(false);
+            if !is_epub {
+                return Ok(None);
+            }
+            let strip_opts = crate::epub::epub_strip_options_from_conn(conn);
+            Ok(Some((unit.uid, path, strip_opts)))
+        })
+        .await
+        .ok()??;
+
+    let (uid, path, strip_opts) = check;
+    let (cleaned_title, total_chars) =
+        crate::epub::parse_epub_summary_for_bind(&path, &uid, &strip_opts)
+            .await
+            .ok()?;
+
+    let title_for_db = cleaned_title.trim().to_string();
+    let chars_for_db = total_chars as i64;
+    if title_for_db.is_empty() && chars_for_db <= 0 {
+        return None;
+    }
+
+    let device_id = db.device_id().to_string();
+    let uid_write = uid.clone();
+    db.write(DbPriority::High, move |conn| {
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE units
+             SET title = CASE WHEN TRIM(title) = '' AND ?2 != '' THEN ?2 ELSE title END,
+                 character_count = CASE WHEN character_count <= 0 AND ?3 > 0 THEN ?3 ELSE character_count END,
+                 updated_at = ?4,
+                 updated_by_device_id = ?5
+             WHERE uid = ?1
+               AND ((TRIM(title) = '' AND ?2 != '') OR (character_count <= 0 AND ?3 > 0))",
+            params![uid_write, title_for_db, chars_for_db, now, device_id],
+        )?;
+        get_unit_by_uid(conn, &uid_write)
+    })
+    .await
+    .ok()
 }
 
 pub async fn bind_unit_stream_url(
@@ -922,7 +1002,8 @@ pub async fn bind_unit_uploaded_bytes(
         })
         .await?;
 
-    Ok(build_media_asset_info(&unit, store))
+    let updated = maybe_backfill_unit_epub_metadata(db, store, &unit.uid).await;
+    Ok(build_media_asset_info(updated.as_ref().unwrap_or(&unit), store))
 }
 
 pub async fn unbind_unit_media_asset(
@@ -1660,6 +1741,7 @@ mod tests {
                     offset: 12,
                     text: "閉鎖空間".to_string(),
                     text_furigana: Some("へいさくうかん".to_string()),
+                    note: Some("key concept".to_string()),
                     color: HoshiHighlightColor::Purple,
                     created_at: 1_700_000_000_000,
                 }],
@@ -1673,6 +1755,7 @@ mod tests {
                 book_id: Some("hoshi-book-1".to_string()),
                 font_size: Some(22.0),
                 layout_mode: Some("vertical".to_string()),
+                ..HoshiEpubProgress::default()
             }),
             ..UnitReaderProgress::default()
         };

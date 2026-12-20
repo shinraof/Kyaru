@@ -18,6 +18,8 @@ const KEY_HTTP_ENABLED: &str = "http_api_enabled";
 const KEY_HTTP_PORT: &str = "http_api_port";
 const KEY_HTTP_ALLOW_LAN: &str = "http_api_allow_lan";
 const KEY_HTTP_SCOPE: &str = "http_api_scope";
+const KEY_EPUB_STRIP_PUBLISHER_TAGS: &str = "epub_strip_publisher_tags";
+const KEY_EPUB_CUSTOM_STRIP_PATTERNS: &str = "epub_custom_strip_patterns";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +46,10 @@ pub struct TelemetryConfig {
     pub http_api_allow_lan: bool,
     #[serde(default = "default_http_scope")]
     pub http_api_scope: String,
+    #[serde(default = "default_epub_strip_publisher_tags")]
+    pub epub_strip_publisher_tags: bool,
+    #[serde(default)]
+    pub epub_custom_strip_patterns: Vec<String>,
 }
 
 fn default_rollover_hour() -> u8 {
@@ -71,6 +77,10 @@ fn default_http_scope() -> String {
     "automation".to_string()
 }
 
+fn default_epub_strip_publisher_tags() -> bool {
+    true
+}
+
 impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
@@ -85,6 +95,8 @@ impl Default for TelemetryConfig {
             http_api_port: default_http_port(),
             http_api_allow_lan: false,
             http_api_scope: default_http_scope(),
+            epub_strip_publisher_tags: default_epub_strip_publisher_tags(),
+            epub_custom_strip_patterns: Vec::new(),
         }
     }
 }
@@ -126,6 +138,30 @@ impl TelemetryConfig {
             "full" => "full".to_string(),
             _ => "automation".to_string(),
         };
+        let mut normalized_patterns = Vec::new();
+        for raw in out.epub_custom_strip_patterns {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() > 2 && trimmed.starts_with('/') && trimmed.ends_with('/') {
+                let body = &trimmed[1..trimmed.len() - 1];
+                if let Err(err) = regex::RegexBuilder::new(body).size_limit(1 << 16).build() {
+                    return Err(DbError::Validation(format!(
+                        "invalid epub strip regex '{}': {}",
+                        trimmed, err
+                    )));
+                }
+            }
+            let owned = trimmed.chars().take(200).collect::<String>();
+            if !normalized_patterns.contains(&owned) {
+                normalized_patterns.push(owned);
+                if normalized_patterns.len() >= 64 {
+                    break;
+                }
+            }
+        }
+        out.epub_custom_strip_patterns = normalized_patterns;
         Ok(out)
     }
 
@@ -160,7 +196,8 @@ pub fn load_telemetry_config(conn: &Connection) -> Result<TelemetryConfig, DbErr
             'day_rollover_hour', 'timezone_id', 'session_gap_seconds',
             'adaptive_tolerance', 'max_lookup_credit_seconds', 'clamp_repetitions',
             'extra_punctuation_regex', 'http_api_enabled', 'http_api_port',
-            'http_api_allow_lan', 'http_api_scope'
+            'http_api_allow_lan', 'http_api_scope',
+            'epub_strip_publisher_tags', 'epub_custom_strip_patterns'
         )",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -210,6 +247,23 @@ pub fn load_telemetry_config(conn: &Connection) -> Result<TelemetryConfig, DbErr
     if let Some(v) = map.get(KEY_HTTP_SCOPE) {
         cfg.http_api_scope = v.clone();
     }
+    if let Some(v) = map.get(KEY_EPUB_STRIP_PUBLISHER_TAGS) {
+        cfg.epub_strip_publisher_tags = !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        );
+    }
+    if let Some(v) = map.get(KEY_EPUB_CUSTOM_STRIP_PATTERNS) {
+        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(v) {
+            cfg.epub_custom_strip_patterns = parsed;
+        } else {
+            cfg.epub_custom_strip_patterns = v
+                .lines()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
 
     cfg.normalized()
 }
@@ -221,7 +275,7 @@ pub fn save_telemetry_config(
 ) -> Result<TelemetryConfig, DbError> {
     let norm = cfg.normalized()?;
     let now = chrono::Utc::now().timestamp_millis();
-    let pairs: [(&str, String); 11] = [
+    let pairs: [(&str, String); 13] = [
         (KEY_ROLLOVER_HOUR, norm.day_rollover_hour.to_string()),
         (KEY_TIMEZONE_ID, norm.timezone_id.clone()),
         (KEY_SESSION_GAP, norm.session_gap_seconds.to_string()),
@@ -245,6 +299,15 @@ pub fn save_telemetry_config(
             if norm.http_api_allow_lan { "1" } else { "0" }.to_string(),
         ),
         (KEY_HTTP_SCOPE, norm.http_api_scope.clone()),
+        (
+            KEY_EPUB_STRIP_PUBLISHER_TAGS,
+            norm.epub_strip_publisher_tags.to_string(),
+        ),
+        (
+            KEY_EPUB_CUSTOM_STRIP_PATTERNS,
+            serde_json::to_string(&norm.epub_custom_strip_patterns)
+                .unwrap_or_else(|_| "[]".to_string()),
+        ),
     ];
 
     let tx = conn.transaction()?;

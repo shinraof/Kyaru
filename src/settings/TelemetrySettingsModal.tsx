@@ -1,5 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Archive, Cloud, Loader2, Moon, Palette, Server, SlidersHorizontal, Sun, X } from "lucide-react";
+import { Archive, BookOpen, Cloud, Loader2, Moon, Palette, Server, SlidersHorizontal, Sparkles, Sun, Tag, X } from "lucide-react";
+import {
+  cleanEpubTitle,
+  SAMPLE_TAGGED_EPUB_TITLE,
+} from "../reader/epub/publisherTagStripper";
 import type {
   AppServices,
   HttpServerStatus,
@@ -33,6 +37,7 @@ export function TelemetrySettingsModal({
   const [toleranceInput, setToleranceInput] = useState("2.5");
   const [maxLookupInput, setMaxLookupInput] = useState("60");
   const [portInput, setPortInput] = useState("3031");
+  const [epubPatternsDraft, setEpubPatternsDraft] = useState("");
   const [status, setStatus] = useState<HttpServerStatus | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
@@ -44,6 +49,7 @@ export function TelemetrySettingsModal({
     setToleranceInput(String(c.adaptiveTolerance));
     setMaxLookupInput(String(c.maxLookupCreditSeconds));
     setPortInput(String(c.httpApiPort));
+    setEpubPatternsDraft((c.epubCustomStripPatterns ?? []).join("\n"));
   };
 
   useEffect(() => {
@@ -64,8 +70,8 @@ export function TelemetrySettingsModal({
       });
     void services
       .getSyncStatus()
-      .then((st) => {
-        if (!cancelled) setSyncStatus(st);
+      .then((s) => {
+        if (!cancelled) setSyncStatus(s);
       })
       .catch(() => {
         // Non-fatal on General tab if automation scope disables sync endpoints
@@ -83,6 +89,14 @@ export function TelemetrySettingsModal({
     const parsedTolerance = Number.parseFloat(toleranceInput);
     const parsedMaxLookup = Number.parseFloat(maxLookupInput);
     const parsedPort = Number.parseInt(portInput, 10);
+    const parsedCustomPatterns = Array.from(
+      new Set(
+        epubPatternsDraft
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, 64);
     const nextCfg: TelemetryConfig = {
       ...cfg,
       dayRolloverHour: Number.isFinite(parsedRollover) ? Math.min(23, Math.max(0, parsedRollover)) : cfg.dayRolloverHour,
@@ -90,6 +104,8 @@ export function TelemetrySettingsModal({
       adaptiveTolerance: Number.isFinite(parsedTolerance) ? Math.max(1, parsedTolerance) : cfg.adaptiveTolerance,
       maxLookupCreditSeconds: Number.isFinite(parsedMaxLookup) ? Math.max(0, parsedMaxLookup) : cfg.maxLookupCreditSeconds,
       httpApiPort: Number.isFinite(parsedPort) ? Math.min(65535, Math.max(1024, parsedPort)) : cfg.httpApiPort,
+      epubStripPublisherTags: cfg.epubStripPublisherTags ?? true,
+      epubCustomStripPatterns: parsedCustomPatterns,
     };
     setSaving(true);
     setSavedNotice(false);
@@ -337,6 +353,87 @@ export function TelemetrySettingsModal({
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 text-sm text-[var(--text-primary)]"
               />
             </label>
+
+            {/* EPUB Import & Tag Stripping */}
+            {(() => {
+              const draftList = epubPatternsDraft
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+              const preview = cleanEpubTitle(SAMPLE_TAGGED_EPUB_TITLE, null, {
+                enabled: cfg.epubStripPublisherTags ?? true,
+                customPatterns: draftList,
+              });
+              return (
+                <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
+                  <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                    <BookOpen className="h-4 w-4 text-[var(--accent)]" />
+                    EPUB Import &amp; Reader Title Cleanup
+                  </div>
+
+                  <label className="flex cursor-pointer items-start gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={cfg.epubStripPublisherTags ?? true}
+                      onChange={(e) =>
+                        setCfg({
+                          ...cfg,
+                          epubStripPublisherTags: e.target.checked,
+                        })
+                      }
+                      className="mt-0.5 rounded border-[var(--border-subtle)]"
+                    />
+                    <span>
+                      <span className="block font-medium text-[var(--text-primary)]">
+                        Strip publisher, imprint &amp; store bonus tags on EPUB import/open
+                      </span>
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        Non-destructive: original EPUB bytes &amp; SHA-256 hashes stay untouched for relinking.
+                      </span>
+                    </span>
+                  </label>
+
+                  <label className="block">
+                    <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                      Custom EPUB Strip Patterns (one per line: exact tag or /regex/)
+                    </span>
+                    <textarea
+                      value={epubPatternsDraft}
+                      onChange={(e) => setEpubPatternsDraft(e.target.value)}
+                      rows={3}
+                      placeholder={"【電子限定】\n/\\[MyStore-\\d+\\]/"}
+                      className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                    />
+                  </label>
+
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2">
+                    <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                      <Sparkles className="h-3 w-3 text-amber-400" />
+                      Live Preview
+                    </div>
+                    <div className="mt-1 text-[11px] text-[var(--text-muted)] line-through">
+                      {SAMPLE_TAGGED_EPUB_TITLE}
+                    </div>
+                    <div className="mt-0.5 font-semibold text-[var(--text-primary)]">
+                      {preview.cleaned}
+                    </div>
+                    {preview.strippedTags.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {preview.strippedTags.map((tag, idx) => (
+                          <span
+                            key={`${tag}-${idx}`}
+                            className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300"
+                          >
+                            <Tag className="h-2.5 w-2.5" />
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
 
             <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
               <div className="flex items-center justify-between">

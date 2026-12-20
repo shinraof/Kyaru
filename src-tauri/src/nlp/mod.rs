@@ -10,9 +10,9 @@ pub use gsm_import::{
 };
 pub use queries::{
     get_kanji_detail, get_linguistics_snapshot, AnkiRelookupLeech, AnkiTagRetention,
-    AnkiWorkRetention, DailyLookupDensityPoint, KanjiDetailResponse, KanjiGridCell,
-    KanjiWordMatch, LinguisticsQueryRequest, LinguisticsSnapshot, MiningCandidateRow,
-    NoveltyBucketPoint, SourceSentenceSample,
+    AnkiTotalRetention, AnkiWorkRetention, DailyLookupDensityPoint, KanjiDetailResponse,
+    KanjiGridCell, KanjiWordMatch, LinguisticsQueryRequest, LinguisticsSnapshot,
+    MiningCandidateRow, NoveltyBucketPoint, SourceSentenceSample,
 };
 pub use sentences::{
     bulk_modify_sentences_conn, export_sentences, get_comprehension_summary, get_sentence_context,

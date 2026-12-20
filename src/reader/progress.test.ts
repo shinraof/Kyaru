@@ -6,6 +6,8 @@ import {
   getMediaBadgeLabel,
   inferAssetKindFromName,
   inferSurfaceForWorkAndAsset,
+  normalizeEpubReaderTheme,
+  normalizeFuriganaMode,
   parseUnitReaderProgress,
 } from "./progress";
 
@@ -98,5 +100,25 @@ describe("reader progress helpers", () => {
     expect(inferAssetKindFromName("/media/ch01.cbz")).toBe("manga");
     expect(inferAssetKindFromName("ep02.mkv")).toBe("video");
     expect(inferAssetKindFromName("audio.m4b")).toBe("audio");
+  });
+
+  it("normalizes legacy EPUB reader themes to Kyaru Light/Dark and furigana modes", () => {
+    expect(normalizeEpubReaderTheme("kyaru-light", "dark")).toBe("kyaru-light");
+    expect(normalizeEpubReaderTheme("paper", "dark")).toBe("kyaru-light");
+    expect(normalizeEpubReaderTheme("sepia", "dark")).toBe("kyaru-light");
+    expect(normalizeEpubReaderTheme("kyaru-dark", "light")).toBe("kyaru-dark");
+    expect(normalizeEpubReaderTheme("night", "light")).toBe("kyaru-dark");
+    expect(normalizeEpubReaderTheme("oled", "light")).toBe("kyaru-dark");
+    expect(normalizeEpubReaderTheme("auto", "light")).toBe("kyaru-light");
+    expect(normalizeEpubReaderTheme("auto", "dark")).toBe("kyaru-dark");
+    expect(normalizeEpubReaderTheme(null, "light")).toBe("kyaru-light");
+    expect(normalizeEpubReaderTheme(undefined, "dark")).toBe("kyaru-dark");
+
+    expect(normalizeFuriganaMode("visible")).toBe("visible");
+    expect(normalizeFuriganaMode("dimmed")).toBe("dimmed");
+    expect(normalizeFuriganaMode("hover")).toBe("hover");
+    expect(normalizeFuriganaMode("hidden")).toBe("hidden");
+    expect(normalizeFuriganaMode("unknown")).toBe("visible");
+    expect(normalizeFuriganaMode(null)).toBe("visible");
   });
 });

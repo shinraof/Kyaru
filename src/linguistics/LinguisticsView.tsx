@@ -27,16 +27,40 @@ import {
 interface LinguisticsViewProps {
   services: AppServices;
   refreshNonce?: number;
+  activeSubTab?: LinguisticsTab;
+  onSubTabChange?: (tab: LinguisticsTab) => void;
+  embeddedInStats?: boolean;
 }
 
-type LinguisticsTab = "all" | "sentences" | "leeches" | "kanji" | "novelty" | "anki";
+export type LinguisticsTab =
+  | "all"
+  | "vocab"
+  | "sentences"
+  | "leeches"
+  | "kanji"
+  | "novelty"
+  | "anki";
 
-export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewProps) {
+export function LinguisticsView({
+  services,
+  refreshNonce = 0,
+  activeSubTab,
+  onSubTabChange,
+  embeddedInStats = false,
+}: LinguisticsViewProps) {
   const [snapshot, setSnapshot] = useState<LinguisticsSnapshot | null>(null);
   const [comprehension, setComprehension] = useState<ComprehensionSummary | null>(null);
   const [comprehensionLoading, setComprehensionLoading] = useState(true);
   const [works, setWorks] = useState<WorkSummary[]>([]);
   const [subTab, setSubTab] = useState<LinguisticsTab>("all");
+  const effectiveSubTab = activeSubTab ?? subTab;
+  const setEffectiveSubTab = useCallback(
+    (nextTab: LinguisticsTab) => {
+      setSubTab(nextTab);
+      onSubTabChange?.(nextTab);
+    },
+    [onSubTabChange],
+  );
   const [workUid, setWorkUid] = useState<string>("");
   const [minLookups, setMinLookups] = useState<number>(1);
   const [kanjiSort, setKanjiSort] = useState<KanjiSortPreset>("frequency");
@@ -117,9 +141,9 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
         readabilityBucket: bucket,
         nonce: Date.now(),
       });
-      setSubTab("sentences");
+      setEffectiveSubTab("sentences");
     },
-    [],
+    [setEffectiveSubTab],
   );
 
   const handleInspectKanji = useCallback(
@@ -152,27 +176,34 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
 
   if (loading && !snapshot) {
     return (
-      <div className="flex h-full items-center justify-center">
+      <div className="flex h-full items-center justify-center py-16">
         <Loader2 className="h-6 w-6 animate-spin text-[var(--accent)]" />
       </div>
     );
   }
 
   return (
-    <div className="h-full overflow-y-auto p-6">
-      <div className="mx-auto max-w-7xl space-y-6">
+    <div className={embeddedInStats ? "" : "h-full overflow-y-auto p-6"}>
+      <div className={embeddedInStats ? "space-y-6" : "mx-auto max-w-7xl space-y-6"}>
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight text-[var(--m3-on-surface)]">
-              Vocabulary, Kanji &amp; Anki Intelligence
-            </h1>
+          {embeddedInStats ? (
             <p className="text-xs text-[var(--m3-on-surface-variant)]">
               Full-sentence corpus, i+1 comprehension, lookup leeches, kanji Zipf grid &amp; AnkiConnect mirror
             </p>
-          </div>
+          ) : (
+            <div>
+              <h1 className="text-2xl font-bold tracking-tight text-[var(--m3-on-surface)]">
+                Vocabulary, Kanji &amp; Anki Intelligence
+              </h1>
+              <p className="text-xs text-[var(--m3-on-surface-variant)]">
+                Full-sentence corpus, i+1 comprehension, lookup leeches, kanji Zipf grid &amp; AnkiConnect mirror
+              </p>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="m3-connected-group text-xs">
+            {!embeddedInStats && (
+              <div className="m3-connected-group text-xs">
               {(
                 [
                   ["all", "Overview"],
@@ -186,14 +217,15 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
                 <button
                   key={id}
                   type="button"
-                  data-active={subTab === id}
-                  onClick={() => setSubTab(id)}
+                  data-active={effectiveSubTab === id}
+                  onClick={() => setEffectiveSubTab(id)}
                   className="m3-connected-btn px-3 py-1.5 font-medium cursor-pointer"
                 >
                   {label}
                 </button>
               ))}
-            </div>
+              </div>
+            )}
 
             <select
               value={workUid}
@@ -249,7 +281,7 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
 
         {snapshot && (
           <>
-            {subTab !== "sentences" && (
+            {effectiveSubTab !== "sentences" && (
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
                 <KpiCard label="Unique Words" value={snapshot.totalUniqueWords.toLocaleString()} />
                 <KpiCard label="Unique Kanji" value={snapshot.totalUniqueKanji.toLocaleString()} />
@@ -260,13 +292,13 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
                   value={`${snapshot.lookupToMinedConversionPct.toFixed(1)}%`}
                 />
                 <KpiCard
-                  label="Post-Mine Relookup"
+                  label="Post-Mining Lookup"
                   value={`${snapshot.postMiningRelookupRatePct.toFixed(1)}%`}
                 />
               </div>
             )}
 
-            {subTab === "all" && (
+            {(effectiveSubTab === "all" || effectiveSubTab === "vocab") && (
               <ComprehensionPanel
                 summary={comprehension}
                 loading={comprehensionLoading}
@@ -276,7 +308,7 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
               />
             )}
 
-            {subTab === "sentences" && (
+            {effectiveSubTab === "sentences" && (
               <SentenceCorpusBrowser
                 services={services}
                 works={works}
@@ -300,7 +332,9 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
               />
             )}
 
-            {(subTab === "all" || subTab === "leeches") && (
+            {(effectiveSubTab === "all" ||
+              effectiveSubTab === "vocab" ||
+              effectiveSubTab === "leeches") && (
               <MiningCandidatesPanel
                 candidates={snapshot.miningCandidates}
                 minLookups={minLookups}
@@ -309,7 +343,7 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
               />
             )}
 
-            {(subTab === "all" || subTab === "kanji") && (
+            {(effectiveSubTab === "all" || effectiveSubTab === "kanji") && (
               <KanjiGridPanel
                 services={services}
                 workUid={workUid || null}
@@ -321,7 +355,7 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
               />
             )}
 
-            {(subTab === "all" || subTab === "novelty") && (
+            {(effectiveSubTab === "all" || effectiveSubTab === "novelty") && (
               <NoveltyDensityPanel
                 noveltyCurve={snapshot.noveltyCurve}
                 lookupDensity={snapshot.lookupDensity}
@@ -331,9 +365,10 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
               />
             )}
 
-            {(subTab === "all" || subTab === "anki") && (
+            {(effectiveSubTab === "all" || effectiveSubTab === "anki") && (
               <AnkiAnalyticsPanel
                 services={services}
+                totalRetention={snapshot.ankiTotalRetention}
                 relookupLeeches={snapshot.relookupLeeches}
                 retentionByWork={snapshot.ankiRetentionByWork}
                 retentionByTag={snapshot.ankiRetentionByTag}
@@ -356,7 +391,7 @@ export function LinguisticsView({ services, refreshNonce = 0 }: LinguisticsViewP
             ...opts,
             nonce: Date.now(),
           });
-          setSubTab("sentences");
+          setEffectiveSubTab("sentences");
         }}
       />
 

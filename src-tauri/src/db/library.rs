@@ -10,8 +10,8 @@ use uuid::Uuid;
 use super::error::DbError;
 use super::models::{
     ApplyMetadataImportInput, CreateTagInput, CreateWorkInput, LibrarySnapshot,
-    LibrarySnapshotRequest, MediaCategory, Tag, TagNamespace, TrackingStatus, Unit, UnitKind,
-    UpdateWorkInput, UpsertUnitInput, Work, WorkDetail, WorkStatus, WorkSummary,
+    LibrarySnapshotRequest, LibraryUiPreferences, MediaCategory, Tag, TagNamespace, TrackingStatus,
+    Unit, UnitKind, UpdateWorkInput, UpsertUnitInput, Work, WorkDetail, WorkStatus, WorkSummary,
 };
 
 fn now_ms() -> i64 {
@@ -270,7 +270,12 @@ pub fn get_library_snapshot(
             w.extra_data, w.created_at, w.updated_at, w.updated_by_device_id,
             COALESCE(u.unit_count, 0) AS unit_count,
             COALESCE(u.completed_unit_count, 0) AS completed_unit_count,
-            COALESCE(u.total_unit_chars, 0) AS total_unit_chars
+            COALESCE(u.total_unit_chars, 0) AS total_unit_chars,
+            s.first_activity_date AS first_activity_date,
+            s.last_activity_date AS last_activity_date,
+            COALESCE(s.logged_seconds, 0.0) AS logged_seconds,
+            COALESCE(s.logged_characters, 0) AS logged_characters,
+            COALESCE(s.session_count, 0) AS session_count
          FROM works w
          LEFT JOIN (
              SELECT work_id,
@@ -280,6 +285,16 @@ pub fn get_library_snapshot(
              FROM units
              GROUP BY work_id
          ) u ON u.work_id = w.id
+         LEFT JOIN (
+             SELECT work_id,
+                    MIN(anchor_date) AS first_activity_date,
+                    MAX(effective_end) AS last_activity_date,
+                    COALESCE(SUM(active_reading_seconds + lookup_seconds), 0.0) AS logged_seconds,
+                    COALESCE(SUM(characters_read), 0) AS logged_characters,
+                    COUNT(*) AS session_count
+             FROM sessions
+             GROUP BY work_id
+         ) s ON s.work_id = w.id
          WHERE (?1 = 1 OR w.status != 'Archived')
          ORDER BY w.updated_at DESC, w.id DESC";
 
@@ -309,6 +324,11 @@ pub fn get_library_snapshot(
                 unit_count: row.get("unit_count")?,
                 completed_unit_count: row.get("completed_unit_count")?,
                 total_unit_chars: row.get("total_unit_chars")?,
+                first_activity_date: row.get("first_activity_date")?,
+                last_activity_date: row.get("last_activity_date")?,
+                logged_seconds: row.get("logged_seconds")?,
+                logged_characters: row.get("logged_characters")?,
+                session_count: row.get("session_count")?,
             },
         ))
     })?;
@@ -321,6 +341,40 @@ pub fn get_library_snapshot(
     }
 
     Ok(LibrarySnapshot { works, tags })
+}
+
+const KEY_LIBRARY_UI_PREFS: &str = "library_ui_prefs";
+
+pub fn load_library_ui_prefs(conn: &Connection) -> Result<LibraryUiPreferences, DbError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![KEY_LIBRARY_UI_PREFS],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(json_str) = raw else {
+        return Ok(LibraryUiPreferences::default());
+    };
+    let parsed = serde_json::from_str::<LibraryUiPreferences>(&json_str).unwrap_or_default();
+    Ok(parsed.normalized())
+}
+
+pub fn save_library_ui_prefs(
+    conn: &Connection,
+    device_id: &str,
+    prefs: &LibraryUiPreferences,
+) -> Result<LibraryUiPreferences, DbError> {
+    let normalized = prefs.normalized();
+    let serialized = serde_json::to_string(&normalized)
+        .map_err(|e| DbError::Validation(format!("Failed to serialize library prefs: {e}")))?;
+    let now = now_ms();
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value, updated_at, updated_by_device_id)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![KEY_LIBRARY_UI_PREFS, serialized, now, device_id],
+    )?;
+    Ok(normalized)
 }
 
 pub fn get_work_detail(conn: &Connection, work_uid: &str) -> Result<WorkDetail, DbError> {
@@ -1701,5 +1755,146 @@ mod tests {
         assert_eq!(resolve_effective_character_target(0, &extra), 120_500);
         assert_eq!(resolve_effective_character_target(90_000, &extra), 90_000);
         assert_eq!(resolve_manual_reading_speed(&extra), Some(18_250.0));
+    }
+
+    #[tokio::test]
+    async fn library_snapshot_aggregates_session_activity_metrics() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("kyaru.db")).expect("open db");
+
+        let (logged_uid, unlogged_uid) = db
+            .write(DbPriority::High, |conn| {
+                let logged = create_work(
+                    conn,
+                    "dev",
+                    CreateWorkInput {
+                        title: "Logged Work".into(),
+                        variant: "".into(),
+                        category: MediaCategory::Reading,
+                        subcategory: "Novel".into(),
+                        status: WorkStatus::Active,
+                        tracking_status: TrackingStatus::Ongoing,
+                        language: "Japanese".into(),
+                        description: "".into(),
+                        character_count_target: 0,
+                        unit_count_target: 0,
+                        cover_blob_sha256: None,
+                        extra_data: BTreeMap::new(),
+                        tag_uids: vec![],
+                    },
+                )?;
+                let unlogged = create_work(
+                    conn,
+                    "dev",
+                    CreateWorkInput {
+                        title: "Unlogged Work".into(),
+                        variant: "".into(),
+                        category: MediaCategory::Watching,
+                        subcategory: "Anime".into(),
+                        status: WorkStatus::Active,
+                        tracking_status: TrackingStatus::NotStarted,
+                        language: "Japanese".into(),
+                        description: "".into(),
+                        character_count_target: 0,
+                        unit_count_target: 0,
+                        cover_blob_sha256: None,
+                        extra_data: BTreeMap::new(),
+                        tag_uids: vec![],
+                    },
+                )?;
+                conn.execute(
+                    "INSERT INTO sessions (uid, work_id, work_uid, source, category, anchor_date, date_precision, active_reading_seconds, lookup_seconds, characters_read, updated_at, updated_by_device_id)
+                     VALUES ('s1', ?1, ?2, 'manual', 'Reading', '2026-10-01', 'day', 600.0, 120.0, 2500, 1000, 'dev'),
+                            ('s2', ?1, ?2, 'kyaru:epub', 'Reading', '2026-11-01', 'month', 900.0, 60.0, 4000, 2000, 'dev')",
+                    params![logged.work.id, logged.work.uid],
+                )?;
+                Ok((logged.work.uid, unlogged.work.uid))
+            })
+            .await
+            .unwrap();
+
+        let snap = db
+            .read(|conn| {
+                get_library_snapshot(
+                    conn,
+                    &LibrarySnapshotRequest {
+                        include_archived: Some(true),
+                    },
+                )
+            })
+            .await
+            .unwrap();
+
+        let logged = snap.works.iter().find(|w| w.uid == logged_uid).unwrap();
+        assert_eq!(logged.first_activity_date.as_deref(), Some("2026-10-01"));
+        assert_eq!(logged.last_activity_date.as_deref(), Some("2026-11-30"));
+        assert!((logged.logged_seconds - 1680.0).abs() < 1e-6);
+        assert_eq!(logged.logged_characters, 6500);
+        assert_eq!(logged.session_count, 2);
+
+        let unlogged = snap.works.iter().find(|w| w.uid == unlogged_uid).unwrap();
+        assert_eq!(unlogged.first_activity_date, None);
+        assert_eq!(unlogged.last_activity_date, None);
+        assert!((unlogged.logged_seconds - 0.0).abs() < 1e-6);
+        assert_eq!(unlogged.logged_characters, 0);
+        assert_eq!(unlogged.session_count, 0);
+    }
+
+    #[tokio::test]
+    async fn library_ui_prefs_default_normalize_and_do_not_dirty_sync() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("kyaru.db")).expect("open db");
+
+        let initial = db.read(load_library_ui_prefs).await.unwrap();
+        assert_eq!(initial, LibraryUiPreferences::default());
+
+        let sort_json = serde_json::json!({
+            "keepArchivedLast": true,
+            "keepOngoingFirst": false,
+            "stages": [{ "id": "s1", "field": { "kind": "builtin", "field": "lastActivity" }, "direction": "desc" }]
+        });
+        let saved = db
+            .write_internal(DbPriority::Normal, move |conn| {
+                save_library_ui_prefs(
+                    conn,
+                    "dev",
+                    &LibraryUiPreferences {
+                        view_mode: "invalid".into(),
+                        grid_zoom: 240,
+                        include_archived: true,
+                        group_by_category: true,
+                        sort_config: Some(sort_json),
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.view_mode, "grid");
+        assert_eq!(saved.grid_zoom, 150);
+        assert!(saved.include_archived);
+        assert!(saved.group_by_category);
+
+        let reloaded = db.read(load_library_ui_prefs).await.unwrap();
+        assert_eq!(reloaded, saved);
+        assert!(!db.is_sync_dirty());
+
+        let clamped_low = db
+            .write_internal(DbPriority::Normal, |conn| {
+                save_library_ui_prefs(
+                    conn,
+                    "dev",
+                    &LibraryUiPreferences {
+                        view_mode: "list".into(),
+                        grid_zoom: 20,
+                        include_archived: false,
+                        group_by_category: false,
+                        sort_config: None,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(clamped_low.view_mode, "list");
+        assert_eq!(clamped_low.grid_zoom, 75);
     }
 }

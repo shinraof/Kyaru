@@ -34,6 +34,51 @@ export interface WorkSummary extends Omit<Work, "description"> {
   unitCount: number;
   completedUnitCount: number;
   totalUnitChars: number;
+  firstActivityDate: string | null;
+  lastActivityDate: string | null;
+  loggedSeconds: number;
+  loggedCharacters: number;
+  sessionCount: number;
+}
+
+export type LibrarySortDirection = "asc" | "desc";
+
+export type LibrarySortBuiltinField =
+  | "title"
+  | "updatedAt"
+  | "createdAt"
+  | "lastActivity"
+  | "firstActivity"
+  | "loggedSeconds"
+  | "loggedCharacters"
+  | "characterCountTarget"
+  | "unitCount"
+  | "trackingStatus"
+  | "category"
+  | "subcategory";
+
+export type LibrarySortField =
+  | { kind: "builtin"; field: LibrarySortBuiltinField }
+  | { kind: "extraData"; key: string };
+
+export interface LibrarySortStage {
+  id: string;
+  field: LibrarySortField;
+  direction: LibrarySortDirection;
+}
+
+export interface LibrarySortConfig {
+  keepArchivedLast: boolean;
+  keepOngoingFirst: boolean;
+  stages: LibrarySortStage[];
+}
+
+export interface LibraryUiPreferences {
+  viewMode: "grid" | "list";
+  gridZoom: number;
+  includeArchived: boolean;
+  groupByCategory: boolean;
+  sortConfig: LibrarySortConfig | null;
 }
 
 export interface CreateWorkInput {
@@ -183,6 +228,8 @@ export interface TelemetryConfig {
   httpApiPort: number;
   httpApiAllowLan: boolean;
   httpApiScope: "automation" | "full" | string;
+  epubStripPublisherTags: boolean;
+  epubCustomStripPatterns: string[];
 }
 
 export interface HttpServerStatus {
@@ -401,6 +448,8 @@ export interface LiveStatsSnapshot {
 
 export interface AppServices {
   getLibrarySnapshot(req?: LibrarySnapshotRequest): Promise<LibrarySnapshot>;
+  getLibraryPreferences(): Promise<LibraryUiPreferences>;
+  saveLibraryPreferences(prefs: LibraryUiPreferences): Promise<LibraryUiPreferences>;
   getWorkDetail(workUid: string): Promise<WorkDetail>;
   createWork(input: CreateWorkInput): Promise<WorkDetail>;
   updateWork(input: UpdateWorkInput): Promise<WorkDetail>;
@@ -415,6 +464,7 @@ export interface AppServices {
   getDashboardSnapshot(filter?: DashboardFilterRequest): Promise<DashboardSnapshot>;
   getDashboardRange(req: DashboardRangeRequest): Promise<DashboardRangeResponse>;
   getWorkTelemetry(workUid: string): Promise<WorkTelemetrySummary>;
+  listWorkSessions(workUid: string, limit?: number): Promise<SessionSummary[]>;
   getLiveStats(): Promise<LiveStatsSnapshot>;
   subscribeLiveStats(cb: (snap: LiveStatsSnapshot) => void): Promise<() => void>;
   logManualSession(input: ManualSessionInput): Promise<SessionSummary>;
@@ -431,6 +481,7 @@ export interface AppServices {
     url: string,
     headers?: Record<string, string>,
   ): Promise<string>;
+  uploadCoverBytes(bytes: Uint8Array): Promise<string>;
   previewCover(
     url: string,
     headers?: Record<string, string>,
@@ -513,6 +564,20 @@ export interface AppServices {
   ingestBreakEvent(event: BreakEventInput): Promise<LiveStatsSnapshot>;
   ingestLookupEvent(event: LookupEventInput): Promise<LiveStatsSnapshot>;
   ingestMiningEvent(event: MiningEventInput): Promise<LiveStatsSnapshot>;
+  openUnitEpub(unitUid: string): Promise<EpubBookManifest>;
+  loadUnitEpubChapter(unitUid: string, chapterIndex: number): Promise<EpubChapterContent>;
+  searchUnitEpub(unitUid: string, query: string, limit?: number): Promise<EpubSearchMatch[]>;
+  getUnitEpubResourceUrl(unitUid: string, epubPath: string): string;
+  inspectUploadedEpubFile(file: File): Promise<EpubImportPreview>;
+  inspectLocalEpubPath(localPath: string): Promise<EpubImportPreview>;
+  importUploadedEpubFile(
+    file: File,
+    target?: ImportEpubTargetInput,
+  ): Promise<ImportedEpubResult>;
+  importLocalEpubPath(
+    localPath: string,
+    target?: ImportEpubTargetInput,
+  ): Promise<ImportedEpubResult>;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -542,6 +607,7 @@ export interface HoshiHighlight {
   offset: number;
   text: string;
   textFurigana?: string | null;
+  note?: string | null;
   color: HoshiHighlightColor;
   createdAt: number;
 }
@@ -561,6 +627,121 @@ export interface HoshiEpubProgress {
   bookId?: string | null;
   fontSize?: number | null;
   layoutMode?: "vertical" | "horizontal" | string | null;
+  flowMode?: "paginated" | "continuous" | null;
+  lineHeight?: number | null;
+  furiganaMode?: "visible" | "dimmed" | "hover" | "hidden" | string | null;
+  readerTheme?:
+    | "kyaru-light"
+    | "kyaru-dark"
+    | "auto"
+    | "paper"
+    | "sepia"
+    | "night"
+    | "oled"
+    | string
+    | null;
+  fontFamily?: "mincho" | "gothic" | "system" | null;
+  horizontalPadding?: number | null;
+}
+
+export interface EpubTocEntry {
+  label: string;
+  href: string;
+  chapterIndex?: number | null;
+  charOffset?: number | null;
+  children: EpubTocEntry[];
+}
+
+export interface EpubSpineChapter {
+  index: number;
+  href: string;
+  id: string;
+  mediaType: string;
+  title?: string | null;
+  charCount: number;
+  cumulativeCharStart: number;
+  cumulativeCharEnd: number;
+}
+
+export interface EpubBookManifest {
+  unitUid: string;
+  bookId: string;
+  title: string;
+  rawTitle: string;
+  strippedTags: string[];
+  author?: string | null;
+  publisher?: string | null;
+  language?: string | null;
+  direction: "rtl" | "ltr" | string;
+  coverHref?: string | null;
+  totalChars: number;
+  spine: EpubSpineChapter[];
+  toc: EpubTocEntry[];
+  stylesheetHrefs: string[];
+}
+
+export interface EpubImportPreview {
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  rawTitle: string;
+  cleanedTitle: string;
+  strippedTags: string[];
+  author?: string | null;
+  publisher?: string | null;
+  language?: string | null;
+  bookId: string;
+  totalChars: number;
+  chapterCount: number;
+  direction: "rtl" | "ltr" | string;
+  suggestedWorkTitle: string;
+  suggestedUnitTitle: string;
+  suggestedNumberLabel: string;
+  suggestedUnitKind: UnitKind;
+  matchedWorkUid?: string | null;
+  matchedWorkTitle?: string | null;
+  coverPreviewDataUrl?: string | null;
+}
+
+export interface ImportEpubTargetInput {
+  workUid?: string | null;
+  workTitle?: string | null;
+  subcategory?: string | null;
+  language?: string | null;
+  unitKind?: UnitKind | null;
+  numberLabel?: string | null;
+  unitTitle?: string | null;
+  sortIndex?: number | null;
+}
+
+export interface ImportedEpubResult {
+  work: WorkDetail;
+  unit: Unit;
+  mediaAsset: MediaAssetInfo;
+  manifest: EpubBookManifest;
+  createdWork: boolean;
+  createdUnit: boolean;
+}
+
+export interface EpubChapterContent {
+  unitUid: string;
+  chapterIndex: number;
+  href: string;
+  baseDir: string;
+  bodyHtml: string;
+  scopedStyles: string;
+  charCount: number;
+  cumulativeCharStart: number;
+  cumulativeCharEnd: number;
+}
+
+export interface EpubSearchMatch {
+  chapterIndex: number;
+  chapterTitle?: string | null;
+  charOffset: number;
+  globalCharOffset: number;
+  snippet: string;
+  matchText: string;
 }
 
 export interface MangaReaderProgress {
@@ -821,6 +1002,22 @@ export interface AnkiTagRetention {
   postMiningRelookups: number;
 }
 
+export interface AnkiTotalRetention {
+  cardsCount: number;
+  matureCardsCount: number;
+  youngCardsCount: number;
+  reviewsCount: number;
+  passedReviewsCount: number;
+  retentionPct: number;
+  matureReviewsCount: number;
+  maturePassedReviewsCount: number;
+  matureRetentionPct: number;
+  youngReviewsCount: number;
+  youngPassedReviewsCount: number;
+  youngRetentionPct: number;
+  avgIntervalDays: number;
+}
+
 export interface LinguisticsSnapshot {
   totalUniqueWords: number;
   totalUniqueKanji: number;
@@ -837,6 +1034,7 @@ export interface LinguisticsSnapshot {
   kanjiGrid: KanjiGridCell[];
   noveltyCurve: NoveltyBucketPoint[];
   lookupDensity: DailyLookupDensityPoint[];
+  ankiTotalRetention: AnkiTotalRetention;
   ankiRetentionByWork: AnkiWorkRetention[];
   ankiRetentionByTag: AnkiTagRetention[];
 }

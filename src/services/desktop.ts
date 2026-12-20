@@ -13,9 +13,16 @@ import type {
   DashboardRangeResponse,
   DashboardSnapshot,
   DesktopFileDropHandler,
+  EpubBookManifest,
+  EpubChapterContent,
+  EpubImportPreview,
+  EpubSearchMatch,
   HeartbeatEventInput,
+  ImportedEpubResult,
+  ImportEpubTargetInput,
   LibrarySnapshot,
   LibrarySnapshotRequest,
+  LibraryUiPreferences,
   LiveStatsSnapshot,
   LookupEventInput,
   ManualSessionInput,
@@ -69,6 +76,12 @@ export function createDesktopServices(): AppServices {
     getLibrarySnapshot(req?: LibrarySnapshotRequest): Promise<LibrarySnapshot> {
       return invoke<LibrarySnapshot>("get_library_snapshot", { req: req ?? {} });
     },
+    getLibraryPreferences(): Promise<LibraryUiPreferences> {
+      return invoke<LibraryUiPreferences>("get_library_ui_prefs_cmd");
+    },
+    saveLibraryPreferences(prefs: LibraryUiPreferences): Promise<LibraryUiPreferences> {
+      return invoke<LibraryUiPreferences>("save_library_ui_prefs_cmd", { prefs });
+    },
     getWorkDetail(workUid: string): Promise<WorkDetail> {
       return invoke<WorkDetail>("get_work_detail", { workUid });
     },
@@ -112,6 +125,12 @@ export function createDesktopServices(): AppServices {
     },
     getWorkTelemetry(workUid: string): Promise<WorkTelemetrySummary> {
       return invoke<WorkTelemetrySummary>("get_work_telemetry_cmd", { workUid });
+    },
+    listWorkSessions(workUid: string, limit?: number): Promise<SessionSummary[]> {
+      return invoke<SessionSummary[]>("list_work_sessions_cmd", {
+        workUid,
+        limit: limit ?? null,
+      });
     },
     getLiveStats(): Promise<LiveStatsSnapshot> {
       return invoke<LiveStatsSnapshot>("get_live_stats_cmd");
@@ -160,6 +179,9 @@ export function createDesktopServices(): AppServices {
         url,
         headers: headers ?? null,
       });
+    },
+    uploadCoverBytes(bytes: Uint8Array): Promise<string> {
+      return invoke<string>("upload_cover_bytes_cmd", bytes);
     },
     previewCover(
       url: string,
@@ -431,6 +453,88 @@ export function createDesktopServices(): AppServices {
     },
     ingestMiningEvent(event: MiningEventInput): Promise<LiveStatsSnapshot> {
       return invoke<LiveStatsSnapshot>("ingest_mining_event_cmd", { event });
+    },
+    openUnitEpub(unitUid: string): Promise<EpubBookManifest> {
+      const assetBase = convertFileSrc(
+        `epub/${encodeURIComponent(unitUid)}`,
+        "kyaru-media",
+      ).replace(/\/+$/, "");
+      return invoke<EpubBookManifest>("open_unit_epub_cmd", {
+        unitUid,
+        assetBase,
+      });
+    },
+    loadUnitEpubChapter(
+      unitUid: string,
+      chapterIndex: number,
+    ): Promise<EpubChapterContent> {
+      const assetBase = convertFileSrc(
+        `epub/${encodeURIComponent(unitUid)}`,
+        "kyaru-media",
+      ).replace(/\/+$/, "");
+      return invoke<EpubChapterContent>("load_unit_epub_chapter_cmd", {
+        unitUid,
+        chapterIndex,
+        assetBase,
+      });
+    },
+    searchUnitEpub(
+      unitUid: string,
+      query: string,
+      limit?: number,
+    ): Promise<EpubSearchMatch[]> {
+      return invoke<EpubSearchMatch[]>("search_unit_epub_cmd", {
+        unitUid,
+        query,
+        limit: limit ?? null,
+      });
+    },
+    getUnitEpubResourceUrl(unitUid: string, epubPath: string): string {
+      const assetBase = convertFileSrc(
+        `epub/${encodeURIComponent(unitUid)}`,
+        "kyaru-media",
+      ).replace(/\/+$/, "");
+      const encodedPath = epubPath
+        .split("/")
+        .filter((s) => s.length > 0)
+        .map((s) => encodeURIComponent(s))
+        .join("/");
+      return `${assetBase}/${encodedPath}`;
+    },
+    async inspectUploadedEpubFile(file: File): Promise<EpubImportPreview> {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      return invoke<EpubImportPreview>("inspect_uploaded_epub_cmd", bytes, {
+        headers: {
+          "x-file-name": encodeURIComponent(file.name),
+        },
+      });
+    },
+    inspectLocalEpubPath(localPath: string): Promise<EpubImportPreview> {
+      return invoke<EpubImportPreview>("inspect_local_epub_cmd", { localPath });
+    },
+    async importUploadedEpubFile(
+      file: File,
+      target?: ImportEpubTargetInput,
+    ): Promise<ImportedEpubResult> {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const headers: Record<string, string> = {
+        "x-file-name": encodeURIComponent(file.name),
+      };
+      if (target) {
+        headers["x-import-target"] = encodeURIComponent(JSON.stringify(target));
+      }
+      return invoke<ImportedEpubResult>("import_uploaded_epub_cmd", bytes, {
+        headers,
+      });
+    },
+    importLocalEpubPath(
+      localPath: string,
+      target?: ImportEpubTargetInput,
+    ): Promise<ImportedEpubResult> {
+      return invoke<ImportedEpubResult>("import_local_epub_cmd", {
+        localPath,
+        target: target ?? null,
+      });
     },
   };
 }

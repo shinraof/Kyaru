@@ -54,6 +54,10 @@ export function createAutoWebServices(options?: {
 
   return {
     getLibrarySnapshot: (req) => resolveBackend().then((s) => s.getLibrarySnapshot(req)),
+    getLibraryPreferences: () =>
+      resolveBackend().then((s) => s.getLibraryPreferences()),
+    saveLibraryPreferences: (prefs) =>
+      resolveBackend().then((s) => s.saveLibraryPreferences(prefs)),
     getWorkDetail: (workUid) => resolveBackend().then((s) => s.getWorkDetail(workUid)),
     createWork: (input) => resolveBackend().then((s) => s.createWork(input)),
     updateWork: (input) => resolveBackend().then((s) => s.updateWork(input)),
@@ -72,6 +76,8 @@ export function createAutoWebServices(options?: {
     getDashboardRange: (req) => resolveBackend().then((s) => s.getDashboardRange(req)),
     getWorkTelemetry: (workUid) =>
       resolveBackend().then((s) => s.getWorkTelemetry(workUid)),
+    listWorkSessions: (workUid, limit) =>
+      resolveBackend().then((s) => s.listWorkSessions(workUid, limit)),
     getLiveStats: () => resolveBackend().then((s) => s.getLiveStats()),
     subscribeLiveStats: (cb) => resolveBackend().then((s) => s.subscribeLiveStats(cb)),
     logManualSession: (input) => resolveBackend().then((s) => s.logManualSession(input)),
@@ -84,6 +90,8 @@ export function createAutoWebServices(options?: {
       resolveBackend().then((s) => s.fetchExternalText(url, method, body, headers)),
     downloadAndStoreCover: (url, headers) =>
       resolveBackend().then((s) => s.downloadAndStoreCover(url, headers)),
+    uploadCoverBytes: (bytes) =>
+      resolveBackend().then((s) => s.uploadCoverBytes(bytes)),
     previewCover: (url, headers) =>
       resolveBackend().then((s) => s.previewCover(url, headers)),
     loadCoverUrl: (sha256) => resolveBackend().then((s) => s.loadCoverUrl(sha256)),
@@ -220,6 +228,52 @@ export function createAutoWebServices(options?: {
       resolveBackend().then((s) => {
         rememberAutoBackend(s);
         return s.ingestMiningEvent(event);
+      }),
+    openUnitEpub: (unitUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.openUnitEpub(unitUid);
+      }),
+    loadUnitEpubChapter: (unitUid, chapterIndex) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.loadUnitEpubChapter(unitUid, chapterIndex);
+      }),
+    searchUnitEpub: (unitUid, query, limit) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.searchUnitEpub(unitUid, query, limit);
+      }),
+    getUnitEpubResourceUrl: (unitUid, epubPath) => {
+      if (lastAutoResolvedBackend) {
+        return lastAutoResolvedBackend.getUnitEpubResourceUrl(unitUid, epubPath);
+      }
+      const encodedPath = epubPath
+        .split("/")
+        .filter((s) => s.length > 0)
+        .map((s) => encodeURIComponent(s))
+        .join("/");
+      return `/api/v1/units/${encodeURIComponent(unitUid)}/epub/assets/${encodedPath}`;
+    },
+    inspectUploadedEpubFile: (file) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.inspectUploadedEpubFile(file);
+      }),
+    inspectLocalEpubPath: (localPath) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.inspectLocalEpubPath(localPath);
+      }),
+    importUploadedEpubFile: (file, target) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.importUploadedEpubFile(file, target);
+      }),
+    importLocalEpubPath: (localPath, target) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.importLocalEpubPath(localPath, target);
       }),
   };
 }

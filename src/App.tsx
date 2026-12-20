@@ -2,29 +2,25 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
   BookOpen,
-  Languages,
   Moon,
   Plus,
   Radio,
   Settings,
   Sun,
-  Target,
 } from "lucide-react";
 import { KyaruLogo } from "./components/KyaruLogo";
 import { LogoStudioModal } from "./components/LogoStudioModal";
-import { DashboardView } from "./dashboard/DashboardView";
 import { formatDuration } from "./dashboard/formatters";
 import { QuickLogModal } from "./dashboard/QuickLogModal";
-import { GoalsView } from "./goals/GoalsView";
+import { StatsView, type StatsTabId } from "./dashboard/StatsView";
 import { LibraryView } from "./library/LibraryView";
-import { LinguisticsView } from "./linguistics/LinguisticsView";
 import { initServices } from "./services";
 import type { AppServices, LiveStatsSnapshot, WorkSummary } from "./services/types";
 import { ReaderShell } from "./reader/ReaderShell";
 import { TelemetrySettingsModal } from "./settings/TelemetrySettingsModal";
 import { ThemeProvider, useTheme } from "./theme/ThemeContext";
 
-type AppTab = "collection" | "dashboard" | "linguistics" | "goals";
+type AppTab = "collection" | "dashboard";
 
 const TABS: Array<{
   id: AppTab;
@@ -34,9 +30,7 @@ const TABS: Array<{
   icon: typeof BookOpen;
 }> = [
   { id: "collection", label: "Collection", shortLabel: "Library", windowLabel: "Collection", icon: BookOpen },
-  { id: "dashboard", label: "Dashboard", shortLabel: "Stats", windowLabel: "Dashboard", icon: BarChart3 },
-  { id: "linguistics", label: "Vocab & Kanji", shortLabel: "Vocab", windowLabel: "Vocab & Kanji", icon: Languages },
-  { id: "goals", label: "Goals", shortLabel: "Goals", windowLabel: "Goals", icon: Target },
+  { id: "dashboard", label: "Stats", shortLabel: "Stats", windowLabel: "Stats", icon: BarChart3 },
 ];
 
 export default function App() {
@@ -51,6 +45,7 @@ export default function App() {
 function AppShell({ services }: { services: AppServices }) {
   const { mode, toggleMode } = useTheme();
   const [activeTab, setActiveTab] = useState<AppTab>("collection");
+  const [statsSubTab, setStatsSubTab] = useState<StatsTabId>("overview");
   const [showSettings, setShowSettings] = useState(false);
   const [showQuickLog, setShowQuickLog] = useState(false);
   const [showLogoStudio, setShowLogoStudio] = useState(false);
@@ -151,9 +146,11 @@ function AppShell({ services }: { services: AppServices }) {
           }
           onClose={() => {
             setActiveReaderTarget(null);
+            setExternalOpenWorkUid(null);
+            setStatsSubTab("overview");
+            setActiveTab("dashboard");
             setRefreshNonce((n) => n + 1);
-            const tab = TABS.find((t) => t.id === activeTab);
-            handleWindowTitle(tab ? tab.windowLabel : "Collection");
+            handleWindowTitle("Stats");
           }}
         />
       </div>
@@ -303,19 +300,12 @@ function AppShell({ services }: { services: AppServices }) {
             />
           )}
           {activeTab === "dashboard" && (
-            <DashboardView
+            <StatsView
               services={services}
               refreshNonce={refreshNonce}
-              onOpenReader={(workUid, unitUid) =>
-                setActiveReaderTarget({ workUid, unitUid })
-              }
+              activeSubTab={statsSubTab}
+              onSubTabChange={setStatsSubTab}
             />
-          )}
-          {activeTab === "linguistics" && (
-            <LinguisticsView services={services} refreshNonce={refreshNonce} />
-          )}
-          {activeTab === "goals" && (
-            <GoalsView services={services} refreshNonce={refreshNonce} />
           )}
         </main>
 

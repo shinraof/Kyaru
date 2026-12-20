@@ -28,6 +28,11 @@ function makeWork(
     unitCount: 0,
     completedUnitCount: 0,
     totalUnitChars: 0,
+    firstActivityDate: null,
+    lastActivityDate: null,
+    loggedSeconds: 0,
+    loggedCharacters: 0,
+    sessionCount: 0,
     ...overrides,
   };
 }
@@ -45,7 +50,7 @@ const corpus: WorkSummary[] = [
     subcategory: "Novel",
     trackingStatus: "Ongoing",
     tagUids: ["t-fantasy", "t-isekai"],
-    extraData: { Difficulty: "7/10", Cozy: "" },
+    extraData: { Difficulty: "7/10", Cozy: "", Publisher: "TO Books" },
   }),
   makeWork({
     uid: "w2",
@@ -54,7 +59,7 @@ const corpus: WorkSummary[] = [
     subcategory: "Manga",
     trackingStatus: "Complete",
     tagUids: [],
-    extraData: { Difficulty: "3/10", Cozy: "" },
+    extraData: { Difficulty: "3/10", Cozy: "", Publisher: "Kadokawa Shoten" },
   }),
   makeWork({
     uid: "w3",
@@ -87,6 +92,8 @@ describe("filterWorks true DNF and facet filtering", () => {
     const schemas = inferFacetSchemas(corpus);
     const state: LibraryFilterState = {
       searchQuery: "",
+      selectedCategories: [],
+      selectedTrackingStatuses: [],
       selectedTagUids: ["t-fantasy"],
       includeArchived: true,
       rules: [
@@ -114,13 +121,11 @@ describe("filterWorks true DNF and facet filtering", () => {
   });
 
   it("evaluates true DNF precedence where AND binds tighter than OR: A OR (B AND C)", () => {
-    // Rule A: subcategory == Manga (matches Yotsuba, even though Yotsuba fails C: Difficulty >= 8)
-    // OR Rule B: category == Playing
-    // AND Rule C: Difficulty >= 8 (matches Old Dropped VN, excludes Bookworm whose Difficulty is 7)
-    // Left-associative (A OR B) AND C would wrongly exclude Yotsuba; true DNF A OR (B AND C) includes Yotsuba + Old Dropped VN.
     const schemas = inferFacetSchemas(corpus);
     const state: LibraryFilterState = {
       searchQuery: "",
+      selectedCategories: [],
+      selectedTrackingStatuses: [],
       selectedTagUids: [],
       includeArchived: true,
       rules: [
@@ -153,5 +158,62 @@ describe("filterWorks true DNF and facet filtering", () => {
 
     const result = filterWorks(corpus, state, tags, schemas);
     expect(result.map((w) => w.title)).toEqual(["Yotsuba", "Old Dropped VN"]);
+  });
+
+  it("filters by quick category/status chips and startsWith/endsWith operators", () => {
+    const schemas = inferFacetSchemas(corpus);
+
+    const byChips = filterWorks(
+      corpus,
+      {
+        ...DEFAULT_FILTER_STATE,
+        includeArchived: true,
+        selectedCategories: ["Reading", "Playing"],
+        selectedTrackingStatuses: ["Complete", "Dropped"],
+      },
+      tags,
+      schemas,
+    );
+    expect(byChips.map((w) => w.title)).toEqual(["Yotsuba", "Old Dropped VN"]);
+
+    const byStartsWith = filterWorks(
+      corpus,
+      {
+        ...DEFAULT_FILTER_STATE,
+        rules: [
+          {
+            id: "sw1",
+            combinator: "AND",
+            negated: false,
+            field: { kind: "extraData", key: "Publisher" },
+            operator: "startsWith",
+            value: "kado",
+          },
+        ],
+      },
+      tags,
+      schemas,
+    );
+    expect(byStartsWith.map((w) => w.title)).toEqual(["Yotsuba"]);
+
+    const byEndsWith = filterWorks(
+      corpus,
+      {
+        ...DEFAULT_FILTER_STATE,
+        rules: [
+          {
+            id: "ew1",
+            combinator: "AND",
+            negated: false,
+            field: { kind: "tag" },
+            operator: "endsWith",
+            value: "kai",
+          },
+        ],
+      },
+      tags,
+      schemas,
+    );
+    expect(byEndsWith.map((w) => w.title)).toEqual(["Bookworm"]);
   });
 });

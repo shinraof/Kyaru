@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   formatDuration,
   formatPrecisionDate,
+  formatSessionSourceLabel,
   formatWorkSpeed,
   shiftIsoDate,
 } from "./formatters";
@@ -27,5 +28,17 @@ describe("dashboard formatters", () => {
     expect(formatPrecisionDate("2026-05-01", "month")).toBe("2026-05");
     expect(formatPrecisionDate("2026-01-01", "year")).toBe("2026");
     expect(shiftIsoDate("2026-03-01", -1)).toBe("2026-02-28");
+  });
+
+  it("formats user-facing session and sentence source labels", () => {
+    expect(formatSessionSourceLabel("kyaru:epub")).toBe("EPUB");
+    expect(formatSessionSourceLabel("kyaru:epub:v1")).toBe("EPUB");
+    expect(formatSessionSourceLabel("manual")).toBe("MANUAL");
+    expect(formatSessionSourceLabel("csv")).toBe("CSV");
+    expect(formatSessionSourceLabel("gsm_import")).toBe("GSM");
+    expect(formatSessionSourceLabel("http:telemetry")).toBe("API");
+    expect(formatSessionSourceLabel("live")).toBe("LIVE");
+    expect(formatSessionSourceLabel("")).toBe("");
+    expect(formatSessionSourceLabel("custom")).toBe("CUSTOM");
   });
 });

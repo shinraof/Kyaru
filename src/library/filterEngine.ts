@@ -1,4 +1,4 @@
-import type { Tag, WorkSummary } from "../services/types";
+import type { MediaCategory, Tag, TrackingStatus, WorkSummary } from "../services/types";
 import {
   getExtraDataEntry,
   parseLeadingNumber,
@@ -25,6 +25,8 @@ export type FilterField =
 export type FilterOperator =
   | "equals"
   | "contains"
+  | "startsWith"
+  | "endsWith"
   | "gt"
   | "gte"
   | "lt"
@@ -42,6 +44,8 @@ export interface FilterRule {
 
 export interface LibraryFilterState {
   searchQuery: string;
+  selectedCategories: MediaCategory[];
+  selectedTrackingStatuses: TrackingStatus[];
   selectedTagUids: string[];
   includeArchived: boolean;
   rules: FilterRule[];
@@ -49,6 +53,8 @@ export interface LibraryFilterState {
 
 export const DEFAULT_FILTER_STATE: LibraryFilterState = {
   searchQuery: "",
+  selectedCategories: [],
+  selectedTrackingStatuses: [],
   selectedTagUids: [],
   includeArchived: false,
   rules: [],
@@ -96,6 +102,11 @@ function compareNumeric(actual: number | null, op: FilterOperator, rawTarget: st
   if (actual === null) {
     return false;
   }
+  if (op === "has") return true;
+  if (op === "contains") return String(actual).includes(rawTarget.trim());
+  if (op === "startsWith") return String(actual).startsWith(rawTarget.trim());
+  if (op === "endsWith") return String(actual).endsWith(rawTarget.trim());
+
   const target = parseLeadingNumber(rawTarget);
   if (target === null) {
     return false;
@@ -111,10 +122,6 @@ function compareNumeric(actual: number | null, op: FilterOperator, rawTarget: st
       return actual < target;
     case "lte":
       return actual <= target;
-    case "contains":
-      return String(actual).includes(rawTarget.trim());
-    case "has":
-      return true;
   }
 }
 
@@ -131,6 +138,10 @@ function compareText(actual: string | undefined, op: FilterOperator, rawTarget: 
       return a === t;
     case "contains":
       return a.includes(t);
+    case "startsWith":
+      return a.startsWith(t);
+    case "endsWith":
+      return a.endsWith(t);
     case "gt":
     case "gte":
     case "lt":
@@ -154,6 +165,8 @@ function evaluateRule(
       if (!tag) return false;
       const name = tag.name.toLowerCase();
       if (rule.operator === "equals") return name === target;
+      if (rule.operator === "startsWith") return name.startsWith(target);
+      if (rule.operator === "endsWith") return name.endsWith(target);
       if (rule.operator === "has") return true;
       return name.includes(target);
     });
@@ -213,9 +226,19 @@ export function filterWorks(
     facetSchemas.map((f) => [f.key.trim().toLowerCase(), f.valueType]),
   );
   const normalizedQuery = state.searchQuery.trim().toLowerCase();
+  const categories = state.selectedCategories ?? [];
+  const statuses = state.selectedTrackingStatuses ?? [];
 
   return works.filter((work) => {
     if (!state.includeArchived && work.status === "Archived") {
+      return false;
+    }
+
+    if (categories.length > 0 && !categories.includes(work.category)) {
+      return false;
+    }
+
+    if (statuses.length > 0 && !statuses.includes(work.trackingStatus)) {
       return false;
     }
 

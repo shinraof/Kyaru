@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from "react";
-import { Plus, Trash2, X } from "lucide-react";
+import { useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { ImagePlus, Plus, Trash2, X } from "lucide-react";
 import type {
+  AppServices,
   CreateWorkInput,
   MediaCategory,
   Tag,
@@ -9,8 +10,11 @@ import type {
   Work,
   WorkStatus,
 } from "../services/types";
+import { CoverImage } from "./CoverImage";
+import { groupByTagNamespace } from "./tagGroups";
 
 interface WorkFormModalProps {
+  services: AppServices;
   existing?: { work: Work; tagUids: string[] } | null;
   tags: Tag[];
   onSubmit: (payload: {
@@ -41,6 +45,7 @@ const TRACKING_STATUSES: TrackingStatus[] = [
 ];
 
 export function WorkFormModal({
+  services,
   existing,
   tags,
   onSubmit,
@@ -48,6 +53,11 @@ export function WorkFormModal({
 }: WorkFormModalProps) {
   const [title, setTitle] = useState(existing?.work.title ?? "");
   const [variant, setVariant] = useState(existing?.work.variant ?? "");
+  const [coverBlobSha256, setCoverBlobSha256] = useState<string | null>(
+    existing?.work.coverBlobSha256 ?? null,
+  );
+  const [coverUploading, setCoverUploading] = useState(false);
+  const coverInputRef = useRef<HTMLInputElement>(null);
   const [category, setCategory] = useState<MediaCategory>(
     existing?.work.category ?? "Reading",
   );
@@ -90,6 +100,23 @@ export function WorkFormModal({
     setSelectedTagUids((prev) =>
       prev.includes(uid) ? prev.filter((x) => x !== uid) : [...prev, uid],
     );
+  };
+
+  const handleCoverFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setError(null);
+    setCoverUploading(true);
+    try {
+      const buf = await file.arrayBuffer();
+      const sha = await services.uploadCoverBytes(new Uint8Array(buf));
+      setCoverBlobSha256(sha);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCoverUploading(false);
+    }
   };
 
   const handleCategoryChange = (next: MediaCategory) => {
@@ -142,7 +169,7 @@ export function WorkFormModal({
             trackingStatus,
             language: language.trim() || "Japanese",
             description,
-            coverBlobSha256: existing.work.coverBlobSha256,
+            coverBlobSha256,
             characterCountTarget: charTarget,
             unitCountTarget: unitTarget,
             extraData,
@@ -161,6 +188,7 @@ export function WorkFormModal({
             trackingStatus,
             language: language.trim() || "Japanese",
             description,
+            coverBlobSha256,
             characterCountTarget: charTarget,
             unitCountTarget: unitTarget,
             extraData,
@@ -200,6 +228,48 @@ export function WorkFormModal({
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="flex items-center gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-3">
+            <CoverImage
+              services={services}
+              sha256={coverBlobSha256}
+              title={title || "Cover"}
+              className="h-20 w-14"
+            />
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-[var(--text-secondary)]">
+                Cover Image
+              </div>
+              <input
+                ref={coverInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                onChange={(e) => void handleCoverFile(e)}
+                className="hidden"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={coverUploading}
+                  onClick={() => coverInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50"
+                >
+                  <ImagePlus className="h-3.5 w-3.5" />
+                  {coverUploading ? "Uploading..." : "Upload Cover"}
+                </button>
+                {coverBlobSha256 && (
+                  <button
+                    type="button"
+                    disabled={coverUploading}
+                    onClick={() => setCoverBlobSha256(null)}
+                    className="rounded-lg px-2 py-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--danger)]"
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <label className="sm:col-span-2 block">
               <span className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
@@ -364,29 +434,33 @@ export function WorkFormModal({
           </div>
 
           {tags.length > 0 && (
-            <div>
-              <span className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
-                Tags
-              </span>
-              <div className="flex flex-wrap gap-1.5">
-                {tags.map((tag) => {
-                  const active = selectedTagUids.includes(tag.uid);
-                  return (
-                    <button
-                      key={tag.uid}
-                      type="button"
-                      onClick={() => toggleTag(tag.uid)}
-                      className={`rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
-                        active
-                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                          : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
-                      }`}
-                    >
-                      {tag.namespace}:{tag.name}
-                    </button>
-                  );
-                })}
-              </div>
+            <div className="space-y-2.5">
+              {groupByTagNamespace(tags, (t) => t.namespace).map((group) => (
+                <div key={group.namespace}>
+                  <span className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
+                    {group.label}
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {group.items.map((tag) => {
+                      const active = selectedTagUids.includes(tag.uid);
+                      return (
+                        <button
+                          key={tag.uid}
+                          type="button"
+                          onClick={() => toggleTag(tag.uid)}
+                          className={`rounded-full border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                            active
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                              : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
+                          }`}
+                        >
+                          {tag.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
 

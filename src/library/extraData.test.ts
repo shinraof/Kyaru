@@ -32,6 +32,11 @@ function makeWork(
     unitCount: 0,
     completedUnitCount: 0,
     totalUnitChars: 0,
+    firstActivityDate: null,
+    lastActivityDate: null,
+    loggedSeconds: 0,
+    loggedCharacters: 0,
+    sessionCount: 0,
   };
 }
 

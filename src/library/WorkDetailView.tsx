@@ -1,18 +1,42 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type FormEvent,
+} from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  Archive,
+  ArchiveRestore,
   ArrowLeft,
   BookOpen,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
+  Copy,
   Download,
   Edit3,
   FolderSync,
+  Gauge,
+  GitBranch,
+  ImagePlus,
   Link2,
   Plus,
   RefreshCw,
   Trash2,
 } from "lucide-react";
-import { formatDuration, formatWorkSpeed } from "../dashboard/formatters";
+import { CATEGORY_THEME_COLORS } from "../dashboard/ActivityFlowChart";
+import {
+  formatDuration,
+  formatPrecisionDate,
+  formatSessionSourceLabel,
+  formatWorkSpeed,
+} from "../dashboard/formatters";
 import { QuickLogModal } from "../dashboard/QuickLogModal";
 import { DiffMergeModal } from "../importers/DiffMergeModal";
 import { findRefreshableSource, type ProviderId } from "../importers";
@@ -24,21 +48,40 @@ import {
 } from "../reader/progress";
 import type {
   AppServices,
+  SessionSummary,
   TrackingStatus,
   Unit,
   UnitKind,
   WorkDetail,
+  WorkSummary,
   WorkTelemetrySummary,
 } from "../services/types";
-import { CoverImage } from "./CoverImage";
-import { resolveEffectiveCharacterTarget } from "./extraData";
-import { toWorkSummary } from "./workSummary";
 import { useTheme } from "../theme/ThemeContext";
+import { CoverImage } from "./CoverImage";
+import { CreateVariantModal } from "./CreateVariantModal";
+import { groupByTagNamespace } from "./tagGroups";
+import {
+  resolveEffectiveCharacterTarget,
+  resolveManualReadingSpeed,
+} from "./extraData";
+import { ReadingSpeedModal } from "./ReadingSpeedModal";
+import { toWorkSummary } from "./workSummary";
+
+interface NavigationWorkItem {
+  uid: string;
+  title: string;
+  variant: string;
+}
 
 interface WorkDetailViewProps {
   services: AppServices;
   workUid: string;
   latestDetail?: WorkDetail | null;
+  navigationWorks?: NavigationWorkItem[];
+  siblingVariants?: WorkSummary[];
+  onSelectWork?: (workUid: string) => void;
+  onVariantCreated?: (detail: WorkDetail) => void;
+  onSessionsChanged?: () => void;
   onBack: () => void;
   onEditWork: (detail: WorkDetail) => void;
   onDetailChange: (detail: WorkDetail) => void;
@@ -63,10 +106,24 @@ function sortUnits(units: Unit[]): Unit[] {
   );
 }
 
+function isTextPacedWork(category: string, subcategory: string): boolean {
+  if (category === "Reading") return true;
+  if (category === "Playing") {
+    const lower = subcategory.trim().toLowerCase();
+    return lower.includes("visual novel") || lower.includes("vn") || lower.includes("novel") || lower.includes("text");
+  }
+  return false;
+}
+
 export function WorkDetailView({
   services,
   workUid,
   latestDetail,
+  navigationWorks = [],
+  siblingVariants = [],
+  onSelectWork,
+  onVariantCreated,
+  onSessionsChanged,
   onBack,
   onEditWork,
   onDetailChange,
@@ -77,7 +134,17 @@ export function WorkDetailView({
   const { activateWorkCover, clearWorkCover } = useTheme();
   const [detail, setDetail] = useState<WorkDetail | null>(null);
   const [telemetry, setTelemetry] = useState<WorkTelemetrySummary | null>(null);
+  const [workSessions, setWorkSessions] = useState<SessionSummary[]>([]);
   const [showQuickLog, setShowQuickLog] = useState(false);
+  const [showSpeedModal, setShowSpeedModal] = useState(false);
+  const [speedSaving, setSpeedSaving] = useState(false);
+  const [showVariantModal, setShowVariantModal] = useState(false);
+  const [quickBusy, setQuickBusy] = useState(false);
+  const [copiedTitle, setCopiedTitle] = useState(false);
+  const [coverUploading, setCoverUploading] = useState(false);
+  const [coverDragOver, setCoverDragOver] = useState(false);
+  const coverInputRef = useRef<HTMLInputElement>(null);
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [bindingUnit, setBindingUnit] = useState<Unit | null>(null);
@@ -106,12 +173,14 @@ export function WorkDetailView({
     setLoading(true);
     setError(null);
     try {
-      const [data, tel] = await Promise.all([
+      const [data, tel, sess] = await Promise.all([
         services.getWorkDetail(workUid),
         services.getWorkTelemetry(workUid).catch(() => null),
+        services.listWorkSessions(workUid, 50).catch(() => []),
       ]);
       setDetail(data);
       setTelemetry(tel);
+      setWorkSessions(sess);
       onTitleChange(data.work.title);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -142,7 +211,7 @@ export function WorkDetailView({
     };
   }, [detail, services, activateWorkCover, clearWorkCover]);
 
-  // Synchronize immediately when parent edits work metadata/tags via WorkFormModal.
+  // Synchronize immediately when parent edits work metadata/tags via WorkFormModal or quick actions.
   useEffect(() => {
     if (latestDetail && latestDetail.work.uid === workUid) {
       setDetail(latestDetail);
@@ -163,6 +232,159 @@ export function WorkDetailView({
     const updated: WorkDetail = { ...detail, units: sortUnits(nextUnits) };
     setDetail(updated);
     onDetailChange(updated);
+  };
+
+  const persistWorkPatch = async (
+    patch: Partial<{
+      trackingStatus: TrackingStatus;
+      status: WorkDetail["work"]["status"];
+      coverBlobSha256: string | null;
+      extraData: Record<string, string>;
+    }>,
+    reloadTelemetry = false,
+  ) => {
+    if (!detail) return;
+    setError(null);
+    const updated = await services.updateWork({
+      uid: detail.work.uid,
+      title: detail.work.title,
+      variant: detail.work.variant,
+      category: detail.work.category,
+      subcategory: detail.work.subcategory,
+      status: patch.status ?? detail.work.status,
+      trackingStatus: patch.trackingStatus ?? detail.work.trackingStatus,
+      language: detail.work.language,
+      description: detail.work.description,
+      coverBlobSha256:
+        patch.coverBlobSha256 !== undefined
+          ? patch.coverBlobSha256
+          : detail.work.coverBlobSha256,
+      characterCountTarget: detail.work.characterCountTarget,
+      unitCountTarget: detail.work.unitCountTarget,
+      extraData: patch.extraData ?? detail.work.extraData,
+      tagUids: detail.tags.map((t) => t.uid),
+      expectedUpdatedAt: detail.work.updatedAt,
+    });
+    setDetail(updated);
+    onDetailChange(updated);
+    if (reloadTelemetry) {
+      const tel = await services.getWorkTelemetry(updated.work.uid).catch(() => null);
+      setTelemetry(tel);
+    }
+  };
+
+  const handleQuickTrackingChange = async (next: TrackingStatus) => {
+    setQuickBusy(true);
+    try {
+      await persistWorkPatch({ trackingStatus: next });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setQuickBusy(false);
+    }
+  };
+
+  const handleToggleArchive = async () => {
+    if (!detail) return;
+    setQuickBusy(true);
+    try {
+      const nextStatus = detail.work.status === "Archived" ? "Active" : "Archived";
+      await persistWorkPatch({ status: nextStatus });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setQuickBusy(false);
+    }
+  };
+
+  const handleCopyTitle = () => {
+    if (!detail) return;
+    void navigator.clipboard?.writeText(detail.work.title).catch(() => {});
+    setCopiedTitle(true);
+    window.setTimeout(() => setCopiedTitle(false), 1500);
+  };
+
+  const handleSaveReadingSpeed = async (cph: number | null) => {
+    if (!detail) return;
+    setSpeedSaving(true);
+    try {
+      const nextExtra: Record<string, string> = {};
+      for (const [k, v] of Object.entries(detail.work.extraData)) {
+        if (k.trim().toLowerCase() !== "reading speed") {
+          nextExtra[k] = v;
+        }
+      }
+      if (cph !== null && cph > 0) {
+        nextExtra["Reading speed"] = String(Math.round(cph));
+      }
+      await persistWorkPatch({ extraData: nextExtra }, true);
+    } finally {
+      setSpeedSaving(false);
+    }
+  };
+
+  const handleCreateVariant = async (variant: string) => {
+    if (!detail) return;
+    const created = await services.createWork({
+      title: detail.work.title,
+      variant,
+      category: detail.work.category,
+      subcategory: detail.work.subcategory,
+      status: "Active",
+      trackingStatus: "Not Started",
+      language: detail.work.language,
+      description: detail.work.description,
+      coverBlobSha256: detail.work.coverBlobSha256,
+      characterCountTarget: detail.work.characterCountTarget,
+      unitCountTarget: detail.work.unitCountTarget,
+      extraData: { ...detail.work.extraData },
+      tagUids: detail.tags.map((t) => t.uid),
+    });
+    if (onVariantCreated) {
+      onVariantCreated(created);
+    } else {
+      onDetailChange(created);
+    }
+  };
+
+  const handleCoverUploadFile = async (file: File) => {
+    if (!detail) return;
+    setError(null);
+    setCoverUploading(true);
+    try {
+      const buf = await file.arrayBuffer();
+      const sha = await services.uploadCoverBytes(new Uint8Array(buf));
+      await persistWorkPatch({ coverBlobSha256: sha });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCoverUploading(false);
+    }
+  };
+
+  const handleCoverInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (file) void handleCoverUploadFile(file);
+  };
+
+  const handleCoverDrop = (e: DragEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    setCoverDragOver(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) void handleCoverUploadFile(file);
+  };
+
+  const handleDeleteSession = async (sessionUid: string) => {
+    if (!window.confirm("Delete this logged session?")) return;
+    setError(null);
+    try {
+      await services.deleteSession(sessionUid);
+      await loadDetail();
+      onSessionsChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const openNewUnit = () => {
@@ -295,6 +517,27 @@ export function WorkDetailView({
   const totalUnitChars = units.reduce((acc, u) => acc + u.characterCount, 0);
   const completedUnits = units.filter((u) => u.trackingStatus === "Complete").length;
   const refreshSource = findRefreshableSource(work.extraData);
+  const manualSpeed = resolveManualReadingSpeed(work.extraData);
+  const showSpeedButton = isTextPacedWork(work.category, work.subcategory);
+  const trimmedSub = work.subcategory.trim();
+  const mediaType =
+    trimmedSub && trimmedSub.toLowerCase() !== "unknown"
+      ? trimmedSub
+      : work.category;
+  const trimmedVariant = work.variant.trim();
+  const distinctVariant =
+    trimmedVariant &&
+    trimmedVariant.toLowerCase() !== mediaType.toLowerCase() &&
+    trimmedVariant.toLowerCase() !== work.category.toLowerCase()
+      ? trimmedVariant
+      : "";
+  const navIndex = navigationWorks.findIndex((w) => w.uid === work.uid);
+  const prevWork = navIndex > 0 ? navigationWorks[navIndex - 1] : null;
+  const nextWork =
+    navIndex >= 0 && navIndex < navigationWorks.length - 1
+      ? navigationWorks[navIndex + 1]
+      : null;
+
   const resumeUnit =
     units
       .filter((u) => u.trackingStatus !== "Complete" && u.trackingStatus !== "Dropped")
@@ -330,14 +573,53 @@ export function WorkDetailView({
     <div className="h-full overflow-y-auto">
       <div className="mx-auto max-w-5xl space-y-6 p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={onBack}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            Back to Collection
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              Back to Collection
+            </button>
+
+            {navigationWorks.length > 1 && onSelectWork && (
+              <div className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-0.5">
+                <button
+                  type="button"
+                  disabled={!prevWork}
+                  onClick={() => prevWork && onSelectWork(prevWork.uid)}
+                  className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] disabled:opacity-35 cursor-pointer"
+                  aria-label="Previous work"
+                  title={prevWork ? `Previous: ${prevWork.title}` : "No previous work"}
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+                <select
+                  value={work.uid}
+                  onChange={(e) => onSelectWork(e.target.value)}
+                  aria-label="Jump to work"
+                  className="max-w-[200px] truncate bg-transparent px-1 py-0.5 text-xs text-[var(--text-primary)] focus:outline-none"
+                >
+                  {navigationWorks.map((item) => (
+                    <option key={item.uid} value={item.uid}>
+                      {item.variant ? `${item.title} (${item.variant})` : item.title}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!nextWork}
+                  onClick={() => nextWork && onSelectWork(nextWork.uid)}
+                  className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] disabled:opacity-35 cursor-pointer"
+                  aria-label="Next work"
+                  title={nextWork ? `Next: ${nextWork.title}` : "No next work"}
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
+            )}
+          </div>
 
           <div className="flex flex-wrap items-center gap-2">
             {resumeUnit && onOpenReader && (
@@ -364,7 +646,7 @@ export function WorkDetailView({
                     },
                   })
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-1.5 text-sm font-medium text-[var(--accent)] hover:bg-[var(--accent)]/25"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-1.5 text-sm font-medium text-[var(--accent)] hover:bg-[var(--accent)]/25 cursor-pointer"
               >
                 <RefreshCw className="h-4 w-4" />
                 Refresh ({refreshSource.provider.label})
@@ -373,7 +655,7 @@ export function WorkDetailView({
             <button
               type="button"
               onClick={() => setShowQuickLog(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-sm font-medium text-white hover:bg-[var(--accent-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-sm font-medium text-white hover:bg-[var(--accent-hover)] cursor-pointer"
             >
               <Clock className="h-4 w-4" />
               Log Session
@@ -381,23 +663,62 @@ export function WorkDetailView({
             <button
               type="button"
               onClick={() => setImportModalSource({ open: true, source: null })}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
             >
               <Download className="h-4 w-4" />
               Import / Enrich
             </button>
             <button
               type="button"
+              onClick={() => setShowVariantModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+            >
+              <GitBranch className="h-4 w-4" />
+              Create Variant
+            </button>
+            {showSpeedButton && (
+              <button
+                type="button"
+                onClick={() => setShowSpeedModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                title="Set custom reading speed override"
+              >
+                <Gauge className="h-4 w-4" />
+                {manualSpeed !== null
+                  ? `${Math.round(manualSpeed).toLocaleString()} cph`
+                  : "Reading Speed"}
+              </button>
+            )}
+            <button
+              type="button"
               onClick={() => onEditWork(detail)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
             >
               <Edit3 className="h-4 w-4" />
               Edit Work
             </button>
             <button
               type="button"
+              disabled={quickBusy}
+              onClick={() => void handleToggleArchive()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+            >
+              {work.status === "Archived" ? (
+                <>
+                  <ArchiveRestore className="h-4 w-4" />
+                  Unarchive
+                </>
+              ) : (
+                <>
+                  <Archive className="h-4 w-4" />
+                  Archive
+                </>
+              )}
+            </button>
+            <button
+              type="button"
               onClick={handleDeleteWork}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-3 py-1.5 text-sm text-[var(--danger)] hover:bg-[var(--danger)]/20"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-3 py-1.5 text-sm text-[var(--danger)] hover:bg-[var(--danger)]/20 cursor-pointer"
             >
               <Trash2 className="h-4 w-4" />
               Delete
@@ -414,42 +735,148 @@ export function WorkDetailView({
         <section className="m3-card-28 p-6">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="flex items-start gap-5">
-              <CoverImage
-                services={services}
-                sha256={work.coverBlobSha256}
-                title={work.title}
-                className="h-32 w-24 shadow-md"
-              />
+              <div className="relative">
+                <input
+                  ref={coverInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  onChange={handleCoverInputChange}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={coverUploading}
+                  onClick={() => coverInputRef.current?.click()}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setCoverDragOver(true);
+                  }}
+                  onDragLeave={() => setCoverDragOver(false)}
+                  onDrop={handleCoverDrop}
+                  aria-label="Change cover image"
+                  title="Click or drop an image file to change cover"
+                  className={`group relative block rounded-2xl focus:outline-none focus:ring-2 focus:ring-[var(--m3-primary)] cursor-pointer ${
+                    coverDragOver ? "ring-2 ring-[var(--m3-primary)]" : ""
+                  }`}
+                >
+                  <CoverImage
+                    services={services}
+                    sha256={work.coverBlobSha256}
+                    title={work.title}
+                    className="h-32 w-24 shadow-md"
+                  />
+                  <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 rounded-2xl bg-black/55 text-[10px] font-semibold text-white opacity-0 transition-opacity group-hover:opacity-100">
+                    <ImagePlus className="h-4 w-4" />
+                    {coverUploading ? "Uploading..." : "Change cover"}
+                  </span>
+                </button>
+              </div>
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                <h1 className="text-2xl font-bold tracking-tight text-[var(--m3-on-surface)]">
-                  {work.title}
-                </h1>
-                {work.variant && (
-                  <span className="rounded-full bg-[var(--m3-surface-high)] px-2.5 py-0.5 text-xs font-medium text-[var(--m3-on-surface-variant)]">
-                    {work.variant}
+                  <h1 className="text-2xl font-bold tracking-tight text-[var(--m3-on-surface)]">
+                    {work.title}
+                  </h1>
+                  <button
+                    type="button"
+                    onClick={handleCopyTitle}
+                    aria-label="Copy title"
+                    title={copiedTitle ? "Copied!" : "Copy title"}
+                    className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--m3-surface-high)] hover:text-[var(--m3-on-surface)] cursor-pointer"
+                  >
+                    {copiedTitle ? (
+                      <Check className="h-4 w-4 text-[var(--m3-primary)]" />
+                    ) : (
+                      <Copy className="h-4 w-4" />
+                    )}
+                  </button>
+                  {distinctVariant && (
+                    <span className="rounded-full bg-[var(--m3-surface-high)] px-2.5 py-0.5 text-xs font-medium text-[var(--m3-on-surface-variant)]">
+                      {distinctVariant}
+                    </span>
+                  )}
+                </div>
+
+                <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs text-[var(--m3-on-surface-variant)]">
+                  <select
+                    value={work.trackingStatus}
+                    disabled={quickBusy}
+                    aria-label="Work tracking status"
+                    onChange={(e) =>
+                      void handleQuickTrackingChange(e.target.value as TrackingStatus)
+                    }
+                    className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-primary)]"
+                  >
+                    {TRACKING_STATUSES.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                  <span
+                    title={`${work.category} · ${mediaType}`}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-2.5 py-0.5 font-medium text-[var(--m3-on-surface-variant)]"
+                  >
+                    <span
+                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{
+                        backgroundColor:
+                          CATEGORY_THEME_COLORS[work.category] ??
+                          "var(--m3-primary)",
+                      }}
+                    />
+                    <span>{mediaType}</span>
                   </span>
-                )}
-              </div>
-              <div className="mt-2.5 flex flex-wrap gap-2 text-xs text-[var(--m3-on-surface-variant)]">
-                <span className="rounded-full bg-[var(--m3-primary-container)] px-3 py-0.5 font-medium text-[var(--m3-on-primary-container)]">
-                  {work.category}
-                </span>
-                <span className="rounded-full bg-[var(--surface-2)] px-2.5 py-0.5">
-                  {work.subcategory}
-                </span>
-                <span className="rounded-full bg-[var(--surface-2)] px-2.5 py-0.5">
-                  {work.trackingStatus}
-                </span>
-                <span className="rounded-full bg-[var(--surface-2)] px-2.5 py-0.5">
-                  {work.language}
-                </span>
-                {work.status === "Archived" && (
-                  <span className="rounded-full bg-[var(--warning)]/20 px-2.5 py-0.5 text-[var(--warning)]">
-                    Archived
+                  {mediaType.toLowerCase() !== work.category.toLowerCase() && (
+                    <span className="rounded-full bg-[var(--m3-primary-container)] px-3 py-0.5 font-medium text-[var(--m3-on-primary-container)]">
+                      {work.category}
+                    </span>
+                  )}
+                  {work.trackingStatus !== "Complete" && (
+                    <button
+                      type="button"
+                      disabled={quickBusy}
+                      onClick={() => void handleQuickTrackingChange("Complete")}
+                      className="inline-flex items-center gap-1 rounded-full border border-[var(--m3-primary)]/40 bg-[var(--m3-primary-container)] px-2.5 py-0.5 text-xs font-medium text-[var(--m3-on-primary-container)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                    >
+                      <CheckCircle2 className="h-3 w-3" />
+                      Mark Complete
+                    </button>
+                  )}
+                  <span className="rounded-full bg-[var(--surface-2)] px-2.5 py-0.5">
+                    {work.language}
                   </span>
+                  {work.status === "Archived" && (
+                    <span className="rounded-full bg-[var(--warning)]/20 px-2.5 py-0.5 text-[var(--warning)]">
+                      Archived
+                    </span>
+                  )}
+                </div>
+
+                {siblingVariants.length > 1 && onSelectWork && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                      Variants:
+                    </span>
+                    {siblingVariants.map((sv) => {
+                      const active = sv.uid === work.uid;
+                      return (
+                        <button
+                          key={sv.uid}
+                          type="button"
+                          disabled={active}
+                          onClick={() => onSelectWork(sv.uid)}
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                            active
+                              ? "bg-[var(--m3-primary)] text-[var(--m3-on-primary)]"
+                              : "border border-[var(--border-subtle)] bg-[var(--surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                          }`}
+                        >
+                          {sv.variant || "Original"}
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
-              </div>
               </div>
             </div>
 
@@ -482,20 +909,24 @@ export function WorkDetailView({
           )}
 
           {tags.length > 0 && (
-            <div className="mt-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] p-3">
-              <div className="mb-2 text-[11px] font-medium text-[var(--m3-on-surface-variant)]">
-                Tags ({tags.length})
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {tags.map((tag) => (
-                  <span
-                    key={tag.uid}
-                    className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-high)] px-2.5 py-0.5 text-xs text-[var(--m3-on-surface-variant)]"
-                  >
-                    {tag.namespace}:{tag.name}
-                  </span>
-                ))}
-              </div>
+            <div className="mt-4 space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] p-3">
+              {groupByTagNamespace(tags, (t) => t.namespace).map((group) => (
+                <div key={group.namespace} className="space-y-1">
+                  <div className="text-[11px] font-medium text-[var(--m3-on-surface-variant)]">
+                    {group.label} ({group.items.length})
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {group.items.map((tag) => (
+                      <span
+                        key={tag.uid}
+                        className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-high)] px-2.5 py-0.5 text-xs text-[var(--m3-on-surface-variant)]"
+                      >
+                        {tag.name}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
 
@@ -519,7 +950,9 @@ export function WorkDetailView({
                 </div>
               </div>
               <div>
-                <div className="text-[var(--text-muted)]">Reading / Study Speed</div>
+                <div className="text-[var(--text-muted)]">
+                  {manualSpeed !== null ? "Reading Speed (Custom)" : "Reading / Study Speed"}
+                </div>
                 <div className="mt-0.5 font-semibold text-[var(--text-primary)]">
                   {formatWorkSpeed(
                     telemetry.category,
@@ -544,7 +977,7 @@ export function WorkDetailView({
           {Object.keys(work.extraData).length > 0 && (
             <div className="mt-4 border-t border-[var(--border-subtle)] pt-4">
               <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                Facets & Metadata
+                Facets &amp; Metadata
               </h3>
               <div className="flex flex-wrap gap-2">
                 {Object.entries(work.extraData).map(([k, v]) => (
@@ -592,7 +1025,7 @@ export function WorkDetailView({
               <button
                 type="button"
                 onClick={openNewUnit}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)]"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] cursor-pointer"
               >
                 <Plus className="h-3.5 w-3.5" />
                 Add Unit
@@ -875,7 +1308,110 @@ export function WorkDetailView({
             </div>
           )}
         </section>
+
+        <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-6">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                Recent Sessions ({workSessions.length})
+              </h2>
+              <p className="text-xs text-[var(--text-muted)]">
+                Individual sessions logged for this work.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowQuickLog(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Log Session
+            </button>
+          </div>
+
+          {workSessions.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-6 text-center text-sm text-[var(--text-muted)]">
+              No sessions logged for this work yet.
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--border-subtle)]">
+              {workSessions.map((s) => {
+                const sourceLabel = formatSessionSourceLabel(s.source);
+                const totalSecs = s.activeReadingSeconds + s.lookupSeconds;
+                return (
+                  <div
+                    key={s.uid}
+                    className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
+                  >
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <span className="font-medium tabular-nums text-[var(--text-primary)]">
+                        {formatPrecisionDate(s.anchorDate, s.datePrecision)}
+                      </span>
+                      {sourceLabel && (
+                        <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[10px] font-semibold text-[var(--m3-on-surface-variant)]">
+                          {sourceLabel}
+                        </span>
+                      )}
+                      {s.unitLabel && (
+                        <span className="truncate rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                          {s.unitLabel}
+                        </span>
+                      )}
+                      {s.notes && (
+                        <span className="max-w-[260px] truncate text-[var(--text-muted)]">
+                          {s.notes}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-3 tabular-nums text-[var(--text-secondary)]">
+                      <span className="font-medium text-[var(--text-primary)]">
+                        {formatDuration(totalSecs)}
+                      </span>
+                      {s.charactersRead > 0 && (
+                        <span>{s.charactersRead.toLocaleString()} chars</span>
+                      )}
+                      {s.pagesRead > 0 && <span>{s.pagesRead} pp</span>}
+                      {s.lookupsCount > 0 && <span>{s.lookupsCount} lookups</span>}
+                      {s.cardsMined > 0 && <span>{s.cardsMined} mined</span>}
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteSession(s.uid)}
+                        aria-label="Delete session"
+                        title="Delete session"
+                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--danger)] cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       </div>
+
+      {showSpeedModal && (
+        <ReadingSpeedModal
+          workTitle={work.title}
+          currentSpeed={manualSpeed}
+          saving={speedSaving}
+          onSave={handleSaveReadingSpeed}
+          onClose={() => setShowSpeedModal(false)}
+        />
+      )}
+      {showVariantModal && (
+        <CreateVariantModal
+          workTitle={work.title}
+          existingVariants={
+            siblingVariants.length > 0
+              ? siblingVariants.map((sv) => sv.variant)
+              : [work.variant]
+          }
+          onConfirm={handleCreateVariant}
+          onClose={() => setShowVariantModal(false)}
+        />
+      )}
       {importModalSource.open && (
         <DiffMergeModal
           services={services}
@@ -894,7 +1430,10 @@ export function WorkDetailView({
           services={services}
           works={[toWorkSummary(detail)]}
           initialWorkUid={detail.work.uid}
-          onLogged={() => void loadDetail()}
+          onLogged={() => {
+            void loadDetail();
+            onSessionsChanged?.();
+          }}
           onClose={() => setShowQuickLog(false)}
         />
       )}

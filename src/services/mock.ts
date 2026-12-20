@@ -35,6 +35,7 @@ import type {
   KanjiSortPreset,
   LibrarySnapshot,
   LibrarySnapshotRequest,
+  LibraryUiPreferences,
   LinguisticsQueryRequest,
   LinguisticsSnapshot,
   LiveStatsSnapshot,
@@ -72,11 +73,30 @@ import type {
   UpdateWorkInput,
   UpsertUnitInput,
   WeekdayRhythmBin,
+  EpubBookManifest,
+  EpubChapterContent,
+  EpubImportPreview,
+  EpubSearchMatch,
+  ImportedEpubResult,
+  ImportEpubTargetInput,
+  UnitKind,
   Work,
   WorkDetail,
   WorkSummary,
   WorkTelemetrySummary,
 } from "./types";
+import {
+  cleanEpubTitle,
+  deriveWorkAndUnitFromTitle,
+  type EpubStripOptions,
+} from "../reader/epub/publisherTagStripper";
+import {
+  buildSeededBookwormEpub,
+  extractMockChapterSlice,
+  parseUploadedEpubInBrowser,
+  searchMockParsedEpub,
+  type MockParsedEpub,
+} from "./mockEpub";
 import { formatWindowTitle } from "./windowTitle";
 
 function makeUid(prefix: string, seq: number): string {
@@ -208,6 +228,17 @@ export function createMockServices(): AppServices {
         namespace: "genre",
         name: "Sci-Fi",
         color: "#ef4444",
+        updatedAt: nowMs,
+        updatedByDeviceId: "mock-device",
+      },
+    ],
+    [
+      "tag-bookworm",
+      {
+        uid: "tag-bookworm",
+        namespace: "tag",
+        name: "Bookworm",
+        color: "#a855f7",
         updatedAt: nowMs,
         updatedByDeviceId: "mock-device",
       },
@@ -356,7 +387,7 @@ export function createMockServices(): AppServices {
   ]);
 
   const workTags = new Map<string, string[]>([
-    ["work-bookworm", ["tag-fantasy", "tag-immersion"]],
+    ["work-bookworm", ["tag-fantasy", "tag-bookworm", "tag-immersion"]],
     ["work-yotsuba", ["tag-sol"]],
     ["work-frieren", ["tag-fantasy", "tag-immersion"]],
     ["work-yurugengo", ["tag-immersion"]],
@@ -427,49 +458,63 @@ export function createMockServices(): AppServices {
           "managed://1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b.epub",
         mediaAssetSha256:
           "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b",
-        readerProgressJson: JSON.stringify({
-          schemaVersion: 1,
-          activeSurface: "epub",
-          percentComplete: 42,
-          epub: {
-            bookmark: {
-              chapterIndex: 4,
-              progress: 0.42,
-              characterCount: 45360,
-            },
-            highlights: [
-              {
-                id: "hl-demo-1",
-                character: 1200,
-                offset: 14,
-                text: "植物紙",
-                textFurigana: "しょくぶつし",
-                color: "yellow",
-                createdAt: nowMs - 7_200_000,
+        readerProgressJson: (() => {
+          const seededBw =
+            typeof DOMParser !== "undefined"
+              ? buildSeededBookwormEpub("unit-bw-3")
+              : null;
+          const ch4 = seededBw?.parsed.chapters[4];
+          const ch4Mid = ch4
+            ? ch4.cumulativeCharStart + Math.round(ch4.charCount * 0.42)
+            : 45360;
+          return JSON.stringify({
+            schemaVersion: 1,
+            activeSurface: "epub",
+            percentComplete: 42,
+            epub: {
+              bookmark: {
+                chapterIndex: 4,
+                progress: 0.42,
+                characterCount: ch4Mid,
               },
-              {
-                id: "hl-demo-2",
-                character: 3820,
-                offset: 6,
-                text: "洗礼式",
-                textFurigana: "せんれいしき",
-                color: "purple",
-                createdAt: nowMs - 3_600_000,
+              highlights: [
+                {
+                  id: "hl-demo-1",
+                  character: seededBw?.plantPaperGlobalOffset ?? 62,
+                  offset: 3,
+                  text: "植物紙",
+                  textFurigana: "植物紙[しょくぶつし]",
+                  note: "First test batch with Lutz using plant bark fibers",
+                  color: "yellow",
+                  createdAt: nowMs - 7_200_000,
+                },
+                {
+                  id: "hl-demo-2",
+                  character: seededBw?.baptismGlobalOffset ?? 420,
+                  offset: 3,
+                  text: "洗礼式",
+                  textFurigana: "洗礼式[せんれいしき]",
+                  color: "purple",
+                  createdAt: nowMs - 3_600_000,
+                },
+              ],
+              sasayaki: {
+                lastPosition: 184.5,
+                delay: 0,
+                rate: 1.0,
+                volume: 0.9,
+                audioPath: "bookworm_vol3.m4b",
               },
-            ],
-            sasayaki: {
-              lastPosition: 184.5,
-              delay: 0,
-              rate: 1.0,
-              volume: 0.9,
-              audioPath: "bookworm_vol3.m4b",
+              fontSize: 20,
+              layoutMode: "vertical",
+              flowMode: "paginated",
+              furiganaMode: "visible",
+              fontFamily: "mincho",
             },
-            fontSize: 20,
-            layoutMode: "vertical",
-          },
-          updatedAt: nowMs - 1_800_000,
-          lastOpenedAt: nowMs - 1_800_000,
-        }),
+            updatedAt: nowMs - 1_800_000,
+            lastOpenedAt: nowMs - 1_800_000,
+          });
+        })(),
         createdAt: nowMs - 86_400_000 * 7,
         updatedAt: nowMs - 1_800_000,
         updatedByDeviceId: "mock-device",
@@ -783,6 +828,8 @@ export function createMockServices(): AppServices {
     httpApiPort: 48721,
     httpApiAllowLan: false,
     httpApiScope: "automation",
+    epubStripPublisherTags: true,
+    epubCustomStripPatterns: [],
   };
 
   let ankiConfig: AnkiSyncConfig = {
@@ -890,8 +937,47 @@ export function createMockServices(): AppServices {
       fileName: string;
       mimeType: string;
       assetKind: MediaAssetKind;
+      bytes?: Uint8Array;
     }
   >();
+
+  const mockParsedEpubCache = new Map<string, MockParsedEpub>();
+
+  const invalidateMockEpub = (unitUid: string): void => {
+    const existing = mockParsedEpubCache.get(unitUid);
+    if (existing && typeof URL.revokeObjectURL === "function") {
+      for (const u of existing.objectUrlsToRevoke) {
+        URL.revokeObjectURL(u);
+      }
+    }
+    mockParsedEpubCache.delete(unitUid);
+  };
+
+  const getMockEpubStripOptions = (): EpubStripOptions => ({
+    enabled: telemetryConfig.epubStripPublisherTags,
+    customPatterns: telemetryConfig.epubCustomStripPatterns ?? [],
+  });
+
+  const resolveMockParsedEpub = async (unitUid: string): Promise<MockParsedEpub> => {
+    const cached = mockParsedEpubCache.get(unitUid);
+    if (cached) return cached;
+    const unit = units.get(unitUid);
+    if (!unit) {
+      throw new Error(`Unit not found: ${unitUid}`);
+    }
+    const stripOptions = getMockEpubStripOptions();
+    const blob = mockMediaBlobs.get(unitUid);
+    let parsed: MockParsedEpub;
+    if (blob?.bytes && (blob.fileName.toLowerCase().endsWith(".epub") || blob.assetKind === "epub")) {
+      parsed = await parseUploadedEpubInBrowser(unitUid, blob.bytes, blob.fileName, stripOptions);
+    } else if (unit.mediaAssetUri && /\.epub(?:$|[?#])/i.test(unit.mediaAssetUri)) {
+      parsed = buildSeededBookwormEpub(unitUid, stripOptions).parsed;
+    } else {
+      throw new Error(`Unit '${unitUid}' does not have an EPUB asset bound`);
+    }
+    mockParsedEpubCache.set(unitUid, parsed);
+    return parsed;
+  };
 
   const buildMockAssetInfo = (unit: Unit): MediaAssetInfo => {
     const uri = unit.mediaAssetUri?.trim() || null;
@@ -941,12 +1027,74 @@ export function createMockServices(): AppServices {
 
   const liveListeners = new Set<(snap: LiveStatsSnapshot) => void>();
 
+  const computeEffectiveEndDate = (
+    anchorDate: string,
+    precision: SessionSummary["datePrecision"],
+  ): string => {
+    if (precision === "day") return anchorDate;
+    const [yStr, mStr] = anchorDate.split("-");
+    const y = Number.parseInt(yStr, 10) || 2026;
+    const m = Number.parseInt(mStr, 10) || 1;
+    if (precision === "year") {
+      return `${String(y).padStart(4, "0")}-12-31`;
+    }
+    const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
+  };
+
+  const LIBRARY_PREFS_STORAGE_KEY = "kyaru.libraryPrefs.v1";
+  const normalizeMockLibraryPrefs = (
+    raw: Partial<LibraryUiPreferences> | null | undefined,
+  ): LibraryUiPreferences => ({
+    viewMode: raw?.viewMode === "list" ? "list" : "grid",
+    gridZoom: Math.min(
+      150,
+      Math.max(75, Math.round(typeof raw?.gridZoom === "number" ? raw.gridZoom : 100)),
+    ),
+    includeArchived: Boolean(raw?.includeArchived),
+    groupByCategory: Boolean(raw?.groupByCategory),
+    sortConfig: raw?.sortConfig ?? null,
+  });
+  let libraryUiPrefs: LibraryUiPreferences = (() => {
+    try {
+      if (typeof localStorage !== "undefined") {
+        const raw = localStorage.getItem(LIBRARY_PREFS_STORAGE_KEY);
+        if (raw) {
+          return normalizeMockLibraryPrefs(JSON.parse(raw) as Partial<LibraryUiPreferences>);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return normalizeMockLibraryPrefs(null);
+  })();
+
   const buildWorkSummary = (w: Work): WorkSummary => {
     const wUnits = Array.from(units.values()).filter((u) => u.workUid === w.uid);
     const totalUnitChars = wUnits.reduce((acc, u) => acc + u.characterCount, 0);
     const completedUnitCount = wUnits.filter(
       (u) => u.trackingStatus === "Complete",
     ).length;
+
+    let firstActivityDate: string | null = null;
+    let lastActivityDate: string | null = null;
+    let loggedSeconds = 0;
+    let loggedCharacters = 0;
+    let sessionCount = 0;
+    for (const s of sessions) {
+      if (s.workUid !== w.uid) continue;
+      sessionCount += 1;
+      loggedSeconds += s.activeReadingSeconds + s.lookupSeconds;
+      loggedCharacters += s.charactersRead;
+      if (firstActivityDate === null || s.anchorDate < firstActivityDate) {
+        firstActivityDate = s.anchorDate;
+      }
+      const effEnd = computeEffectiveEndDate(s.anchorDate, s.datePrecision);
+      if (lastActivityDate === null || effEnd > lastActivityDate) {
+        lastActivityDate = effEnd;
+      }
+    }
+
     return {
       uid: w.uid,
       title: w.title,
@@ -967,6 +1115,11 @@ export function createMockServices(): AppServices {
       unitCount: wUnits.length,
       completedUnitCount,
       totalUnitChars,
+      firstActivityDate,
+      lastActivityDate,
+      loggedSeconds,
+      loggedCharacters,
+      sessionCount,
     };
   };
 
@@ -1264,6 +1417,7 @@ export function createMockServices(): AppServices {
     return "i4_plus";
   };
 
+  const seenExternalReadingKeys = new Set<string>();
   let mockSentences: SentenceRecord[] = [
     {
       uid: "sent-bk-1",
@@ -1711,6 +1865,27 @@ export function createMockServices(): AppServices {
         works: list,
         tags: Array.from(tags.values()).sort((a, b) => a.name.localeCompare(b.name)),
       };
+    },
+
+    async getLibraryPreferences(): Promise<LibraryUiPreferences> {
+      return { ...libraryUiPrefs };
+    },
+
+    async saveLibraryPreferences(
+      prefs: LibraryUiPreferences,
+    ): Promise<LibraryUiPreferences> {
+      libraryUiPrefs = normalizeMockLibraryPrefs(prefs);
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(
+            LIBRARY_PREFS_STORAGE_KEY,
+            JSON.stringify(libraryUiPrefs),
+          );
+        }
+      } catch {
+        // ignore storage errors
+      }
+      return { ...libraryUiPrefs };
     },
 
     async getWorkDetail(workUid: string): Promise<WorkDetail> {
@@ -2208,6 +2383,20 @@ export function createMockServices(): AppServices {
       };
     },
 
+    async listWorkSessions(workUid: string, limit = 50): Promise<SessionSummary[]> {
+      const clamped = Math.max(1, Math.min(500, limit));
+      return sessions
+        .filter((s) => s.workUid === workUid)
+        .sort((a, b) => {
+          const endA = computeEffectiveEndDate(a.anchorDate, a.datePrecision);
+          const endB = computeEffectiveEndDate(b.anchorDate, b.datePrecision);
+          if (endA !== endB) return endB.localeCompare(endA);
+          return b.updatedAt - a.updatedAt;
+        })
+        .slice(0, clamped)
+        .map((s) => ({ ...s }));
+    },
+
     async getLiveStats(): Promise<LiveStatsSnapshot> {
       return buildLiveStats();
     },
@@ -2287,7 +2476,22 @@ export function createMockServices(): AppServices {
     async updateTelemetryConfig(
       input: TelemetryConfig,
     ): Promise<TelemetryConfigResponse> {
-      telemetryConfig = { ...input };
+      const patterns = (input.epubCustomStripPatterns ?? [])
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const pat of patterns) {
+        if (pat.length > 2 && pat.startsWith("/") && pat.endsWith("/")) {
+          new RegExp(pat.slice(1, -1));
+        }
+      }
+      telemetryConfig = {
+        ...input,
+        epubStripPublisherTags: input.epubStripPublisherTags ?? true,
+        epubCustomStripPatterns: Array.from(new Set(patterns)).slice(0, 64),
+      };
+      for (const uid of Array.from(mockParsedEpubCache.keys())) {
+        invalidateMockEpub(uid);
+      }
       return {
         config: { ...telemetryConfig },
         httpServerStatus: {
@@ -2322,6 +2526,64 @@ export function createMockServices(): AppServices {
     async downloadAndStoreCover(url: string): Promise<string> {
       const sha = nextUid("cov");
       coverMap.set(sha, url);
+      return sha;
+    },
+
+    async uploadCoverBytes(bytes: Uint8Array): Promise<string> {
+      if (!bytes || bytes.length === 0) {
+        throw new Error("Empty image payload");
+      }
+      if (bytes.length > 20 * 1024 * 1024) {
+        throw new Error("Cover image exceeds 20 MB limit");
+      }
+      let mime = "";
+      if (
+        bytes.length >= 8 &&
+        bytes[0] === 0x89 &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x4e &&
+        bytes[3] === 0x47
+      ) {
+        mime = "image/png";
+      } else if (
+        bytes.length >= 3 &&
+        bytes[0] === 0xff &&
+        bytes[1] === 0xd8 &&
+        bytes[2] === 0xff
+      ) {
+        mime = "image/jpeg";
+      } else if (
+        bytes.length >= 6 &&
+        bytes[0] === 0x47 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x38
+      ) {
+        mime = "image/gif";
+      } else if (
+        bytes.length >= 12 &&
+        bytes[0] === 0x52 &&
+        bytes[1] === 0x49 &&
+        bytes[2] === 0x46 &&
+        bytes[3] === 0x46 &&
+        bytes[8] === 0x57 &&
+        bytes[9] === 0x45 &&
+        bytes[10] === 0x42 &&
+        bytes[11] === 0x50
+      ) {
+        mime = "image/webp";
+      } else {
+        throw new Error("Unsupported or invalid image format (use PNG, JPEG, WebP, or GIF)");
+      }
+
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      const dataUrl = `data:${mime};base64,${btoa(binary)}`;
+      const sha = nextUid("cov");
+      coverMap.set(sha, dataUrl);
       return sha;
     },
 
@@ -2483,6 +2745,21 @@ export function createMockServices(): AppServices {
         kanjiGrid: sortedKanji,
         noveltyCurve,
         lookupDensity,
+        ankiTotalRetention: {
+          cardsCount: 612,
+          matureCardsCount: 398,
+          youngCardsCount: 214,
+          reviewsCount: 2180,
+          passedReviewsCount: 1992,
+          retentionPct: 91.4,
+          matureReviewsCount: 1410,
+          maturePassedReviewsCount: 1313,
+          matureRetentionPct: 93.1,
+          youngReviewsCount: 770,
+          youngPassedReviewsCount: 679,
+          youngRetentionPct: 88.2,
+          avgIntervalDays: 29.6,
+        },
         ankiRetentionByWork: [
           {
             workUid: "work-bookworm",
@@ -3523,8 +3800,18 @@ export function createMockServices(): AppServices {
         throw new Error(`Unsupported media file extension for '${trimmed}'`);
       }
       mockMediaBlobs.delete(unitUid);
+      let backfilledTitle = unit.title;
+      if (meta.assetKind === "epub" && !backfilledTitle.trim()) {
+        const stem = trimmed.replace(/^.*[\\/]/, "").replace(/\.[^.]+$/, "");
+        backfilledTitle = cleanEpubTitle(
+          stem,
+          null,
+          getMockEpubStripOptions(),
+        ).cleaned;
+      }
       const updated: Unit = {
         ...unit,
+        title: backfilledTitle,
         mediaAssetUri: trimmed,
         mediaAssetSha256: computeMockSha256Hex(new TextEncoder().encode(trimmed)),
         updatedAt: Date.now(),
@@ -3580,19 +3867,46 @@ export function createMockServices(): AppServices {
       }
       const sha = computeMockSha256Hex(bytes);
       const managedUri = `managed://${sha}.${meta.ext}`;
+      const copyBytes = new Uint8Array(bytes);
       const objectUrl =
         typeof URL.createObjectURL === "function"
-          ? URL.createObjectURL(new Blob([bytes as BlobPart], { type: meta.mimeType }))
+          ? URL.createObjectURL(new Blob([copyBytes as BlobPart], { type: meta.mimeType }))
           : `mock://blob/${sha}.${meta.ext}`;
+      invalidateMockEpub(unitUid);
       mockMediaBlobs.set(unitUid, {
         objectUrl,
-        sizeBytes: bytes.length,
+        sizeBytes: copyBytes.length,
         fileName,
         mimeType: meta.mimeType,
         assetKind: meta.assetKind,
+        bytes: copyBytes,
       });
+
+      let backfilledTitle = unit.title;
+      let backfilledChars = unit.characterCount;
+      if (meta.assetKind === "epub" && (!backfilledTitle.trim() || backfilledChars <= 0)) {
+        try {
+          const parsed = await parseUploadedEpubInBrowser(
+            unitUid,
+            copyBytes,
+            fileName,
+            getMockEpubStripOptions(),
+          );
+          if (!backfilledTitle.trim() && parsed.manifest.title.trim()) {
+            backfilledTitle = parsed.manifest.title.trim();
+          }
+          if (backfilledChars <= 0 && parsed.manifest.totalChars > 0) {
+            backfilledChars = parsed.manifest.totalChars;
+          }
+        } catch {
+          // Leave existing metadata untouched on malformed EPUB upload
+        }
+      }
+
       const updated: Unit = {
         ...unit,
+        title: backfilledTitle,
+        characterCount: backfilledChars,
         mediaAssetUri: managedUri,
         mediaAssetSha256: sha,
         updatedAt: Date.now(),
@@ -3606,6 +3920,7 @@ export function createMockServices(): AppServices {
       if (!unit) {
         throw new Error(`Unit not found: ${unitUid}`);
       }
+      invalidateMockEpub(unitUid);
       mockMediaBlobs.delete(unitUid);
       const updated: Unit = {
         ...unit,
@@ -3828,12 +4143,24 @@ export function createMockServices(): AppServices {
     async ingestReadingEvents(
       events: ReadingEventInput[],
     ): Promise<LiveStatsSnapshot> {
+      const batchCharsBySession = new Map<(typeof sessions)[number], number>();
       for (const ev of events) {
         const work =
           (ev.workUid ? works.get(ev.workUid) : undefined) ??
           Array.from(works.values()).find((w) => w.title === ev.title) ??
           Array.from(works.values())[0];
         if (!work) continue;
+
+        const source = ev.source?.trim() || "live";
+        const extId = ev.externalLineId?.trim();
+        if (extId) {
+          const dedupeKey = `${source}::${extId}`;
+          if (seenExternalReadingKeys.has(dedupeKey)) {
+            continue;
+          }
+          seenExternalReadingKeys.add(dedupeKey);
+        }
+
         const unit = ev.unitUid ? units.get(ev.unitUid) : undefined;
         let session = sessions.find(
           (s) =>
@@ -3868,10 +4195,46 @@ export function createMockServices(): AppServices {
           };
           sessions.unshift(session);
         }
-        session.charactersRead += ev.rawText.trim().length;
+        const cleanChars = ev.rawText.replace(/[\s\u3000]+/g, "").length;
+        const tsMs = ev.timestampMs ?? Date.now();
+        session.charactersRead += cleanChars;
         session.pagesRead += Math.max(0, ev.pagesDelta ?? 0);
-        session.activeReadingSeconds += 5;
         session.updatedAt = Date.now();
+        batchCharsBySession.set(
+          session,
+          (batchCharsBySession.get(session) ?? 0) + cleanChars,
+        );
+        if (cleanChars > 0) {
+          mockSentences.unshift({
+            uid: nextUid("sent"),
+            sessionUid: session.uid,
+            workUid: work.uid,
+            workTitle: work.title,
+            unitUid: unit?.uid ?? null,
+            unitLabel: unit ? `#${unit.numberLabel}` : null,
+            timestampMs: tsMs,
+            logicalDate: today,
+            rawText: ev.rawText,
+            cleanedCharCount: cleanChars,
+            source,
+            tokenized: false,
+            uniqueWordCount: 0,
+            knownWordCount: 0,
+            unknownWordCount: 0,
+            readabilityBucket: "untokenized",
+            isMined: false,
+            ankiNoteIds: [],
+            unknownWords: [],
+          });
+        }
+      }
+      for (const [session, batchChars] of batchCharsBySession) {
+        if (batchChars > 0) {
+          session.activeReadingSeconds += Math.min(
+            120,
+            Math.max(1, Math.round(batchChars / 10)),
+          );
+        }
       }
       notifyLiveListeners();
       return buildLiveStats();
@@ -3976,6 +4339,452 @@ export function createMockServices(): AppServices {
       }
       notifyLiveListeners();
       return buildLiveStats();
+    },
+
+    async openUnitEpub(unitUid: string): Promise<EpubBookManifest> {
+      const parsed = await resolveMockParsedEpub(unitUid);
+      return {
+        ...parsed.manifest,
+        spine: parsed.manifest.spine.map((s) => ({ ...s })),
+        toc: parsed.manifest.toc.map((t) => ({ ...t })),
+      };
+    },
+
+    async loadUnitEpubChapter(
+      unitUid: string,
+      chapterIndex: number,
+    ): Promise<EpubChapterContent> {
+      const parsed = await resolveMockParsedEpub(unitUid);
+      const ch = parsed.chapters[chapterIndex];
+      if (!ch) {
+        throw new Error(`EPUB chapter index ${chapterIndex} out of range`);
+      }
+      return {
+        ...extractMockChapterSlice(ch),
+        unitUid,
+      };
+    },
+
+    async searchUnitEpub(
+      unitUid: string,
+      query: string,
+      limit?: number,
+    ): Promise<EpubSearchMatch[]> {
+      const parsed = await resolveMockParsedEpub(unitUid);
+      return searchMockParsedEpub(parsed, query, limit);
+    },
+
+    getUnitEpubResourceUrl(unitUid: string, epubPath: string): string {
+      const cached = mockParsedEpubCache.get(unitUid);
+      const cleaned = epubPath.replace(/^\/+/, "");
+      return (
+        cached?.resourceUrls.get(cleaned) ??
+        `mock://epub/${encodeURIComponent(unitUid)}/${cleaned}`
+      );
+    },
+
+    async inspectUploadedEpubFile(file: File): Promise<EpubImportPreview> {
+      const readFileBytes = async (f: File): Promise<Uint8Array> => {
+        if (typeof f.arrayBuffer === "function") {
+          return new Uint8Array(await f.arrayBuffer());
+        }
+        if (typeof FileReader !== "undefined") {
+          const ab = await new Promise<ArrayBuffer>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result as ArrayBuffer);
+            reader.onerror = () =>
+              reject(reader.error ?? new Error("Failed reading EPUB file"));
+            reader.readAsArrayBuffer(f);
+          });
+          return new Uint8Array(ab);
+        }
+        return new Uint8Array(await new Response(f).arrayBuffer());
+      };
+      const bytes = await readFileBytes(file);
+      if (bytes.length === 0) {
+        throw new Error("Uploaded EPUB file cannot be empty");
+      }
+      if (!/\.epub$/i.test(file.name.trim())) {
+        throw new Error(`Unsupported file type '${file.name}'; expected .epub`);
+      }
+      const sha256 = computeMockSha256Hex(bytes);
+      const stripOpts = getMockEpubStripOptions();
+      const parsed = await parseUploadedEpubInBrowser(
+        "preview",
+        bytes,
+        file.name,
+        stripOpts,
+      );
+      if (typeof URL.revokeObjectURL === "function") {
+        for (const u of parsed.objectUrlsToRevoke) {
+          URL.revokeObjectURL(u);
+        }
+      }
+      const derived = deriveWorkAndUnitFromTitle(
+        parsed.manifest.title,
+        parsed.series,
+        parsed.seriesIndex,
+        file.name,
+        stripOpts,
+      );
+      const matched = Array.from(works.values())
+        .filter((w) => w.category === "Reading")
+        .sort((a, b) => {
+          const va = a.variant.trim() === "" ? 0 : 1;
+          const vb = b.variant.trim() === "" ? 0 : 1;
+          return va - vb || b.updatedAt - a.updatedAt;
+        })
+        .find(
+          (w) =>
+            w.title.trim().toLowerCase() ===
+              derived.suggestedWorkTitle.toLowerCase() ||
+            cleanEpubTitle(w.title, null, stripOpts)
+              .cleaned.trim()
+              .toLowerCase() === derived.suggestedWorkTitle.toLowerCase(),
+        );
+      return {
+        fileName: file.name,
+        sizeBytes: bytes.length,
+        sha256,
+        rawTitle: parsed.manifest.rawTitle,
+        cleanedTitle: parsed.manifest.title,
+        strippedTags: parsed.manifest.strippedTags,
+        author: parsed.manifest.author ?? null,
+        publisher: parsed.manifest.publisher ?? null,
+        language: parsed.manifest.language ?? null,
+        bookId: parsed.manifest.bookId,
+        totalChars: parsed.manifest.totalChars,
+        chapterCount: parsed.manifest.spine.length,
+        direction: parsed.manifest.direction,
+        suggestedWorkTitle: derived.suggestedWorkTitle,
+        suggestedUnitTitle: derived.suggestedUnitTitle,
+        suggestedNumberLabel: derived.suggestedNumberLabel,
+        suggestedUnitKind: derived.suggestedUnitKind,
+        matchedWorkUid: matched?.uid ?? null,
+        matchedWorkTitle: matched?.title ?? null,
+        coverPreviewDataUrl: parsed.coverDataUrl ?? null,
+      };
+    },
+
+    async inspectLocalEpubPath(localPath: string): Promise<EpubImportPreview> {
+      const trimmed = localPath.trim();
+      if (!trimmed) {
+        throw new Error("Local EPUB path cannot be empty");
+      }
+      if (!/\.epub$/i.test(trimmed)) {
+        throw new Error(`File '${trimmed}' is not an .epub archive`);
+      }
+      const fileName = trimmed.replace(/^.*[\\/]/, "") || "local.epub";
+      const stem = fileName.replace(/\.[^.]+$/, "") || "Untitled EPUB";
+      const stripOpts = getMockEpubStripOptions();
+      const cleaned = cleanEpubTitle(stem, null, stripOpts);
+      const derived = deriveWorkAndUnitFromTitle(
+        cleaned.cleaned,
+        null,
+        null,
+        fileName,
+        stripOpts,
+      );
+      const matched = Array.from(works.values()).find(
+        (w) =>
+          w.category === "Reading" &&
+          cleanEpubTitle(w.title, null, stripOpts)
+            .cleaned.trim()
+            .toLowerCase() === derived.suggestedWorkTitle.toLowerCase(),
+      );
+      return {
+        fileName,
+        sizeBytes: 1_024_000,
+        sha256: computeMockSha256Hex(new TextEncoder().encode(trimmed)),
+        rawTitle: cleaned.raw,
+        cleanedTitle: cleaned.cleaned,
+        strippedTags: cleaned.strippedTags,
+        author: null,
+        publisher: null,
+        language: "ja",
+        bookId: `kyaru-epub-local-${fileName}`,
+        totalChars: 42_000,
+        chapterCount: 5,
+        direction: "rtl",
+        suggestedWorkTitle: derived.suggestedWorkTitle,
+        suggestedUnitTitle: derived.suggestedUnitTitle,
+        suggestedNumberLabel: derived.suggestedNumberLabel,
+        suggestedUnitKind: derived.suggestedUnitKind,
+        matchedWorkUid: matched?.uid ?? null,
+        matchedWorkTitle: matched?.title ?? null,
+        coverPreviewDataUrl: null,
+      };
+    },
+
+    async importUploadedEpubFile(
+      file: File,
+      target?: ImportEpubTargetInput,
+    ): Promise<ImportedEpubResult> {
+      const copyBytes =
+        typeof file.arrayBuffer === "function"
+          ? new Uint8Array(await file.arrayBuffer())
+          : typeof FileReader !== "undefined"
+            ? await new Promise<Uint8Array>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () =>
+                  resolve(new Uint8Array(reader.result as ArrayBuffer));
+                reader.onerror = () =>
+                  reject(reader.error ?? new Error("Failed reading EPUB file"));
+                reader.readAsArrayBuffer(file);
+              })
+            : new Uint8Array(await new Response(file).arrayBuffer());
+      if (copyBytes.length === 0) {
+        throw new Error("Uploaded EPUB file cannot be empty");
+      }
+      if (!/\.epub$/i.test(file.name.trim())) {
+        throw new Error(`Unsupported file type '${file.name}'; expected .epub`);
+      }
+      const sha256 = computeMockSha256Hex(copyBytes);
+      const stripOpts = getMockEpubStripOptions();
+      const parsed = await parseUploadedEpubInBrowser(
+        "import",
+        copyBytes,
+        file.name,
+        stripOpts,
+      );
+      const derived = deriveWorkAndUnitFromTitle(
+        parsed.manifest.title,
+        parsed.series,
+        parsed.seriesIndex,
+        file.name,
+        stripOpts,
+      );
+      const finalWorkTitle = target?.workTitle?.trim() || derived.suggestedWorkTitle;
+      const finalSubcategory = target?.subcategory?.trim() || "Light Novel";
+      const rawLang = (parsed.manifest.language ?? "").trim().toLowerCase();
+      const inferredLang =
+        rawLang === "ja" || rawLang.startsWith("ja-") || rawLang === "japanese"
+          ? "Japanese"
+          : rawLang === "en" || rawLang.startsWith("en-") || rawLang === "english"
+            ? "English"
+            : parsed.manifest.language?.trim() || "Japanese";
+      const finalLanguage = target?.language?.trim() || inferredLang;
+      const finalUnitKind: UnitKind = target?.unitKind ?? derived.suggestedUnitKind;
+      const finalNumberLabel =
+        target?.numberLabel?.trim() || derived.suggestedNumberLabel;
+      const finalUnitTitle = target?.unitTitle?.trim() || derived.suggestedUnitTitle;
+
+      let coverSha: string | null = null;
+      if (parsed.coverDataUrl) {
+        coverSha = nextUid("cov");
+        coverMap.set(coverSha, parsed.coverDataUrl);
+      }
+
+      const now = Date.now();
+      let work = target?.workUid?.trim()
+        ? works.get(target.workUid.trim())
+        : undefined;
+      if (!work) {
+        work = Array.from(works.values())
+          .filter((w) => w.category === "Reading")
+          .sort((a, b) => {
+            const va = a.variant.trim() === "" ? 0 : 1;
+            const vb = b.variant.trim() === "" ? 0 : 1;
+            return va - vb || b.updatedAt - a.updatedAt;
+          })
+          .find(
+            (w) =>
+              w.title.trim().toLowerCase() === finalWorkTitle.toLowerCase() ||
+              cleanEpubTitle(w.title, null, stripOpts)
+                .cleaned.trim()
+                .toLowerCase() === finalWorkTitle.toLowerCase(),
+          );
+      }
+      let createdWork = false;
+      if (!work) {
+        createdWork = true;
+        work = {
+          uid: nextUid("work"),
+          title: finalWorkTitle,
+          variant: "",
+          category: "Reading",
+          subcategory: finalSubcategory,
+          status: "Active",
+          trackingStatus: "Ongoing",
+          language: finalLanguage,
+          description: "",
+          coverBlobSha256: coverSha,
+          characterCountTarget: 0,
+          unitCountTarget: 0,
+          extraData: {},
+          createdAt: now,
+          updatedAt: now,
+          updatedByDeviceId: "mock-device",
+        };
+        works.set(work.uid, work);
+        workTags.set(work.uid, []);
+      } else if (!work.coverBlobSha256 && coverSha) {
+        work = { ...work, coverBlobSha256: coverSha, updatedAt: now };
+        works.set(work.uid, work);
+      }
+
+      const workUnits = Array.from(units.values()).filter(
+        (u) => u.workUid === work.uid,
+      );
+      const existingUnit =
+        workUnits.find((u) => u.mediaAssetSha256 === sha256) ??
+        workUnits.find(
+          (u) =>
+            !u.mediaAssetUri &&
+            finalNumberLabel !== "" &&
+            u.numberLabel.trim() === finalNumberLabel,
+        );
+      const nextSort =
+        workUnits.reduce((max, u) => Math.max(max, u.sortIndex), 0) + 1;
+
+      const createdUnit = !existingUnit;
+      const managedUri = `managed://${sha256}.epub`;
+      const unitUid = existingUnit?.uid ?? nextUid("unit");
+      const unit: Unit = {
+        uid: unitUid,
+        workUid: work.uid,
+        unitKind: existingUnit && !target?.unitKind ? existingUnit.unitKind : finalUnitKind,
+        sortIndex: target?.sortIndex ?? existingUnit?.sortIndex ?? nextSort,
+        numberLabel: finalNumberLabel,
+        title: finalUnitTitle,
+        characterCount: parsed.manifest.totalChars,
+        pageCount: existingUnit?.pageCount ?? 0,
+        durationSeconds: existingUnit?.durationSeconds ?? 0,
+        coverBlobSha256: existingUnit?.coverBlobSha256 ?? coverSha,
+        trackingStatus: existingUnit?.trackingStatus ?? "Ongoing",
+        mediaAssetUri: managedUri,
+        mediaAssetSha256: sha256,
+        readerProgressJson: existingUnit?.readerProgressJson ?? "{}",
+        createdAt: existingUnit?.createdAt ?? now,
+        updatedAt: now,
+        updatedByDeviceId: "mock-device",
+      };
+      units.set(unit.uid, unit);
+
+      const objectUrl =
+        typeof URL.createObjectURL === "function"
+          ? URL.createObjectURL(
+              new Blob([copyBytes as BlobPart], { type: "application/epub+zip" }),
+            )
+          : `mock://blob/${sha256}.epub`;
+      invalidateMockEpub(unit.uid);
+      mockMediaBlobs.set(unit.uid, {
+        objectUrl,
+        sizeBytes: copyBytes.length,
+        fileName: file.name,
+        mimeType: "application/epub+zip",
+        assetKind: "epub",
+        bytes: copyBytes,
+      });
+      const manifest = { ...parsed.manifest, unitUid: unit.uid };
+      mockParsedEpubCache.set(unit.uid, { ...parsed, manifest });
+
+      return {
+        work: buildWorkDetail(work.uid),
+        unit,
+        mediaAsset: buildMockAssetInfo(unit),
+        manifest,
+        createdWork,
+        createdUnit,
+      };
+    },
+
+    async importLocalEpubPath(
+      localPath: string,
+      target?: ImportEpubTargetInput,
+    ): Promise<ImportedEpubResult> {
+      const preview = await this.inspectLocalEpubPath(localPath);
+      const stripOpts = getMockEpubStripOptions();
+      const finalWorkTitle =
+        target?.workTitle?.trim() || preview.suggestedWorkTitle;
+      const finalSubcategory = target?.subcategory?.trim() || "Light Novel";
+      const finalLanguage = target?.language?.trim() || "Japanese";
+      const finalUnitKind: UnitKind =
+        target?.unitKind ?? preview.suggestedUnitKind;
+      const finalNumberLabel =
+        target?.numberLabel?.trim() || preview.suggestedNumberLabel;
+      const finalUnitTitle =
+        target?.unitTitle?.trim() || preview.suggestedUnitTitle;
+      const now = Date.now();
+
+      let work = target?.workUid?.trim()
+        ? works.get(target.workUid.trim())
+        : undefined;
+      if (!work) {
+        work = Array.from(works.values()).find(
+          (w) =>
+            w.category === "Reading" &&
+            cleanEpubTitle(w.title, null, stripOpts)
+              .cleaned.trim()
+              .toLowerCase() === finalWorkTitle.toLowerCase(),
+        );
+      }
+      let createdWork = false;
+      if (!work) {
+        createdWork = true;
+        work = {
+          uid: nextUid("work"),
+          title: finalWorkTitle,
+          variant: "",
+          category: "Reading",
+          subcategory: finalSubcategory,
+          status: "Active",
+          trackingStatus: "Ongoing",
+          language: finalLanguage,
+          description: "",
+          coverBlobSha256: null,
+          characterCountTarget: 0,
+          unitCountTarget: 0,
+          extraData: {},
+          createdAt: now,
+          updatedAt: now,
+          updatedByDeviceId: "mock-device",
+        };
+        works.set(work.uid, work);
+        workTags.set(work.uid, []);
+      }
+
+      const workUnits = Array.from(units.values()).filter(
+        (u) => u.workUid === work.uid,
+      );
+      const nextSort =
+        workUnits.reduce((max, u) => Math.max(max, u.sortIndex), 0) + 1;
+      const unitUid = nextUid("unit");
+      const seeded = buildSeededBookwormEpub(unitUid, stripOpts);
+      const unit: Unit = {
+        uid: unitUid,
+        workUid: work.uid,
+        unitKind: finalUnitKind,
+        sortIndex: target?.sortIndex ?? nextSort,
+        numberLabel: finalNumberLabel,
+        title: finalUnitTitle,
+        characterCount: seeded.parsed.manifest.totalChars,
+        pageCount: 0,
+        durationSeconds: 0,
+        coverBlobSha256: null,
+        trackingStatus: "Ongoing",
+        mediaAssetUri: localPath.trim(),
+        mediaAssetSha256: preview.sha256,
+        readerProgressJson: "{}",
+        createdAt: now,
+        updatedAt: now,
+        updatedByDeviceId: "mock-device",
+      };
+      units.set(unit.uid, unit);
+      const manifest: typeof seeded.parsed.manifest = {
+        ...seeded.parsed.manifest,
+        title: preview.cleanedTitle,
+        rawTitle: preview.rawTitle,
+        strippedTags: preview.strippedTags,
+      };
+      return {
+        work: buildWorkDetail(work.uid),
+        unit,
+        mediaAsset: buildMockAssetInfo(unit),
+        manifest,
+        createdWork,
+        createdUnit: true,
+      };
     },
   };
 }

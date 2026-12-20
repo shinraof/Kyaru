@@ -1,7 +1,11 @@
 import { useState } from "react";
 import { Trash2 } from "lucide-react";
 import type { SessionSummary } from "../services/types";
-import { formatDuration, formatPrecisionDate } from "./formatters";
+import {
+  formatDuration,
+  formatPrecisionDate,
+  formatSessionSourceLabel,
+} from "./formatters";
 
 interface RecentSessionsCardProps {
   sessions: SessionSummary[];
@@ -24,6 +28,7 @@ export function RecentSessionsCard({
       return (
         src === "live" ||
         src === "event" ||
+        src.startsWith("kyaru:") ||
         src.startsWith("reader:") ||
         src.startsWith("player:")
       );
@@ -43,7 +48,7 @@ export function RecentSessionsCard({
             Recent Sessions ({filteredSessions.length})
           </h2>
           <p className="text-xs text-[var(--m3-on-surface-variant)]">
-            Unified manual, Kechimochi/GSM, and live event-backed sessions.
+            Unified MANUAL, GSM, and EPUB reader sessions.
           </p>
         </div>
         <div className="flex flex-wrap gap-1.5 text-[11px]">
@@ -73,7 +78,7 @@ export function RecentSessionsCard({
 
       {filteredSessions.length === 0 ? (
         <div className="py-8 text-center text-xs text-[var(--m3-on-surface-variant)]">
-          No sessions match this filter. Click &ldquo;Log Session&rdquo; or connect an external tracker.
+          No sessions match this filter.
         </div>
       ) : (
         <div className="space-y-2.5">
@@ -98,7 +103,7 @@ export function RecentSessionsCard({
                     </span>
                   )}
                   <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[11px] text-[var(--m3-on-surface-variant)]">
-                    {s.category} · {s.subcategory} · {s.source}
+                    {s.category} · {s.subcategory} · {formatSessionSourceLabel(s.source)}
                   </span>
                   {s.workCategory !== s.category && (
                     <span className="rounded-full bg-[var(--m3-warning)]/15 px-2 py-0.5 text-[10px] font-medium text-[var(--m3-warning)]">

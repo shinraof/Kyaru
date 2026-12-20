@@ -938,6 +938,43 @@ fn compute_weekday_rhythm(day_map: &BTreeMap<String, HeatmapCell>) -> Vec<Weekda
         .collect()
 }
 
+fn session_summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+    let u_num: Option<String> = r.get(5)?;
+    let u_title: Option<String> = r.get(6)?;
+    let unit_label = match (u_num, u_title) {
+        (Some(n), Some(t)) => Some(format_unit_label(&n, &t)),
+        _ => None,
+    };
+    let cat_str: String = r.get(8)?;
+    let w_cat_str: String = r.get(9)?;
+    let sub_str: String = r.get(10)?;
+    let prec_str: String = r.get(12)?;
+    Ok(SessionSummary {
+        uid: r.get(0)?,
+        work_uid: r.get(1)?,
+        work_title: r.get(2)?,
+        work_variant: r.get(3)?,
+        unit_uid: r.get(4)?,
+        unit_label,
+        source: r.get(7)?,
+        category: MediaCategory::from_db(&cat_str).unwrap_or(MediaCategory::Reading),
+        work_category: MediaCategory::from_db(&w_cat_str).unwrap_or(MediaCategory::Reading),
+        subcategory: sub_str,
+        anchor_date: r.get(11)?,
+        date_precision: DatePrecision::from_db(&prec_str).unwrap_or(DatePrecision::Day),
+        active_reading_seconds: r.get(13)?,
+        lookup_seconds: r.get(14)?,
+        media_duration_seconds: r.get(15)?,
+        characters_read: r.get(16)?,
+        pages_read: r.get(17)?,
+        lookups_count: r.get(18)?,
+        cards_mined: r.get(19)?,
+        notes: r.get(20)?,
+        is_event_backed: r.get::<_, i64>(21)? == 1,
+        updated_at: r.get(22)?,
+    })
+}
+
 pub fn list_recent_sessions(
     conn: &Connection,
     limit: usize,
@@ -961,42 +998,7 @@ pub fn list_recent_sessions(
          ORDER BY s.effective_end DESC, s.precision_key_length ASC, s.id DESC
          LIMIT ?1",
     )?;
-    let rows = stmt.query_map(params![fetch_limit as i64], |r| {
-        let u_num: Option<String> = r.get(5)?;
-        let u_title: Option<String> = r.get(6)?;
-        let unit_label = match (u_num, u_title) {
-            (Some(n), Some(t)) => Some(format_unit_label(&n, &t)),
-            _ => None,
-        };
-        let cat_str: String = r.get(8)?;
-        let w_cat_str: String = r.get(9)?;
-        let sub_str: String = r.get(10)?;
-        let prec_str: String = r.get(12)?;
-        Ok(SessionSummary {
-            uid: r.get(0)?,
-            work_uid: r.get(1)?,
-            work_title: r.get(2)?,
-            work_variant: r.get(3)?,
-            unit_uid: r.get(4)?,
-            unit_label,
-            source: r.get(7)?,
-            category: MediaCategory::from_db(&cat_str).unwrap_or(MediaCategory::Reading),
-            work_category: MediaCategory::from_db(&w_cat_str).unwrap_or(MediaCategory::Reading),
-            subcategory: sub_str,
-            anchor_date: r.get(11)?,
-            date_precision: DatePrecision::from_db(&prec_str).unwrap_or(DatePrecision::Day),
-            active_reading_seconds: r.get(13)?,
-            lookup_seconds: r.get(14)?,
-            media_duration_seconds: r.get(15)?,
-            characters_read: r.get(16)?,
-            pages_read: r.get(17)?,
-            lookups_count: r.get(18)?,
-            cards_mined: r.get(19)?,
-            notes: r.get(20)?,
-            is_event_backed: r.get::<_, i64>(21)? == 1,
-            updated_at: r.get(22)?,
-        })
-    })?;
+    let rows = stmt.query_map(params![fetch_limit as i64], session_summary_from_row)?;
     let mut out = Vec::new();
     for r in rows {
         let s = r?;
@@ -1011,6 +1013,33 @@ pub fn list_recent_sessions(
                 break;
             }
         }
+    }
+    Ok(out)
+}
+
+pub fn list_work_sessions(
+    conn: &Connection,
+    work_uid: &str,
+    limit: usize,
+) -> Result<Vec<SessionSummary>, DbError> {
+    let clamped = limit.clamp(1, 500) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT s.uid, s.work_uid, w.title, w.variant, s.unit_uid, u.number_label, u.title,
+                s.source, s.category, w.category, w.subcategory, s.anchor_date, s.date_precision,
+                s.active_reading_seconds, s.lookup_seconds, s.media_duration_seconds,
+                s.characters_read, s.pages_read, s.lookups_count, s.cards_mined,
+                s.notes, s.is_event_backed, s.updated_at
+         FROM sessions s
+         JOIN works w ON w.id = s.work_id
+         LEFT JOIN units u ON u.id = s.unit_id
+         WHERE w.uid = ?1
+         ORDER BY s.effective_end DESC, s.precision_key_length ASC, s.id DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![work_uid.trim(), clamped], session_summary_from_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
     }
     Ok(out)
 }
@@ -1718,6 +1747,107 @@ mod tests {
             assert!((act - 45.0).abs() < 1e-6);
             assert!((media - 45.0).abs() < 1e-6);
             assert_eq!(chars, 5); // replay row must stay 0 chars
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_work_sessions_filters_orders_formats_unit_and_limits() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+        let (w1, w2) = db
+            .write(DbPriority::High, |conn| {
+                let a = create_work(
+                    conn,
+                    "dev",
+                    CreateWorkInput {
+                        title: "Work One".into(),
+                        variant: "".into(),
+                        category: MediaCategory::Reading,
+                        subcategory: "Novel".into(),
+                        status: WorkStatus::Active,
+                        tracking_status: TrackingStatus::Ongoing,
+                        language: "Japanese".into(),
+                        description: "".into(),
+                        character_count_target: 0,
+                        unit_count_target: 0,
+                        cover_blob_sha256: None,
+                        extra_data: BTreeMap::new(),
+                        tag_uids: vec![],
+                    },
+                )?;
+                let b = create_work(
+                    conn,
+                    "dev",
+                    CreateWorkInput {
+                        title: "Work Two".into(),
+                        variant: "".into(),
+                        category: MediaCategory::Reading,
+                        subcategory: "Novel".into(),
+                        status: WorkStatus::Active,
+                        tracking_status: TrackingStatus::Ongoing,
+                        language: "Japanese".into(),
+                        description: "".into(),
+                        character_count_target: 0,
+                        unit_count_target: 0,
+                        cover_blob_sha256: None,
+                        extra_data: BTreeMap::new(),
+                        tag_uids: vec![],
+                    },
+                )?;
+                let u = crate::db::library::upsert_unit(
+                    conn,
+                    "dev",
+                    crate::db::models::UpsertUnitInput {
+                        uid: None,
+                        work_uid: a.work.uid.clone(),
+                        unit_kind: crate::db::models::UnitKind::Volume,
+                        sort_index: 1,
+                        number_label: "1".into(),
+                        title: "First Volume".into(),
+                        character_count: 10000,
+                        page_count: 0,
+                        duration_seconds: 0,
+                        cover_blob_sha256: None,
+                        tracking_status: TrackingStatus::Ongoing,
+                    },
+                )?;
+                conn.execute(
+                    "INSERT INTO sessions (uid, work_id, work_uid, unit_id, unit_uid, source, category, anchor_date, date_precision, active_reading_seconds, lookup_seconds, characters_read, updated_at, updated_by_device_id)
+                     VALUES ('s1', ?1, ?2, ?3, ?4, 'manual', 'Reading', '2026-11-01', 'day', 600.0, 60.0, 2000, 1000, 'dev'),
+                            ('s2', ?1, ?2, NULL, NULL, 'kyaru:epub', 'Reading', '2026-11-05', 'day', 900.0, 0.0, 3500, 2000, 'dev'),
+                            ('s3', ?1, ?2, NULL, NULL, 'manual', 'Reading', '2026-11-03', 'day', 300.0, 30.0, 1000, 1500, 'dev')",
+                    params![a.work.id, a.work.uid, u.id, u.uid],
+                )?;
+                conn.execute(
+                    "INSERT INTO sessions (uid, work_id, work_uid, source, category, anchor_date, date_precision, active_reading_seconds, updated_at, updated_by_device_id)
+                     VALUES ('sb', ?1, ?2, 'manual', 'Reading', '2026-11-09', 'day', 1200.0, 3000, 'dev')",
+                    params![b.work.id, b.work.uid],
+                )?;
+                Ok((a.work.uid, b.work.uid))
+            })
+            .await
+            .unwrap();
+
+        db.read(move |conn| {
+            let all_w1 = list_work_sessions(conn, &w1, 10)?;
+            assert_eq!(all_w1.len(), 3);
+            assert_eq!(
+                all_w1.iter().map(|s| s.uid.as_str()).collect::<Vec<_>>(),
+                vec!["s2", "s3", "s1"]
+            );
+            assert_eq!(all_w1[2].unit_label.as_deref(), Some("#1 · First Volume"));
+
+            let limited = list_work_sessions(conn, &w1, 2)?;
+            assert_eq!(limited.len(), 2);
+            assert_eq!(limited[0].uid, "s2");
+            assert_eq!(limited[1].uid, "s3");
+
+            let all_w2 = list_work_sessions(conn, &w2, 10)?;
+            assert_eq!(all_w2.len(), 1);
+            assert_eq!(all_w2[0].uid, "sb");
             Ok(())
         })
         .await

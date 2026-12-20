@@ -1,6 +1,6 @@
 import type { WorkDetail, WorkSummary } from "../services/types";
 
-export function toWorkSummary(detail: WorkDetail): WorkSummary {
+export function toWorkSummary(detail: WorkDetail, prev?: WorkSummary | null): WorkSummary {
   const { description: _description, ...rest } = detail.work;
   void _description;
 
@@ -19,5 +19,10 @@ export function toWorkSummary(detail: WorkDetail): WorkSummary {
     unitCount: detail.units.length,
     completedUnitCount,
     totalUnitChars,
+    firstActivityDate: prev?.firstActivityDate ?? null,
+    lastActivityDate: prev?.lastActivityDate ?? null,
+    loggedSeconds: prev?.loggedSeconds ?? 0,
+    loggedCharacters: prev?.loggedCharacters ?? 0,
+    sessionCount: prev?.sessionCount ?? 0,
   };
 }

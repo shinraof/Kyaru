@@ -6,6 +6,7 @@ pub mod csv_import;
 pub mod db;
 pub mod goals;
 pub mod http_server;
+pub mod epub;
 pub mod kechimochi_api;
 pub mod media_assets;
 pub mod nlp;
@@ -70,6 +71,31 @@ fn extract_protocol_unit_uid(request: &Request<Vec<u8>>) -> Option<String> {
     Some(clean.to_string())
 }
 
+fn extract_protocol_epub_asset(request: &Request<Vec<u8>>) -> Option<(String, String)> {
+    let uri = request.uri();
+    let raw_path = uri.path();
+    let rest = if let Some(r) = raw_path.strip_prefix("/epub/") {
+        r
+    } else if uri.host() == Some("epub") {
+        raw_path.trim_start_matches('/')
+    } else {
+        return None;
+    };
+    let trimmed = rest.trim_start_matches('/');
+    let (raw_uid, raw_asset) = trimmed.split_once('/')?;
+    let uid = crate::epub::percent_decode_utf8(raw_uid);
+    let uid_clean = uid.trim_matches('/');
+    if uid_clean.is_empty()
+        || uid_clean.contains('/')
+        || uid_clean.contains('\\')
+        || uid_clean.contains("..")
+    {
+        return None;
+    }
+    let asset = crate::epub::normalize_epub_path(raw_asset).ok()?;
+    Some((uid_clean.to_string(), asset))
+}
+
 fn handle_kyaru_media_protocol<R: tauri::Runtime>(
     ctx: UriSchemeContext<'_, R>,
     request: Request<Vec<u8>>,
@@ -101,6 +127,85 @@ fn handle_kyaru_media_protocol<R: tauri::Runtime>(
             &[],
             b"Method not allowed".to_vec(),
         ));
+        return;
+    }
+
+    if let Some((unit_uid, asset_path)) = extract_protocol_epub_asset(&request) {
+        let app_handle = ctx.app_handle().clone();
+        tauri::async_runtime::spawn(async move {
+            let db = app_handle.state::<DbHandle>().inner().clone();
+            let store = app_handle.state::<MediaAssetStore>().inner().clone();
+            let epub_cache = app_handle.state::<crate::epub::EpubCache>().inner().clone();
+
+            let uid_lookup = unit_uid.clone();
+            let unit = match db.read(move |conn| get_unit_by_uid(conn, &uid_lookup)).await {
+                Ok(u) => u,
+                Err(_) => {
+                    responder.respond(build_protocol_response(
+                        StatusCode::NOT_FOUND,
+                        "text/plain",
+                        &[],
+                        b"Unit not found".to_vec(),
+                    ));
+                    return;
+                }
+            };
+
+            let Ok(Some(path)) = resolve_unit_backing_file(&unit, &store) else {
+                responder.respond(build_protocol_response(
+                    StatusCode::NOT_FOUND,
+                    "text/plain",
+                    &[],
+                    b"Local EPUB file not bound".to_vec(),
+                ));
+                return;
+            };
+
+            match crate::epub::read_unit_epub_resource(&epub_cache, &unit_uid, &path, &asset_path)
+                .await
+            {
+                Ok(payload) => {
+                    let body = if method == Method::HEAD {
+                        Vec::new()
+                    } else {
+                        payload.bytes
+                    };
+                    responder.respond(build_protocol_response(
+                        StatusCode::OK,
+                        &payload.mime_type,
+                        &[
+                            ("Cache-Control", "private, max-age=3600".to_string()),
+                            ("X-Content-Type-Options", "nosniff".to_string()),
+                        ],
+                        body,
+                    ));
+                }
+                Err(crate::db::DbError::NotFound(msg)) => {
+                    responder.respond(build_protocol_response(
+                        StatusCode::NOT_FOUND,
+                        "text/plain",
+                        &[],
+                        msg.into_bytes(),
+                    ));
+                }
+                Err(crate::db::DbError::Validation(msg)) => {
+                    responder.respond(build_protocol_response(
+                        StatusCode::BAD_REQUEST,
+                        "text/plain",
+                        &[],
+                        msg.into_bytes(),
+                    ));
+                }
+                Err(err) => {
+                    responder.respond(build_protocol_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "text/plain",
+                        &[],
+                        err.to_string().into_bytes(),
+                    ));
+                }
+            }
+        });
         return;
     }
 
@@ -349,9 +454,11 @@ pub fn run() {
                 }
             });
 
+            let epub_cache = crate::epub::EpubCache::new();
             app.manage(db);
             app.manage(covers);
             app.manage(media_assets);
+            app.manage(epub_cache);
             app.manage(telemetry);
             app.manage(sync);
             app.manage(http_server);
@@ -359,6 +466,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_library_snapshot,
+            commands::get_library_ui_prefs_cmd,
+            commands::save_library_ui_prefs_cmd,
             commands::get_work_detail,
             commands::create_work,
             commands::update_work,
@@ -372,11 +481,13 @@ pub fn run() {
             commands::set_work_tags,
             commands::fetch_external_text,
             commands::download_and_store_cover,
+            commands::upload_cover_bytes_cmd,
             commands::preview_cover,
             commands::load_cover_url,
             commands::get_dashboard_snapshot_cmd,
             commands::get_dashboard_range_cmd,
             commands::get_work_telemetry_cmd,
+            commands::list_work_sessions_cmd,
             commands::get_live_stats_cmd,
             commands::log_manual_session_cmd,
             commands::delete_session_cmd,
@@ -427,6 +538,13 @@ pub fn run() {
             commands::ingest_break_event_cmd,
             commands::ingest_lookup_event_cmd,
             commands::ingest_mining_event_cmd,
+            commands::open_unit_epub_cmd,
+            commands::load_unit_epub_chapter_cmd,
+            commands::search_unit_epub_cmd,
+            commands::inspect_uploaded_epub_cmd,
+            commands::inspect_local_epub_cmd,
+            commands::import_uploaded_epub_cmd,
+            commands::import_local_epub_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kyaru");

@@ -1,0 +1,255 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { createMockServices } from "../services/mock";
+import { ThemeProvider } from "../theme/ThemeContext";
+import { LibraryView } from "./LibraryView";
+
+beforeAll(() => {
+  if (typeof globalThis.ResizeObserver === "undefined") {
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+  }
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+    configurable: true,
+    get: () => 1100,
+  });
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+    configurable: true,
+    get: () => 900,
+  });
+  HTMLElement.prototype.getBoundingClientRect = () =>
+    ({
+      width: 1100,
+      height: 900,
+      top: 0,
+      left: 0,
+      bottom: 900,
+      right: 1100,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    }) as DOMRect;
+});
+
+afterEach(() => {
+  cleanup();
+  try {
+    localStorage.clear();
+  } catch {
+    // ignore
+  }
+});
+
+describe("LibraryView upgrades", () => {
+  it("hydrates and persists prefs, filters with quick chips, groups by category, zooms grid, and executes context menu actions without wiping description", async () => {
+    const services = createMockServices();
+    await services.saveLibraryPreferences({
+      viewMode: "grid",
+      gridZoom: 100,
+      includeArchived: true,
+      groupByCategory: false,
+      sortConfig: null,
+    });
+
+    const seedWorks = (await services.getLibrarySnapshot({ includeArchived: true })).works;
+    const book = seedWorks.find((w) => w.category === "Reading")!;
+    const originalDetail = await services.getWorkDetail(book.uid);
+    const originalDescription = originalDetail.work.description || "Keep my description!";
+    if (!originalDetail.work.description) {
+      await services.updateWork({
+        uid: originalDetail.work.uid,
+        title: originalDetail.work.title,
+        variant: originalDetail.work.variant,
+        category: originalDetail.work.category,
+        subcategory: originalDetail.work.subcategory,
+        status: originalDetail.work.status,
+        trackingStatus: "Ongoing",
+        language: originalDetail.work.language,
+        description: originalDescription,
+        coverBlobSha256: originalDetail.work.coverBlobSha256,
+        characterCountTarget: originalDetail.work.characterCountTarget,
+        unitCountTarget: originalDetail.work.unitCountTarget,
+        extraData: originalDetail.work.extraData,
+        tagUids: originalDetail.tags.map((t) => t.uid),
+      });
+    }
+
+    render(
+      <ThemeProvider services={services}>
+        <LibraryView services={services} onTitleChange={vi.fn()} />
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(book.title)).toBeTruthy();
+    });
+
+    // Status and media type badges sit side-by-side in both Grid and List views
+    const expectedStatus = (await services.getWorkDetail(book.uid)).work.trackingStatus;
+    const expectedMediaType =
+      book.subcategory.trim() && book.subcategory.trim().toLowerCase() !== "unknown"
+        ? book.subcategory.trim()
+        : book.category;
+    const gridCard = screen.getByText(book.title).closest("button")!;
+    const gridStatusBadge = within(gridCard).getByText(expectedStatus);
+    expect(gridStatusBadge.nextElementSibling?.textContent).toBe(expectedMediaType);
+
+    fireEvent.click(screen.getByRole("button", { name: "List view" }));
+    await waitFor(() => {
+      const listCard = screen.getByText(book.title).closest("button")!;
+      const listStatusBadge = within(listCard).getByText(expectedStatus);
+      expect(listStatusBadge.nextElementSibling?.textContent).toBe(expectedMediaType);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Grid view" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Zoom in grid" })).toBeTruthy();
+    });
+
+    // Grid Zoom controls persist new zoom level
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in grid" }));
+    await waitFor(async () => {
+      const prefs = await services.getLibraryPreferences();
+      expect(prefs.gridZoom).toBe(115);
+    });
+    expect(screen.getByText("115%")).toBeTruthy();
+
+    // Group by category via Sort popover persists and renders category headers
+    fireEvent.click(screen.getByRole("button", { name: "Sort" }));
+    fireEvent.click(screen.getByLabelText("Group by category"));
+    await waitFor(async () => {
+      expect(screen.getByRole("heading", { name: "Reading" })).toBeTruthy();
+      expect((await services.getLibraryPreferences()).groupByCategory).toBe(true);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Close sort options" }));
+
+    // Filters button sits directly to the right of Import EPUB
+    const importEpubBtn = screen.getByRole("button", { name: "Import EPUB" });
+    const filtersBtn = screen.getByRole("button", { name: /^Filters/i });
+    expect(importEpubBtn.nextElementSibling?.contains(filtersBtn)).toBe(true);
+
+    // Quick category, status & tag-category filters are nested under the Filters button popover
+    expect(screen.queryByRole("group", { name: "Category filters" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Status filters" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Genres filters" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Tags filters" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Custom filters" })).toBeNull();
+    fireEvent.click(filtersBtn);
+    const catGroup = screen.getByRole("group", { name: "Category filters" });
+    const popoverEl = catGroup.closest(".fixed") as HTMLElement | null;
+    expect(popoverEl).not.toBeNull();
+    expect(parseFloat(popoverEl!.style.left)).toBeGreaterThanOrEqual(12);
+
+    const genresGroup = screen.getByRole("group", { name: "Genres filters" });
+    const tagsGroup = screen.getByRole("group", { name: "Tags filters" });
+    const customGroup = screen.getByRole("group", { name: "Custom filters" });
+    expect(within(genresGroup).getByRole("button", { name: "Fantasy" })).toBeTruthy();
+    expect(within(tagsGroup).getByRole("button", { name: "Bookworm" })).toBeTruthy();
+    expect(within(customGroup).getByRole("button", { name: "Core Immersion" })).toBeTruthy();
+    expect(popoverEl!.textContent).not.toMatch(/\b(genre|tag|custom):/i);
+
+    fireEvent.click(within(catGroup).getByRole("button", { name: "Playing" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("heading", { name: "Reading" })).toBeNull();
+    });
+    expect(screen.getByRole("button", { name: /^Filters\s*1$/i })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Reset Filters/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Reading" })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Close filter builder" }));
+    expect(screen.queryByRole("group", { name: "Category filters" })).toBeNull();
+
+    // Right-click context menu Mark Complete preserves description
+    const targetCard = screen.getByText(book.title).closest("button")!;
+    fireEvent.contextMenu(targetCard, { clientX: 120, clientY: 140 });
+    const markCompleteItem = await screen.findByRole("menuitem", { name: "Mark Complete" });
+    fireEvent.click(markCompleteItem);
+
+    await waitFor(async () => {
+      const updated = await services.getWorkDetail(book.uid);
+      expect(updated.work.trackingStatus).toBe("Complete");
+      expect(updated.work.description).toBe(originalDescription);
+    });
+  });
+
+  it("supports WorkDetail Prev/Next navigation, Reading Speed override, Variant creation, Cover Upload, and Recent Sessions deletion", async () => {
+    const services = createMockServices();
+    const snap = await services.getLibrarySnapshot({ includeArchived: true });
+    const readingWork = snap.works.find((w) => w.category === "Reading" && w.sessionCount > 0)!;
+    const initialSessions = await services.listWorkSessions(readingWork.uid, 50);
+    expect(initialSessions.length).toBeGreaterThan(0);
+
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    render(
+      <ThemeProvider services={services}>
+        <LibraryView
+          services={services}
+          onTitleChange={vi.fn()}
+          externalOpenWorkUid={readingWork.uid}
+        />
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1, name: readingWork.title })).toBeTruthy();
+      expect(screen.getByText(`Recent Sessions (${initialSessions.length})`)).toBeTruthy();
+    });
+
+    // Reading Speed override modal persists extra_data["Reading speed"]
+    fireEvent.click(screen.getByRole("button", { name: /Reading Speed|\d+ cph/i }));
+    const speedInput = await screen.findByPlaceholderText("e.g. 18000");
+    fireEvent.change(speedInput, { target: { value: "21500" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(async () => {
+      const detail = await services.getWorkDetail(readingWork.uid);
+      expect(detail.work.extraData["Reading speed"]).toBe("21500");
+      expect(screen.getByText("Reading Speed (Custom)")).toBeTruthy();
+    });
+
+    // Local cover upload on WorkDetail
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const file = new File([pngBytes], "custom.png", { type: "image/png" });
+    Object.defineProperty(file, "arrayBuffer", {
+      value: () => Promise.resolve(pngBytes.buffer),
+    });
+    fireEvent.change(fileInput, { target: { files: [file] } });
+    await waitFor(async () => {
+      const detail = await services.getWorkDetail(readingWork.uid);
+      expect(detail.work.coverBlobSha256).toMatch(/^cov-/);
+    });
+
+    // Delete first session from Recent Sessions
+    const deleteBtns = screen.getAllByRole("button", { name: "Delete session" });
+    fireEvent.click(deleteBtns[0]);
+    await waitFor(async () => {
+      const remaining = await services.listWorkSessions(readingWork.uid, 50);
+      expect(remaining.length).toBe(initialSessions.length - 1);
+    });
+
+    // Prev/Next jump bar switches works
+    const jumpSelect = screen.getByLabelText("Jump to work") as HTMLSelectElement;
+    expect(jumpSelect.options.length).toBeGreaterThan(1);
+    const otherUid = Array.from(jumpSelect.options).find((o) => o.value !== readingWork.uid)!.value;
+    fireEvent.change(jumpSelect, { target: { value: otherUid } });
+    await waitFor(() => {
+      expect(jumpSelect.value).toBe(otherUid);
+    });
+
+    // Create Variant clones work under new variant
+    fireEvent.click(screen.getByRole("button", { name: "Create Variant" }));
+    const variantInput = await screen.findByPlaceholderText(/Reread, Manga/i);
+    fireEvent.change(variantInput, { target: { value: "Bunko Test" } });
+    const createVariantBtns = screen.getAllByRole("button", { name: "Create Variant" });
+    fireEvent.click(createVariantBtns[createVariantBtns.length - 1]);
+    await waitFor(() => {
+      expect(screen.getAllByText("Bunko Test").length).toBeGreaterThan(0);
+    });
+
+    confirmSpy.mockRestore();
+  });
+});

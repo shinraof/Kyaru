@@ -1,8 +1,12 @@
 import { anilistProvider } from "./providers/anilist";
 import { backloggdProvider } from "./providers/backloggd";
 import { bookmeterProvider } from "./providers/bookmeter";
+import { bookwalkerProvider } from "./providers/bookwalker";
+import { cmoaProvider } from "./providers/cmoa";
 import { dmmProvider } from "./providers/dmm";
+import { imdbProvider } from "./providers/imdb";
 import { jitenProvider } from "./providers/jiten";
+import { shonenjumpplusProvider } from "./providers/shonenjumpplus";
 import { vndbProvider } from "./providers/vndb";
 import type { MetadataProvider, ProviderId } from "./types";
 
@@ -21,6 +25,10 @@ export const METADATA_PROVIDERS: MetadataProvider[] = [
   anilistProvider,
   vndbProvider,
   bookmeterProvider,
+  bookwalkerProvider,
+  cmoaProvider,
+  shonenjumpplusProvider,
+  imdbProvider,
   backloggdProvider,
   dmmProvider,
 ];

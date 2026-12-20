@@ -7,7 +7,8 @@ use crate::covers::CoverStore;
 use crate::db::library;
 use crate::db::models::{
     ApplyMetadataImportInput, CreateTagInput, CreateWorkInput, LibrarySnapshot,
-    LibrarySnapshotRequest, Tag, Unit, UpdateWorkInput, UpsertUnitInput, WorkDetail,
+    LibrarySnapshotRequest, LibraryUiPreferences, Tag, Unit, UpdateWorkInput, UpsertUnitInput,
+    WorkDetail,
 };
 use crate::db::{DbError, DbHandle, DbPriority};
 use crate::http_server::{HttpServerController, HttpServerStatus};
@@ -15,8 +16,9 @@ use crate::remote_fetch::{self, FetchError, FetchMethod, MAX_BINARY_BYTES};
 use crate::telemetry::config::{load_telemetry_config, save_telemetry_config, TelemetryConfig};
 use crate::telemetry::queries::{
     delete_session, get_dashboard_range, get_dashboard_snapshot, get_work_telemetry,
-    log_manual_session, DashboardFilterRequest, DashboardRangeRequest, DashboardRangeResponse,
-    DashboardSnapshot, ManualSessionInput, SessionSummary, WorkTelemetrySummary,
+    list_work_sessions, log_manual_session, DashboardFilterRequest, DashboardRangeRequest,
+    DashboardRangeResponse, DashboardSnapshot, ManualSessionInput, SessionSummary,
+    WorkTelemetrySummary,
 };
 use crate::telemetry::rollups::rebuild_stale_rollups;
 use crate::telemetry::runtime::{LiveStatsSnapshot, TelemetryRuntime};
@@ -251,11 +253,59 @@ pub async fn get_dashboard_range_cmd(
 }
 
 #[tauri::command]
+pub async fn get_library_ui_prefs_cmd(
+    db: State<'_, DbHandle>,
+) -> Result<LibraryUiPreferences, DbError> {
+    db.read(library::load_library_ui_prefs).await
+}
+
+#[tauri::command]
+pub async fn save_library_ui_prefs_cmd(
+    db: State<'_, DbHandle>,
+    prefs: LibraryUiPreferences,
+) -> Result<LibraryUiPreferences, DbError> {
+    let device_id = db.device_id().to_string();
+    // Device-local UI preference (not in WHITELISTED_SYNC_SETTINGS), so use write_internal.
+    db.write_internal(DbPriority::Normal, move |conn| {
+        library::save_library_ui_prefs(conn, &device_id, &prefs)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn upload_cover_bytes_cmd(
+    covers: State<'_, CoverStore>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, FetchError> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(FetchError::InvalidImage(
+            "Expected raw binary image payload".to_string(),
+        ));
+    };
+    let bytes_owned = bytes.clone();
+    let store = covers.inner().clone();
+    tokio::task::spawn_blocking(move || store.store_bytes(&bytes_owned))
+        .await
+        .map_err(|e| FetchError::Network(e.to_string()))?
+}
+
+#[tauri::command]
 pub async fn get_work_telemetry_cmd(
     db: State<'_, DbHandle>,
     work_uid: String,
 ) -> Result<WorkTelemetrySummary, DbError> {
     db.read(move |conn| get_work_telemetry(conn, &work_uid)).await
+}
+
+#[tauri::command]
+pub async fn list_work_sessions_cmd(
+    db: State<'_, DbHandle>,
+    work_uid: String,
+    limit: Option<usize>,
+) -> Result<Vec<SessionSummary>, DbError> {
+    let lim = limit.unwrap_or(50);
+    db.read(move |conn| list_work_sessions(conn, &work_uid, lim))
+        .await
 }
 
 #[tauri::command]
@@ -329,6 +379,7 @@ pub async fn update_telemetry_config_cmd(
     db: State<'_, DbHandle>,
     telemetry: State<'_, TelemetryRuntime>,
     http_server: State<'_, HttpServerController>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
     input: TelemetryConfig,
 ) -> Result<TelemetryConfigResponse, DbError> {
     let device_id = db.device_id().to_string();
@@ -338,6 +389,7 @@ pub async fn update_telemetry_config_cmd(
         })
         .await?;
     telemetry.reset_cache();
+    epub_cache.clear();
     http_server.apply_config(&config).await;
     let db_bg = db.inner().clone();
     tokio::spawn(async move {
@@ -784,6 +836,7 @@ pub async fn bind_unit_stream_media_cmd(
 pub async fn upload_unit_media_bytes_cmd(
     db: State<'_, DbHandle>,
     media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<crate::media_assets::MediaAssetInfo, DbError> {
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
@@ -808,6 +861,7 @@ pub async fn upload_unit_media_bytes_cmd(
         .ok_or_else(|| DbError::Validation("Missing x-file-name header".to_string()))?;
     let file_name = decode_percent_utf8(raw_file_name);
     let bytes_owned = bytes.clone();
+    epub_cache.invalidate_unit(&unit_uid);
 
     crate::media_assets::bind_unit_uploaded_bytes(
         db.inner(),
@@ -904,5 +958,191 @@ pub async fn ingest_mining_event_cmd(
     event: crate::telemetry::runtime::MiningEventInput,
 ) -> Result<LiveStatsSnapshot, DbError> {
     telemetry.ingest_mining(event).await
+}
+
+async fn resolve_local_epub_for_unit(
+    db: &DbHandle,
+    media_assets: &crate::media_assets::MediaAssetStore,
+    unit_uid: &str,
+) -> Result<std::path::PathBuf, DbError> {
+    let uid = unit_uid.trim().to_string();
+    let unit = db
+        .read(move |conn| crate::db::library::get_unit_by_uid(conn, &uid))
+        .await?;
+    let Some(path) = crate::media_assets::resolve_unit_backing_file(&unit, media_assets)? else {
+        return Err(DbError::NotFound(format!(
+            "Unit '{unit_uid}' has no local or managed EPUB file bound"
+        )));
+    };
+    if !path.is_file() {
+        return Err(DbError::NotFound(format!(
+            "EPUB file for unit '{unit_uid}' does not exist on disk"
+        )));
+    }
+    Ok(path)
+}
+
+fn sanitize_tauri_asset_base(raw: Option<&str>, unit_uid: &str) -> String {
+    if let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if (candidate.starts_with("kyaru-media://")
+            || candidate.starts_with("http://kyaru-media.localhost"))
+            && !candidate.contains('"')
+            && !candidate.contains('\'')
+        {
+            return candidate.trim_end_matches('/').to_string();
+        }
+    }
+    format!(
+        "kyaru-media://localhost/epub/{}",
+        crate::epub::percent_encode_path(unit_uid)
+    )
+}
+
+#[tauri::command]
+pub async fn open_unit_epub_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    unit_uid: String,
+    asset_base: Option<String>,
+) -> Result<crate::epub::EpubBookManifest, DbError> {
+    let file_path = resolve_local_epub_for_unit(&db, &media_assets, &unit_uid).await?;
+    let base = sanitize_tauri_asset_base(asset_base.as_deref(), &unit_uid);
+    let strip_opts = db
+        .read(|conn| Ok(crate::epub::epub_strip_options_from_conn(conn)))
+        .await?;
+    crate::epub::open_unit_epub(&epub_cache, &unit_uid, &file_path, &base, &strip_opts).await
+}
+
+#[tauri::command]
+pub async fn load_unit_epub_chapter_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    unit_uid: String,
+    chapter_index: u32,
+    asset_base: Option<String>,
+) -> Result<crate::epub::EpubChapterContent, DbError> {
+    let file_path = resolve_local_epub_for_unit(&db, &media_assets, &unit_uid).await?;
+    let base = sanitize_tauri_asset_base(asset_base.as_deref(), &unit_uid);
+    crate::epub::load_unit_epub_chapter(
+        &epub_cache,
+        &unit_uid,
+        &file_path,
+        chapter_index,
+        &base,
+        ".kyaru-epub-content",
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn search_unit_epub_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    unit_uid: String,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<crate::epub::EpubSearchMatch>, DbError> {
+    let file_path = resolve_local_epub_for_unit(&db, &media_assets, &unit_uid).await?;
+    crate::epub::search_unit_epub(&epub_cache, &unit_uid, &file_path, &query, limit).await
+}
+
+#[tauri::command]
+pub async fn inspect_uploaded_epub_cmd(
+    db: State<'_, DbHandle>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::epub::EpubImportPreview, DbError> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(DbError::Validation(
+            "Expected raw binary payload for EPUB inspection".to_string(),
+        ));
+    };
+    let raw_file_name = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DbError::Validation("Missing x-file-name header".to_string()))?;
+    let file_name = decode_percent_utf8(raw_file_name);
+    crate::epub::inspect_uploaded_epub(db.inner(), &file_name, bytes.clone()).await
+}
+
+#[tauri::command]
+pub async fn inspect_local_epub_cmd(
+    db: State<'_, DbHandle>,
+    local_path: String,
+) -> Result<crate::epub::EpubImportPreview, DbError> {
+    crate::epub::inspect_local_epub(db.inner(), &local_path).await
+}
+
+#[tauri::command]
+pub async fn import_uploaded_epub_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    covers: State<'_, CoverStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::epub::ImportedEpubResult, DbError> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(DbError::Validation(
+            "Expected raw binary payload for EPUB import".to_string(),
+        ));
+    };
+    let raw_file_name = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DbError::Validation("Missing x-file-name header".to_string()))?;
+    let file_name = decode_percent_utf8(raw_file_name);
+    let target = request
+        .headers()
+        .get("x-import-target")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let decoded = decode_percent_utf8(raw);
+            serde_json::from_str::<crate::epub::ImportEpubTargetInput>(&decoded).map_err(|e| {
+                DbError::Validation(format!("Invalid x-import-target JSON: {e}"))
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
+
+    crate::epub::import_uploaded_epub(
+        db.inner(),
+        media_assets.inner(),
+        covers.inner(),
+        epub_cache.inner(),
+        &file_name,
+        bytes.clone(),
+        target,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn import_local_epub_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    covers: State<'_, CoverStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    local_path: String,
+    target: Option<crate::epub::ImportEpubTargetInput>,
+) -> Result<crate::epub::ImportedEpubResult, DbError> {
+    crate::epub::import_local_epub(
+        db.inner(),
+        media_assets.inner(),
+        covers.inner(),
+        epub_cache.inner(),
+        &local_path,
+        target.unwrap_or_default(),
+    )
+    .await
 }
 

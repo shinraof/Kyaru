@@ -18,7 +18,7 @@ use crate::covers::CoverStore;
 use crate::db::library;
 use crate::db::models::{
     ApplyMetadataImportInput, CreateTagInput, CreateWorkInput, LibrarySnapshotRequest,
-    UpdateWorkInput, UpsertUnitInput,
+    LibraryUiPreferences, UpdateWorkInput, UpsertUnitInput,
 };
 use crate::db::{DbError, DbHandle, DbPriority};
 use crate::http_server::HttpServerStatus;
@@ -30,7 +30,8 @@ use crate::remote_fetch::{self, FetchError, FetchMethod, MAX_BINARY_BYTES};
 use crate::telemetry::config::{load_telemetry_config, save_telemetry_config, TelemetryConfig};
 use crate::telemetry::queries::{
     delete_session, get_dashboard_range, get_dashboard_snapshot, get_work_telemetry,
-    log_manual_session, DashboardFilterRequest, DashboardRangeRequest, ManualSessionInput,
+    list_work_sessions, log_manual_session, DashboardFilterRequest, DashboardRangeRequest,
+    ManualSessionInput,
 };
 use crate::telemetry::rollups::rebuild_stale_rollups;
 use crate::telemetry::runtime::{
@@ -59,6 +60,7 @@ pub(crate) struct AppState {
     pub(crate) db: DbHandle,
     pub(crate) covers: CoverStore,
     pub(crate) media_assets: MediaAssetStore,
+    pub(crate) epub_cache: crate::epub::EpubCache,
     pub(crate) telemetry: TelemetryRuntime,
     pub(crate) sync: crate::sync::SyncController,
     pub(crate) http_client: reqwest::Client,
@@ -254,6 +256,7 @@ pub fn build_router_with_services(
         db,
         covers,
         media_assets,
+        epub_cache: crate::epub::EpubCache::new(),
         telemetry,
         sync,
         http_client,
@@ -275,11 +278,17 @@ pub fn build_router_with_services(
     } else {
         get(list_goals_handler)
     };
+    let library_prefs_route = if opts.scope == ApiScope::Full {
+        get(get_library_ui_prefs_handler).put(save_library_ui_prefs_handler)
+    } else {
+        get(get_library_ui_prefs_handler)
+    };
 
     let mut router = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/theme/system", get(get_system_theme_palette_handler))
         .route("/api/v1/library/snapshot", get(get_library_snapshot))
+        .route("/api/v1/library/preferences", library_prefs_route)
         .route("/api/v1/works", post(create_work))
         .route("/api/v1/works/import", post(apply_metadata_import))
         .route(
@@ -287,6 +296,7 @@ pub fn build_router_with_services(
             get(get_work_detail).put(update_work).delete(delete_work),
         )
         .route("/api/v1/works/{uid}/telemetry", get(get_work_telemetry_handler))
+        .route("/api/v1/works/{uid}/sessions", get(list_work_sessions_handler))
         .route("/api/v1/works/{uid}/units", post(upsert_unit))
         .route("/api/v1/units/{uid}", delete(delete_unit))
         .route("/api/v1/tags", get(list_tags).post(create_tag))
@@ -320,6 +330,10 @@ pub fn build_router_with_services(
         router = router
             .route("/api/v1/proxy/fetch", post(proxy_fetch))
             .route("/api/v1/covers/download", post(download_cover))
+            .route(
+                "/api/v1/covers/upload",
+                post(upload_cover).layer(DefaultBodyLimit::max(MAX_BINARY_BYTES)),
+            )
             .route("/api/v1/covers/preview", post(preview_cover))
             .route("/api/v1/nlp/backfill", post(run_nlp_backfill_handler))
             .route("/api/v1/anki/sync", post(sync_anki_mirror_handler))
@@ -392,7 +406,39 @@ pub fn build_router_with_services(
             .route(
                 "/api/v1/units/{uid}/progress",
                 put(save_unit_reader_progress_handler),
-            );
+            )
+            .route("/api/v1/units/{uid}/epub", get(open_unit_epub_handler))
+            .route(
+                "/api/v1/units/{uid}/epub/chapters/{chapter_index}",
+                get(load_unit_epub_chapter_handler),
+            )
+            .route(
+                "/api/v1/units/{uid}/epub/resource",
+                get(read_unit_epub_resource_query_handler),
+            )
+            .route(
+                "/api/v1/units/{uid}/epub/assets/{*asset_path}",
+                get(read_unit_epub_asset_path_handler),
+            )
+            .route(
+                "/api/v1/units/{uid}/epub/search",
+                get(search_unit_epub_handler),
+            )
+            .route(
+                "/api/v1/epub/import/inspect-upload",
+                post(inspect_uploaded_epub_handler)
+                    .layer(DefaultBodyLimit::max(crate::media_assets::MAX_MANAGED_UPLOAD_BYTES)),
+            )
+            .route(
+                "/api/v1/epub/import/inspect-path",
+                post(inspect_local_epub_handler),
+            )
+            .route(
+                "/api/v1/epub/import/upload",
+                post(import_uploaded_epub_handler)
+                    .layer(DefaultBodyLimit::max(crate::media_assets::MAX_MANAGED_UPLOAD_BYTES)),
+            )
+            .route("/api/v1/epub/import/path", post(import_local_epub_handler));
     }
 
     router
@@ -734,6 +780,56 @@ async fn download_cover(
         .await
         .map_err(|e| FetchError::Network(e.to_string()))??;
     Ok(Json(serde_json::json!({ "sha256": sha256 })))
+}
+
+async fn upload_cover(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<impl IntoResponse, ProxyApiError> {
+    let covers = state.covers.clone();
+    let sha256 = tokio::task::spawn_blocking(move || covers.store_bytes(&body))
+        .await
+        .map_err(|e| FetchError::Network(e.to_string()))??;
+    Ok(Json(serde_json::json!({ "sha256": sha256 })))
+}
+
+#[derive(Deserialize)]
+struct WorkSessionsQuery {
+    limit: Option<usize>,
+}
+
+async fn list_work_sessions_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Query(query): Query<WorkSessionsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let limit = query.limit.unwrap_or(50);
+    let rows = state
+        .db
+        .read(move |conn| list_work_sessions(conn, &uid, limit))
+        .await?;
+    Ok(Json(rows))
+}
+
+async fn get_library_ui_prefs_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let prefs = state.db.read(library::load_library_ui_prefs).await?;
+    Ok(Json(prefs))
+}
+
+async fn save_library_ui_prefs_handler(
+    State(state): State<AppState>,
+    Json(prefs): Json<LibraryUiPreferences>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let saved = state
+        .db
+        .write_internal(DbPriority::Normal, move |conn| {
+            library::save_library_ui_prefs(conn, &device_id, &prefs)
+        })
+        .await?;
+    Ok(Json(saved))
 }
 
 async fn preview_cover(
@@ -1377,6 +1473,7 @@ async fn update_telemetry_config_handler(
         })
         .await?;
     state.telemetry.reset_cache();
+    state.epub_cache.clear();
     let db_bg = state.db.clone();
     tokio::spawn(async move {
         let _ = rebuild_stale_rollups(&db_bg).await;
@@ -1850,6 +1947,7 @@ async fn upload_unit_media_handler(
         )
         .into());
     }
+    state.epub_cache.invalidate_unit(&uid);
     let mut info = media_assets::bind_unit_uploaded_bytes(
         &state.db,
         &state.media_assets,
@@ -1941,6 +2039,281 @@ async fn list_continue_immersion_handler(
     Ok(Json(entries))
 }
 
+#[derive(Deserialize)]
+struct EpubResourceQuery {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct EpubSearchQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn resolve_web_unit_epub_path(
+    state: &AppState,
+    unit_uid: &str,
+) -> Result<std::path::PathBuf, ApiError> {
+    let uid = unit_uid.trim().to_string();
+    let unit = state
+        .db
+        .read(move |conn| crate::db::library::get_unit_by_uid(conn, &uid))
+        .await?;
+    let Some(path) = media_assets::resolve_unit_backing_file(&unit, &state.media_assets)? else {
+        return Err(DbError::NotFound(format!(
+            "Unit '{unit_uid}' has no local or managed EPUB file bound"
+        ))
+        .into());
+    };
+    if !path.is_file() {
+        return Err(DbError::NotFound(format!(
+            "EPUB file for unit '{unit_uid}' is missing on disk"
+        ))
+        .into());
+    }
+    Ok(path)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectLocalEpubBody {
+    local_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportLocalEpubBody {
+    local_path: String,
+    #[serde(default)]
+    target: Option<crate::epub::ImportEpubTargetInput>,
+}
+
+async fn inspect_uploaded_epub_handler(
+    State(state): State<AppState>,
+    Query(query): Query<UploadMediaQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let raw_name = query
+        .file_name
+        .or_else(|| {
+            headers
+                .get("x-file-name")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
+        .map(|s| decode_percent_utf8_http(s.trim()))
+        .unwrap_or_default();
+    if raw_name.trim().is_empty() {
+        return Err(DbError::Validation(
+            "Missing fileName query parameter or x-file-name header".to_string(),
+        )
+        .into());
+    }
+    let preview =
+        crate::epub::inspect_uploaded_epub(&state.db, &raw_name, body.to_vec()).await?;
+    Ok(Json(preview))
+}
+
+async fn inspect_local_epub_handler(
+    State(state): State<AppState>,
+    Json(body): Json<InspectLocalEpubBody>,
+) -> Result<Response, ApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local filesystem EPUB inspection is disabled when LAN access is enabled; upload the file instead".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let preview = crate::epub::inspect_local_epub(&state.db, &body.local_path).await?;
+    Ok(Json(preview).into_response())
+}
+
+async fn import_uploaded_epub_handler(
+    State(state): State<AppState>,
+    Query(query): Query<UploadMediaQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let raw_name = query
+        .file_name
+        .or_else(|| {
+            headers
+                .get("x-file-name")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
+        .map(|s| decode_percent_utf8_http(s.trim()))
+        .unwrap_or_default();
+    if raw_name.trim().is_empty() {
+        return Err(DbError::Validation(
+            "Missing fileName query parameter or x-file-name header".to_string(),
+        )
+        .into());
+    }
+    let target = headers
+        .get("x-import-target")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let decoded = decode_percent_utf8_http(raw);
+            serde_json::from_str::<crate::epub::ImportEpubTargetInput>(&decoded).map_err(|e| {
+                DbError::Validation(format!("Invalid x-import-target JSON: {e}"))
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
+
+    let mut res = crate::epub::import_uploaded_epub(
+        &state.db,
+        &state.media_assets,
+        &state.covers,
+        &state.epub_cache,
+        &raw_name,
+        body.to_vec(),
+        target,
+    )
+    .await?;
+    if state.allow_lan {
+        media_assets::sanitize_work_detail_for_lan(&mut res.work);
+        media_assets::sanitize_unit_for_lan(&mut res.unit);
+        media_assets::sanitize_media_asset_info_for_lan(&mut res.media_asset);
+    }
+    Ok(Json(res))
+}
+
+async fn import_local_epub_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ImportLocalEpubBody>,
+) -> Result<Response, ApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local filesystem EPUB import is disabled when LAN access is enabled; upload the file instead".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let res = crate::epub::import_local_epub(
+        &state.db,
+        &state.media_assets,
+        &state.covers,
+        &state.epub_cache,
+        &body.local_path,
+        body.target.unwrap_or_default(),
+    )
+    .await?;
+    Ok(Json(res).into_response())
+}
+
+async fn open_unit_epub_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let file_path = resolve_web_unit_epub_path(&state, &uid).await?;
+    let asset_base = format!(
+        "/api/v1/units/{}/epub/assets",
+        crate::epub::percent_encode_path(&uid)
+    );
+    let strip_opts = state
+        .db
+        .read(|conn| Ok(crate::epub::epub_strip_options_from_conn(conn)))
+        .await?;
+    let manifest = crate::epub::open_unit_epub(
+        &state.epub_cache,
+        &uid,
+        &file_path,
+        &asset_base,
+        &strip_opts,
+    )
+    .await?;
+    Ok(Json(manifest))
+}
+
+async fn load_unit_epub_chapter_handler(
+    State(state): State<AppState>,
+    Path((uid, chapter_index)): Path<(String, u32)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let file_path = resolve_web_unit_epub_path(&state, &uid).await?;
+    let asset_base = format!(
+        "/api/v1/units/{}/epub/assets",
+        crate::epub::percent_encode_path(&uid)
+    );
+    let chapter = crate::epub::load_unit_epub_chapter(
+        &state.epub_cache,
+        &uid,
+        &file_path,
+        chapter_index,
+        &asset_base,
+        ".kyaru-epub-content",
+    )
+    .await?;
+    Ok(Json(chapter))
+}
+
+async fn read_unit_epub_resource_inner(
+    state: &AppState,
+    uid: &str,
+    asset_path: &str,
+) -> Result<Response, ApiError> {
+    let file_path = resolve_web_unit_epub_path(state, uid).await?;
+    let payload =
+        crate::epub::read_unit_epub_resource(&state.epub_cache, uid, &file_path, asset_path)
+            .await?;
+    let ct = header::HeaderValue::try_from(payload.mime_type.as_str())
+        .unwrap_or_else(|_| header::HeaderValue::from_static("application/octet-stream"));
+    let mut resp = Response::new(Body::from(payload.bytes));
+    *resp.status_mut() = StatusCode::OK;
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, ct);
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, max-age=3600"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        header::HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+async fn read_unit_epub_resource_query_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Query(query): Query<EpubResourceQuery>,
+) -> Result<Response, ApiError> {
+    read_unit_epub_resource_inner(&state, &uid, &query.path).await
+}
+
+async fn read_unit_epub_asset_path_handler(
+    State(state): State<AppState>,
+    Path((uid, asset_path)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    read_unit_epub_resource_inner(&state, &uid, &asset_path).await
+}
+
+async fn search_unit_epub_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Query(query): Query<EpubSearchQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let file_path = resolve_web_unit_epub_path(&state, &uid).await?;
+    let matches = crate::epub::search_unit_epub(
+        &state.epub_cache,
+        &uid,
+        &file_path,
+        query.q.as_deref().unwrap_or(""),
+        query.limit,
+    )
+    .await?;
+    Ok(Json(matches))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1948,9 +2321,223 @@ mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use image::{ImageBuffer, ImageFormat, Rgba};
-    use std::io::Cursor;
+    use std::io::{Cursor, Write};
     use tempfile::tempdir;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn epub_open_chapter_resource_and_search_roundtrip() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("web_epub.db")).expect("open db");
+        let app = build_router(db);
+
+        let create_work = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/works")
+                    .header("host", "127.0.0.1:3031")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"title":"本好きの下剋上","category":"Reading","subcategory":"Light Novel"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_work.status(), StatusCode::CREATED);
+        let work_json: serde_json::Value =
+            serde_json::from_slice(&create_work.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let work_uid = work_json["work"]["uid"].as_str().unwrap().to_string();
+
+        let create_unit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/works/{work_uid}/units"))
+                    .header("host", "127.0.0.1:3031")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"workUid":"","unitKind":"volume","numberLabel":"1","title":"第一部"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_unit.status(), StatusCode::OK);
+        let unit_json: serde_json::Value =
+            serde_json::from_slice(&create_unit.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let unit_uid = unit_json["uid"].as_str().unwrap().to_string();
+
+        // Build minimal EPUB 3 archive in memory
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("META-INF/container.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+            ).unwrap();
+            zw.start_file("OEBPS/content.opf", opts).unwrap();
+            zw.write_all(
+                r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">book-web-1</dc:identifier>
+    <dc:title>本好きの下剋上</dc:title>
+    <dc:language>ja</dc:language>
+  </metadata>
+  <manifest>
+    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="cover" href="Images/cover.png" media-type="image/png" properties="cover-image"/>
+    <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine page-progression-direction="rtl"><itemref idref="ch1"/></spine>
+</package>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+            zw.start_file("OEBPS/Images/cover.png", opts).unwrap();
+            zw.write_all(b"\x89PNG\r\n\x1a\nWEBTEST").unwrap();
+            zw.start_file("OEBPS/nav.xhtml", opts).unwrap();
+            zw.write_all(
+                r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="Text/ch1.xhtml">第一章</a></li></ol></nav></body></html>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+            zw.start_file("OEBPS/Text/ch1.xhtml", opts).unwrap();
+            zw.write_all(
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>美味しいパンを焼いた。</p><img src="../Images/cover.png"/></body></html>"#
+                    .as_bytes(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let epub_bytes = cursor.into_inner();
+
+        let upload = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/units/{unit_uid}/media/upload?fileName=vol1.epub"))
+                    .header("host", "127.0.0.1:3031")
+                    .header("x-kyaru-api", "1")
+                    .body(Body::from(epub_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload.status(), StatusCode::OK);
+
+        let manifest_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/units/{unit_uid}/epub"))
+                    .header("host", "127.0.0.1:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manifest_resp.status(), StatusCode::OK);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&manifest_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(manifest["title"], "本好きの下剋上");
+        assert_eq!(manifest["totalChars"], 11);
+        assert_eq!(
+            manifest["coverHref"],
+            format!("/api/v1/units/{unit_uid}/epub/assets/OEBPS/Images/cover.png")
+        );
+
+        let chapter_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/units/{unit_uid}/epub/chapters/0"))
+                    .header("host", "127.0.0.1:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chapter_resp.status(), StatusCode::OK);
+        let chapter: serde_json::Value =
+            serde_json::from_slice(&chapter_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(chapter["bodyHtml"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("/api/v1/units/{unit_uid}/epub/assets/OEBPS/Images/cover.png")));
+
+        let asset_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/v1/units/{unit_uid}/epub/assets/OEBPS/Images/cover.png"
+                    ))
+                    .header("host", "127.0.0.1:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asset_resp.status(), StatusCode::OK);
+        assert_eq!(
+            asset_resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        let asset_bytes = asset_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(asset_bytes.starts_with(b"\x89PNG"));
+
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/v1/units/{unit_uid}/epub/resource?path=../../etc/passwd"
+                    ))
+                    .header("host", "127.0.0.1:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let search_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/v1/units/{unit_uid}/epub/search?q=%E7%BE%8E%E5%91%B3"
+                    ))
+                    .header("host", "127.0.0.1:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_resp.status(), StatusCode::OK);
+        let hits: serde_json::Value =
+            serde_json::from_slice(&search_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["chapterIndex"], 0);
+        assert_eq!(hits[0]["charOffset"], 0);
+    }
 
     #[tokio::test]
     async fn web_api_round_trip_marks_sync_dirty_and_uses_tag_uids() {
@@ -3561,5 +4148,370 @@ mod tests {
         assert_eq!(stream_resp.status(), StatusCode::OK);
         let stream_body = stream_resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(stream_body.as_ref(), epub_payload);
+    }
+
+    #[tokio::test]
+    async fn epub_import_http_strips_tags_and_enforces_allow_lan_guard() {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("epub_import_http.db")).unwrap();
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("META-INF/container.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#,
+            )
+            .unwrap();
+            zw.start_file("content.opf", opts).unwrap();
+            zw.write_all(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"b\">
+  <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">
+    <dc:title>転生したらスライムだった件 第1巻【電子特典付き】</dc:title>
+    <dc:language>ja</dc:language>
+    <dc:identifier id=\"b\">slime-1</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id=\"ch1\" href=\"ch1.xhtml\" media-type=\"application/xhtml+xml\"/>
+  </manifest>
+  <spine><itemref idref=\"ch1\"/></spine>
+</package>"
+                    .as_bytes(),
+            )
+            .unwrap();
+            zw.start_file("ch1.xhtml", opts).unwrap();
+            zw.write_all(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>リムルはスライムになった。</p></body></html>"
+                    .as_bytes(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let epub_bytes = cursor.into_inner();
+
+        let local_app = build_router_with_options(
+            db.clone(),
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Full,
+            },
+        );
+
+        let inspect_resp = local_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/epub/import/inspect-upload?fileName=slime1.epub")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(epub_bytes.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inspect_resp.status(), StatusCode::OK);
+        let inspect_json: serde_json::Value = serde_json::from_slice(
+            &inspect_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_json["rawTitle"],
+            "転生したらスライムだった件 第1巻【電子特典付き】"
+        );
+        assert_eq!(
+            inspect_json["cleanedTitle"],
+            "転生したらスライムだった件 第1巻"
+        );
+        assert_eq!(
+            inspect_json["strippedTags"],
+            serde_json::json!(["【電子特典付き】"])
+        );
+        assert_eq!(
+            inspect_json["suggestedWorkTitle"],
+            "転生したらスライムだった件"
+        );
+
+        let import_resp = local_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/epub/import/upload?fileName=slime1.epub")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(epub_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(import_resp.status(), StatusCode::OK);
+        let import_json: serde_json::Value = serde_json::from_slice(
+            &import_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            import_json["work"]["work"]["title"],
+            "転生したらスライムだった件"
+        );
+        assert_eq!(
+            import_json["unit"]["title"],
+            "転生したらスライムだった件 第1巻"
+        );
+        assert_eq!(import_json["unit"]["characterCount"], 13);
+
+        let lan_app = build_router_with_options(
+            db,
+            WebApiOptions {
+                allow_lan: true,
+                scope: ApiScope::Full,
+            },
+        );
+        let lan_inspect = lan_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/epub/import/inspect-path")
+                    .header("host", "192.168.1.50:48721")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "localPath": "/tmp/nope.epub" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lan_inspect.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn cover_upload_work_sessions_and_library_prefs_http_and_scope_guards() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+        let full_app = build_router_with_options(
+            db.clone(),
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Full,
+            },
+        );
+        let auto_app = build_router_with_options(
+            db.clone(),
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Automation,
+            },
+        );
+
+        let img: image::ImageBuffer<image::Rgba<u8>, Vec<u8>> =
+            image::ImageBuffer::from_pixel(2, 2, image::Rgba([20, 120, 220, 255]));
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, image::ImageFormat::Png).unwrap();
+        let png_bytes = png_buf.into_inner();
+
+        let upload_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/covers/upload")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(png_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::OK);
+        let upload_json: serde_json::Value = serde_json::from_slice(
+            &upload_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let sha = upload_json["sha256"].as_str().unwrap();
+        assert_eq!(sha.len(), 64);
+
+        let bad_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/covers/upload")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from("<html>nope</html>"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(bad_resp.status().is_client_error());
+
+        let auto_upload = auto_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/covers/upload")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(vec![0u8; 8]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            auto_upload.status() == StatusCode::NOT_FOUND
+                || auto_upload.status() == StatusCode::METHOD_NOT_ALLOWED
+        );
+
+        let (w1_uid, w2_uid) = db
+            .write(DbPriority::High, |conn| {
+                let w1 = library::create_work(
+                    conn,
+                    "dev",
+                    CreateWorkInput {
+                        title: "Session Work 1".into(),
+                        variant: "".into(),
+                        category: crate::db::models::MediaCategory::Reading,
+                        subcategory: "Novel".into(),
+                        status: crate::db::models::WorkStatus::Active,
+                        tracking_status: crate::db::models::TrackingStatus::Ongoing,
+                        language: "Japanese".into(),
+                        description: "".into(),
+                        character_count_target: 0,
+                        unit_count_target: 0,
+                        cover_blob_sha256: None,
+                        extra_data: std::collections::BTreeMap::new(),
+                        tag_uids: vec![],
+                    },
+                )?;
+                let w2 = library::create_work(
+                    conn,
+                    "dev",
+                    CreateWorkInput {
+                        title: "Session Work 2".into(),
+                        variant: "".into(),
+                        category: crate::db::models::MediaCategory::Reading,
+                        subcategory: "Novel".into(),
+                        status: crate::db::models::WorkStatus::Active,
+                        tracking_status: crate::db::models::TrackingStatus::Ongoing,
+                        language: "Japanese".into(),
+                        description: "".into(),
+                        character_count_target: 0,
+                        unit_count_target: 0,
+                        cover_blob_sha256: None,
+                        extra_data: std::collections::BTreeMap::new(),
+                        tag_uids: vec![],
+                    },
+                )?;
+                conn.execute(
+                    "INSERT INTO sessions (uid, work_id, work_uid, source, category, anchor_date, date_precision, active_reading_seconds, characters_read, updated_at, updated_by_device_id)
+                     VALUES ('sw1', ?1, ?2, 'manual', 'Reading', '2026-12-01', 'day', 600.0, 1200, 1000, 'dev'),
+                            ('sw2', ?3, ?4, 'manual', 'Reading', '2026-12-02', 'day', 900.0, 2000, 2000, 'dev')",
+                    rusqlite::params![w1.work.id, w1.work.uid, w2.work.id, w2.work.uid],
+                )?;
+                Ok((w1.work.uid, w2.work.uid))
+            })
+            .await
+            .unwrap();
+        let _ = w2_uid;
+
+        let sess_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/works/{w1_uid}/sessions?limit=10"))
+                    .header("x-kyaru-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sess_resp.status(), StatusCode::OK);
+        let sess_json: serde_json::Value = serde_json::from_slice(
+            &sess_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(sess_json.as_array().unwrap().len(), 1);
+        assert_eq!(sess_json[0]["uid"], "sw1");
+
+        let put_prefs = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/library/preferences")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "viewMode": "list",
+                            "gridZoom": 130,
+                            "includeArchived": true,
+                            "groupByCategory": true,
+                            "sortConfig": null
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_prefs.status(), StatusCode::OK);
+
+        let get_prefs = full_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/library/preferences")
+                    .header("x-kyaru-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_prefs.status(), StatusCode::OK);
+        let prefs_json: serde_json::Value = serde_json::from_slice(
+            &get_prefs.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(prefs_json["viewMode"], "list");
+        assert_eq!(prefs_json["gridZoom"], 130);
+        assert_eq!(prefs_json["groupByCategory"], true);
+
+        let auto_put = auto_app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/library/preferences")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "viewMode": "grid", "gridZoom": 100 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_put.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 }

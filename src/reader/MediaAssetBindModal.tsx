@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import type {
   AppServices,
+  EpubBookManifest,
   MediaAssetInfo,
   Unit,
   Work,
@@ -60,6 +61,7 @@ export function MediaAssetBindModal({
 }: MediaAssetBindModalProps) {
   const [tab, setTab] = useState<BindTab>("upload");
   const [info, setInfo] = useState<MediaAssetInfo | null>(null);
+  const [epubManifest, setEpubManifest] = useState<EpubBookManifest | null>(null);
   const [localPath, setLocalPath] = useState(
     unit.mediaAssetUri &&
       !unit.mediaAssetUri.startsWith("managed://") &&
@@ -92,6 +94,36 @@ export function MediaAssetBindModal({
       active = false;
     };
   }, [services, unit.uid]);
+
+  useEffect(() => {
+    if (
+      !info?.exists ||
+      info.assetKind !== "epub" ||
+      info.sourceKind === "remote_stream"
+    ) {
+      setEpubManifest(null);
+      return;
+    }
+    let active = true;
+    services
+      .openUnitEpub(unit.uid)
+      .then((manifest) => {
+        if (active) setEpubManifest(manifest);
+      })
+      .catch(() => {
+        if (active) setEpubManifest(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    info?.exists,
+    info?.assetKind,
+    info?.sourceKind,
+    info?.mediaAssetUri,
+    services,
+    unit.uid,
+  ]);
 
   const applyUpdatedInfo = (nextInfo: MediaAssetInfo) => {
     setInfo(nextInfo);
@@ -302,6 +334,19 @@ export function MediaAssetBindModal({
                     : "Pending / Stream"}
                 </span>
               </div>
+              {epubManifest && (
+                <div className="mt-2 space-y-1 rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-low)] px-3 py-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold text-[var(--m3-on-surface)]">
+                      {epubManifest.title}
+                    </span>
+                    <span>
+                      {epubManifest.totalChars.toLocaleString()} chars ·{" "}
+                      {epubManifest.spine.length} ch
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <p className="mt-2 text-xs text-[var(--m3-on-surface-variant)]">

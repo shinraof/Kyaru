@@ -8,9 +8,16 @@ import type {
   DashboardRangeRequest,
   DashboardRangeResponse,
   DashboardSnapshot,
+  EpubBookManifest,
+  EpubChapterContent,
+  EpubImportPreview,
+  EpubSearchMatch,
   HeartbeatEventInput,
+  ImportedEpubResult,
+  ImportEpubTargetInput,
   LibrarySnapshot,
   LibrarySnapshotRequest,
+  LibraryUiPreferences,
   LiveStatsSnapshot,
   LookupEventInput,
   ManualSessionInput,
@@ -77,6 +84,15 @@ export function createWebServices(baseUrl = ""): AppServices {
       }
       const qs = params.toString();
       return requestJson<LibrarySnapshot>(api(`/library/snapshot${qs ? `?${qs}` : ""}`));
+    },
+    getLibraryPreferences(): Promise<LibraryUiPreferences> {
+      return requestJson<LibraryUiPreferences>(api("/library/preferences"));
+    },
+    saveLibraryPreferences(prefs: LibraryUiPreferences): Promise<LibraryUiPreferences> {
+      return requestJson<LibraryUiPreferences>(api("/library/preferences"), {
+        method: "PUT",
+        body: JSON.stringify(prefs),
+      });
     },
     getWorkDetail(workUid: string): Promise<WorkDetail> {
       return requestJson<WorkDetail>(api(`/works/${encodeURIComponent(workUid)}`));
@@ -155,6 +171,12 @@ export function createWebServices(baseUrl = ""): AppServices {
         api(`/works/${encodeURIComponent(workUid)}/telemetry`),
       );
     },
+    listWorkSessions(workUid: string, limit?: number): Promise<SessionSummary[]> {
+      const qs = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+      return requestJson<SessionSummary[]>(
+        api(`/works/${encodeURIComponent(workUid)}/sessions${qs}`),
+      );
+    },
     getLiveStats(): Promise<LiveStatsSnapshot> {
       return requestJson<LiveStatsSnapshot>(api("/stats/live"));
     },
@@ -216,6 +238,16 @@ export function createWebServices(baseUrl = ""): AppServices {
       const res = await requestJson<{ sha256: string }>(api("/covers/download"), {
         method: "POST",
         body: JSON.stringify({ url, headers }),
+      });
+      return res.sha256;
+    },
+    async uploadCoverBytes(bytes: Uint8Array): Promise<string> {
+      const res = await requestJson<{ sha256: string }>(api("/covers/upload"), {
+        method: "POST",
+        headers: {
+          "content-type": "application/octet-stream",
+        },
+        body: new Blob([bytes as BlobPart]),
       });
       return res.sha256;
     },
@@ -540,6 +572,108 @@ export function createWebServices(baseUrl = ""): AppServices {
       return requestJson<LiveStatsSnapshot>(api("/events/mining"), {
         method: "POST",
         body: JSON.stringify(event),
+      });
+    },
+    async openUnitEpub(unitUid: string): Promise<EpubBookManifest> {
+      const manifest = await requestJson<EpubBookManifest>(
+        api(`/units/${encodeURIComponent(unitUid)}/epub`),
+      );
+      if (baseUrl && manifest.coverHref?.startsWith("/api/v1/")) {
+        return {
+          ...manifest,
+          coverHref: `${baseUrl}${manifest.coverHref}`,
+        };
+      }
+      return manifest;
+    },
+    async loadUnitEpubChapter(
+      unitUid: string,
+      chapterIndex: number,
+    ): Promise<EpubChapterContent> {
+      const chapter = await requestJson<EpubChapterContent>(
+        api(`/units/${encodeURIComponent(unitUid)}/epub/chapters/${chapterIndex}`),
+      );
+      if (!baseUrl) {
+        return chapter;
+      }
+      const prefix = `/api/v1/units/${encodeURIComponent(unitUid)}/epub/assets/`;
+      return {
+        ...chapter,
+        bodyHtml: chapter.bodyHtml.split(prefix).join(`${baseUrl}${prefix}`),
+        scopedStyles: chapter.scopedStyles.split(prefix).join(`${baseUrl}${prefix}`),
+      };
+    },
+    searchUnitEpub(
+      unitUid: string,
+      query: string,
+      limit?: number,
+    ): Promise<EpubSearchMatch[]> {
+      const params = new URLSearchParams({ q: query });
+      if (typeof limit === "number") {
+        params.set("limit", String(limit));
+      }
+      return requestJson<EpubSearchMatch[]>(
+        api(`/units/${encodeURIComponent(unitUid)}/epub/search?${params.toString()}`),
+      );
+    },
+    getUnitEpubResourceUrl(unitUid: string, epubPath: string): string {
+      const encodedPath = epubPath
+        .split("/")
+        .filter((s) => s.length > 0)
+        .map((s) => encodeURIComponent(s))
+        .join("/");
+      return api(`/units/${encodeURIComponent(unitUid)}/epub/assets/${encodedPath}`);
+    },
+    async inspectUploadedEpubFile(file: File): Promise<EpubImportPreview> {
+      const buffer = await file.arrayBuffer();
+      const params = new URLSearchParams({ fileName: file.name });
+      return requestJson<EpubImportPreview>(
+        api(`/epub/import/inspect-upload?${params.toString()}`),
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-file-name": encodeURIComponent(file.name),
+          },
+          body: buffer,
+        },
+      );
+    },
+    inspectLocalEpubPath(localPath: string): Promise<EpubImportPreview> {
+      return requestJson<EpubImportPreview>(api("/epub/import/inspect-path"), {
+        method: "POST",
+        body: JSON.stringify({ localPath }),
+      });
+    },
+    async importUploadedEpubFile(
+      file: File,
+      target?: ImportEpubTargetInput,
+    ): Promise<ImportedEpubResult> {
+      const buffer = await file.arrayBuffer();
+      const params = new URLSearchParams({ fileName: file.name });
+      const headers: Record<string, string> = {
+        "content-type": "application/octet-stream",
+        "x-file-name": encodeURIComponent(file.name),
+      };
+      if (target) {
+        headers["x-import-target"] = encodeURIComponent(JSON.stringify(target));
+      }
+      return requestJson<ImportedEpubResult>(
+        api(`/epub/import/upload?${params.toString()}`),
+        {
+          method: "POST",
+          headers,
+          body: buffer,
+        },
+      );
+    },
+    importLocalEpubPath(
+      localPath: string,
+      target?: ImportEpubTargetInput,
+    ): Promise<ImportedEpubResult> {
+      return requestJson<ImportedEpubResult>(api("/epub/import/path"), {
+        method: "POST",
+        body: JSON.stringify({ localPath, target }),
       });
     },
   };

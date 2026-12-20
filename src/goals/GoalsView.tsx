@@ -11,6 +11,7 @@ import { GoalFormModal } from "./GoalFormModal";
 interface GoalsViewProps {
   services: AppServices;
   refreshNonce?: number;
+  embeddedInStats?: boolean;
 }
 
 function formatMetricValue(metric: GoalMetricType, val: number): string {
@@ -37,7 +38,11 @@ function metricLabel(metric: GoalMetricType): string {
   }
 }
 
-export function GoalsView({ services, refreshNonce = 0 }: GoalsViewProps) {
+export function GoalsView({
+  services,
+  refreshNonce = 0,
+  embeddedInStats = false,
+}: GoalsViewProps) {
   const [goals, setGoals] = useState<GoalWithProgress[]>([]);
   const [logicalDate, setLogicalDate] = useState<string>("");
   const [loading, setLoading] = useState(true);
@@ -86,24 +91,30 @@ export function GoalsView({ services, refreshNonce = 0 }: GoalsViewProps) {
 
   if (loading) {
     return (
-      <div className="flex h-full items-center justify-center">
+      <div className="flex h-full items-center justify-center py-16">
         <Loader2 className="h-6 w-6 animate-spin text-[var(--accent)]" />
       </div>
     );
   }
 
   return (
-    <div className="h-full overflow-y-auto p-6">
-      <div className="mx-auto max-w-5xl space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight text-[var(--m3-on-surface)]">
-              Goals &amp; 30-Day Projections
-            </h1>
-            <p className="text-xs text-[var(--m3-on-surface-variant)]">
-              Deadline pacing with Easy Days weekday weights and rolling 30-day velocity forecasts
-            </p>
-          </div>
+    <div className={embeddedInStats ? "" : "h-full overflow-y-auto p-6"}>
+      <div className={embeddedInStats ? "mx-auto max-w-6xl space-y-5" : "mx-auto max-w-5xl space-y-6"}>
+        <div
+          className={`flex flex-wrap items-center gap-3 ${
+            embeddedInStats ? "justify-end" : "justify-between"
+          }`}
+        >
+          {!embeddedInStats && (
+            <div>
+              <h1 className="text-2xl font-bold tracking-tight text-[var(--m3-on-surface)]">
+                Goals &amp; 30-Day Projections
+              </h1>
+              <p className="text-xs text-[var(--m3-on-surface-variant)]">
+                Deadline pacing with Easy Days weekday weights and rolling 30-day velocity forecasts
+              </p>
+            </div>
+          )}
 
           <button
             type="button"

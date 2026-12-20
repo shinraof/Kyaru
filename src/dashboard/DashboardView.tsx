@@ -1,14 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { Activity, BookOpen, Flame, Loader2, Play, Plus, Radio } from "lucide-react";
-import { CoverImage } from "../library/CoverImage";
-import {
-  computePercentComplete,
-  formatUnitProgressSummary,
-  getMediaBadgeLabel,
-} from "../reader/progress";
+import { Activity, Flame, Loader2, Radio } from "lucide-react";
 import type {
   AppServices,
-  ContinueImmersionEntry,
   DashboardFilterRequest,
   DashboardRangeResponse,
   DashboardSnapshot,
@@ -29,14 +22,13 @@ import {
   todayIsoDate,
 } from "./formatters";
 import { HeatmapCard } from "./HeatmapCard";
-import { QuickLogModal } from "./QuickLogModal";
 import { RecentSessionsCard } from "./RecentSessionsCard";
 import { RhythmCards } from "./RhythmCards";
 
 interface DashboardViewProps {
   services: AppServices;
   refreshNonce?: number;
-  onOpenReader?: (workUid: string, unitUid: string) => void;
+  embeddedInStats?: boolean;
 }
 
 function defaultStartForBucket(endDate: string, bucket: RangeBucket): string {
@@ -55,20 +47,18 @@ function defaultStartForBucket(endDate: string, bucket: RangeBucket): string {
 export function DashboardView({
   services,
   refreshNonce = 0,
-  onOpenReader,
+  embeddedInStats = false,
 }: DashboardViewProps) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   const [live, setLive] = useState<LiveStatsSnapshot | null>(null);
   const [range, setRange] = useState<DashboardRangeResponse | null>(null);
   const [works, setWorks] = useState<WorkSummary[]>([]);
   const [primaryGoal, setPrimaryGoal] = useState<GoalWithProgress | null>(null);
-  const [continueEntries, setContinueEntries] = useState<ContinueImmersionEntry[]>([]);
 
   const [bucket, setBucket] = useState<RangeBucket>("day");
   const [groupBy, setGroupBy] = useState<RangeGroupBy>("category");
   const [categoryFilter, setCategoryFilter] = useState<MediaCategory | "All">("All");
   const [subcategoryFilter, setSubcategoryFilter] = useState<string>("");
-  const [showQuickLog, setShowQuickLog] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -82,12 +72,11 @@ export function DashboardView({
               subcategory: subcategoryFilter.trim() || null,
             }
           : undefined;
-      const [snap, liveSnap, libSnap, goalsList, contList] = await Promise.all([
+      const [snap, liveSnap, libSnap, goalsList] = await Promise.all([
         services.getDashboardSnapshot(filter),
         services.getLiveStats(),
         services.getLibrarySnapshot({ includeArchived: true }),
         services.listGoals().catch(() => [] as GoalWithProgress[]),
-        services.listContinueImmersion(6).catch(() => [] as ContinueImmersionEntry[]),
       ]);
       const endDate = snap.today.logicalDate || todayIsoDate();
       const startDate = defaultStartForBucket(endDate, bucket);
@@ -104,7 +93,6 @@ export function DashboardView({
       setRange(rangeRes);
       setWorks(libSnap.works);
       setPrimaryGoal(goalsList.find((g) => g.percentComplete < 100) ?? goalsList[0] ?? null);
-      setContinueEntries(contList);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -186,26 +174,23 @@ export function DashboardView({
       : (today?.lookupsCount ?? 0);
 
   return (
-    <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-6xl space-y-5 p-6">
+    <div className={embeddedInStats ? "" : "h-full overflow-y-auto"}>
+      <div className={embeddedInStats ? "mx-auto max-w-6xl space-y-5" : "mx-auto max-w-6xl space-y-5 p-6"}>
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight text-[var(--m3-on-surface)]">
-              Immersion Dashboard
-            </h1>
+          {embeddedInStats ? (
             <p className="text-xs text-[var(--m3-on-surface-variant)]">
-              Logical day {today?.logicalDate ?? todayIsoDate()} · Dual-time accounting &amp; category/subcategory speeds
+              Logical day {today?.logicalDate ?? todayIsoDate()}
             </p>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setShowQuickLog(true)}
-            className="m3-fab inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold cursor-pointer"
-          >
-            <Plus className="h-4 w-4" />
-            Log Session
-          </button>
+          ) : (
+            <div>
+              <h1 className="text-2xl font-bold tracking-tight text-[var(--m3-on-surface)]">
+                Immersion Dashboard
+              </h1>
+              <p className="text-xs text-[var(--m3-on-surface-variant)]">
+                Logical day {today?.logicalDate ?? todayIsoDate()}
+              </p>
+            </div>
+          )}
         </div>
 
         {/* Category & Subcategory Filter Bar */}
@@ -317,95 +302,6 @@ export function DashboardView({
             </div>
           </div>
         )}
-
-        {/* Continue Immersion Strip */}
-        {(() => {
-          const filteredContinue = continueEntries.filter((entry) => {
-            if (categoryFilter !== "All" && entry.category !== categoryFilter) {
-              return false;
-            }
-            if (
-              subcategoryFilter.trim() &&
-              entry.subcategory.trim().toLowerCase() !==
-                subcategoryFilter.trim().toLowerCase()
-            ) {
-              return false;
-            }
-            return true;
-          });
-          if (filteredContinue.length === 0) return null;
-          return (
-            <section className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[var(--m3-on-surface-variant)]">
-                  <BookOpen className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
-                  <span>Continue Immersion</span>
-                </div>
-                <span className="text-[11px] text-[var(--m3-on-surface-variant)]">
-                  Click any card to resume in ReaderShell
-                </span>
-              </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {filteredContinue.map((entry) => {
-                  const pct = computePercentComplete(entry.progress);
-                  const summary = formatUnitProgressSummary(
-                    entry.progress,
-                    entry.category,
-                    entry.subcategory,
-                  );
-                  const badge = getMediaBadgeLabel(entry.unit.mediaAssetUri);
-                  return (
-                    <button
-                      key={entry.unit.uid}
-                      type="button"
-                      onClick={() =>
-                        onOpenReader?.(entry.workUid, entry.unit.uid)
-                      }
-                      className="m3-card-20 group flex items-center gap-3.5 border border-[var(--m3-outline-variant)]/70 p-3.5 text-left transition hover:border-[var(--m3-primary)]/60 hover:bg-[var(--m3-surface-high)] cursor-pointer"
-                    >
-                      <CoverImage
-                        services={services}
-                        sha256={entry.coverBlobSha256}
-                        title={entry.workTitle}
-                        className="h-16 w-12 shrink-0 rounded-xl shadow"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-sm font-bold text-[var(--m3-on-surface)]">
-                            {entry.workTitle}
-                          </span>
-                          {badge && (
-                            <span className="shrink-0 rounded-full bg-[var(--m3-primary-container)] px-2 py-0.5 text-[10px] font-bold uppercase text-[var(--m3-on-primary-container)]">
-                              {badge}
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-0.5 truncate text-xs text-[var(--m3-on-surface-variant)]">
-                          {entry.unit.numberLabel ? `#${entry.unit.numberLabel} · ` : ""}
-                          {entry.unit.title || entry.unit.unitKind}
-                        </div>
-                        <div className="mt-2 flex items-center gap-2">
-                          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--m3-surface-highest)]">
-                            <div
-                              className="h-full rounded-full bg-[var(--m3-primary)] transition-all"
-                              style={{ width: `${Math.max(4, Math.round(pct))}%` }}
-                            />
-                          </div>
-                          <span className="shrink-0 font-mono text-[11px] font-semibold text-[var(--m3-primary)]">
-                            {summary ?? `${Math.round(pct)}%`}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)] transition group-hover:scale-105">
-                        <Play className="h-3.5 w-3.5" />
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-          );
-        })()}
 
         {/* Today & All-Time Hero Bento */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -647,16 +543,6 @@ export function DashboardView({
           onDelete={(uid) => void handleDeleteSession(uid)}
         />
       </div>
-
-      {showQuickLog && (
-        <QuickLogModal
-          services={services}
-          works={works}
-          defaultDate={snapshot?.today.logicalDate}
-          onLogged={() => void loadAll()}
-          onClose={() => setShowQuickLog(false)}
-        />
-      )}
     </div>
   );
 }

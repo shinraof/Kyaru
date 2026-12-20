@@ -242,6 +242,11 @@ pub struct WorkSummary {
     pub unit_count: i64,
     pub completed_unit_count: i64,
     pub total_unit_chars: i64,
+    pub first_activity_date: Option<String>,
+    pub last_activity_date: Option<String>,
+    pub logged_seconds: f64,
+    pub logged_characters: i64,
+    pub session_count: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -480,4 +485,55 @@ pub struct WorkDetail {
     pub work: Work,
     pub tags: Vec<Tag>,
     pub units: Vec<Unit>,
+}
+
+fn default_library_view_mode() -> String {
+    "grid".to_string()
+}
+
+fn default_library_grid_zoom() -> u16 {
+    100
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryUiPreferences {
+    #[serde(default = "default_library_view_mode")]
+    pub view_mode: String,
+    #[serde(default = "default_library_grid_zoom")]
+    pub grid_zoom: u16,
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub group_by_category: bool,
+    #[serde(default)]
+    pub sort_config: Option<serde_json::Value>,
+}
+
+impl Default for LibraryUiPreferences {
+    fn default() -> Self {
+        Self {
+            view_mode: default_library_view_mode(),
+            grid_zoom: default_library_grid_zoom(),
+            include_archived: false,
+            group_by_category: false,
+            sort_config: None,
+        }
+    }
+}
+
+impl LibraryUiPreferences {
+    pub fn normalized(&self) -> Self {
+        let view_mode = match self.view_mode.as_str() {
+            "grid" | "list" => self.view_mode.clone(),
+            _ => default_library_view_mode(),
+        };
+        Self {
+            view_mode,
+            grid_zoom: self.grid_zoom.clamp(75, 150),
+            include_archived: self.include_archived,
+            group_by_category: self.group_by_category,
+            sort_config: self.sort_config.clone(),
+        }
+    }
 }

@@ -8,6 +8,7 @@ import {
 } from "react";
 import { ArrowRight, Check, Download, ExternalLink, Loader2, Search, X } from "lucide-react";
 import { CoverImage } from "../library/CoverImage";
+import { groupByTagNamespace } from "../library/tagGroups";
 import type { AppServices, WorkDetail } from "../services/types";
 import {
   buildApplyImportInput,
@@ -277,7 +278,7 @@ export function DiffMergeModal({
                 : "Import Work Metadata"}
             </h2>
             <p className="text-xs text-[var(--text-muted)]">
-              Fetch from 6 providers through Kyaru's SSRF-hardened proxy and review changes before applying.
+              Fetch from {METADATA_PROVIDERS.length} providers through Kyaru's SSRF-hardened proxy and review changes before applying.
             </p>
           </div>
           <button
@@ -546,34 +547,41 @@ export function DiffMergeModal({
                 </div>
               )}
 
-              {/* Tags */}
+              {/* Tags grouped by category */}
               {diffPlan.tags.length > 0 && (
-                <div className="space-y-2">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                    Tags & Genres
-                  </h3>
-                  <div className="flex flex-wrap gap-1.5">
-                    {diffPlan.tags.map((row) => {
-                      const k = tagKey(row.tag);
-                      const checked = selection.selectedTagKeys.has(k);
-                      return (
-                        <button
-                          key={k}
-                          type="button"
-                          onClick={() => toggleTag(k)}
-                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs ${
-                            checked
-                              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                              : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-muted)]"
-                          }`}
-                        >
-                          {checked && <Check className="h-3 w-3" />}
-                          {row.tag.namespace}:{row.tag.name}
-                          {row.alreadyPresent && " (linked)"}
-                        </button>
-                      );
-                    })}
-                  </div>
+                <div className="space-y-3">
+                  {groupByTagNamespace(
+                    diffPlan.tags,
+                    (row) => row.tag.namespace,
+                  ).map((group) => (
+                    <div key={group.namespace} className="space-y-1.5">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                        {group.label}
+                      </h3>
+                      <div className="flex flex-wrap gap-1.5">
+                        {group.items.map((row) => {
+                          const k = tagKey(row.tag);
+                          const checked = selection.selectedTagKeys.has(k);
+                          return (
+                            <button
+                              key={k}
+                              type="button"
+                              onClick={() => toggleTag(k)}
+                              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs cursor-pointer ${
+                                checked
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                  : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-muted)]"
+                              }`}
+                            >
+                              {checked && <Check className="h-3 w-3" />}
+                              {row.tag.name}
+                              {row.alreadyPresent && " (linked)"}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
 

@@ -112,6 +112,24 @@ pub struct AnkiTagRetention {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AnkiTotalRetention {
+    pub cards_count: i64,
+    pub mature_cards_count: i64,
+    pub young_cards_count: i64,
+    pub reviews_count: i64,
+    pub passed_reviews_count: i64,
+    pub retention_pct: f64,
+    pub mature_reviews_count: i64,
+    pub mature_passed_reviews_count: i64,
+    pub mature_retention_pct: f64,
+    pub young_reviews_count: i64,
+    pub young_passed_reviews_count: i64,
+    pub young_retention_pct: f64,
+    pub avg_interval_days: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LinguisticsSnapshot {
     pub total_unique_words: i64,
     pub total_unique_kanji: i64,
@@ -128,6 +146,7 @@ pub struct LinguisticsSnapshot {
     pub kanji_grid: Vec<KanjiGridCell>,
     pub novelty_curve: Vec<NoveltyBucketPoint>,
     pub lookup_density: Vec<DailyLookupDensityPoint>,
+    pub anki_total_retention: AnkiTotalRetention,
     pub anki_retention_by_work: Vec<AnkiWorkRetention>,
     pub anki_retention_by_tag: Vec<AnkiTagRetention>,
 }
@@ -329,6 +348,7 @@ pub fn get_linguistics_snapshot(
     let kanji_grid = query_kanji_grid(conn, work_filter_id, kanji_sort)?;
     let novelty_curve = query_novelty_curve(conn, work_filter_id, bucket_size)?;
     let lookup_density = query_daily_lookup_density(conn, work_filter_id)?;
+    let anki_total_retention = query_anki_total_retention(conn)?;
     let anki_retention_by_work = query_anki_retention_by_work(conn)?;
     let anki_retention_by_tag = query_anki_retention_by_tag(conn)?;
 
@@ -348,6 +368,7 @@ pub fn get_linguistics_snapshot(
         kanji_grid,
         novelty_curve,
         lookup_density,
+        anki_total_retention,
         anki_retention_by_work,
         anki_retention_by_tag,
     })
@@ -957,6 +978,77 @@ fn query_daily_lookup_density(
     Ok(points)
 }
 
+fn query_anki_total_retention(conn: &Connection) -> Result<AnkiTotalRetention, DbError> {
+    let (cards_count, mature_cards_count, young_cards_count, avg_interval_days): (
+        i64,
+        i64,
+        i64,
+        f64,
+    ) = conn.query_row(
+        "SELECT
+             COUNT(*),
+             COALESCE(SUM(CASE WHEN interval_days >= 21 THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN interval_days > 0 AND interval_days < 21 THEN 1 ELSE 0 END), 0),
+             COALESCE(AVG(interval_days), 0.0)
+         FROM anki_cards",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+
+    let (
+        reviews_count,
+        passed_reviews_count,
+        mature_reviews_count,
+        mature_passed_reviews_count,
+        young_reviews_count,
+        young_passed_reviews_count,
+    ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
+        "SELECT
+             COUNT(*),
+             COALESCE(SUM(CASE WHEN ease >= 2 THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN last_interval_days >= 21 THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN last_interval_days >= 21 AND ease >= 2 THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN last_interval_days < 21 THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN last_interval_days < 21 AND ease >= 2 THEN 1 ELSE 0 END), 0)
+         FROM anki_reviews",
+        [],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
+    )?;
+
+    let pct = |passed: i64, total: i64| {
+        if total > 0 {
+            (passed as f64 / total as f64) * 100.0
+        } else {
+            0.0
+        }
+    };
+
+    Ok(AnkiTotalRetention {
+        cards_count,
+        mature_cards_count,
+        young_cards_count,
+        reviews_count,
+        passed_reviews_count,
+        retention_pct: pct(passed_reviews_count, reviews_count),
+        mature_reviews_count,
+        mature_passed_reviews_count,
+        mature_retention_pct: pct(mature_passed_reviews_count, mature_reviews_count),
+        young_reviews_count,
+        young_passed_reviews_count,
+        young_retention_pct: pct(young_passed_reviews_count, young_reviews_count),
+        avg_interval_days,
+    })
+}
+
 fn query_anki_retention_by_work(conn: &Connection) -> Result<Vec<AnkiWorkRetention>, DbError> {
     let mut stmt = conn.prepare(
         "WITH work_notes AS (
@@ -1495,6 +1587,63 @@ mod tests {
             assert!((pts[0].lookups_per_1k_chars - 1.0).abs() < 1e-6);
             // Only the 2 AV lookups count toward lookups_per_active_hour (2 / 0.5h = 4.0)
             assert!((pts[0].lookups_per_active_hour - 4.0).abs() < 1e-6);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn anki_total_retention_aggregates_mature_and_young_reviews() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+
+        db.write_internal(DbPriority::Low, |conn| {
+            let empty = query_anki_total_retention(conn)?;
+            assert_eq!(empty.cards_count, 0);
+            assert_eq!(empty.reviews_count, 0);
+            assert!((empty.retention_pct - 0.0).abs() < 1e-6);
+            assert!((empty.avg_interval_days - 0.0).abs() < 1e-6);
+
+            conn.execute(
+                "INSERT INTO anki_notes (note_id, model_name, fields_json, tags_json, mod_time, synced_at)
+                 VALUES (100, 'Basic', '{}', '[]', 1000, 1000)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO anki_cards (card_id, note_id, deck_name, queue, card_type, interval_days, factor, reps, lapses, synced_at)
+                 VALUES (1, 100, 'Mining', 2, 2, 30, 2500, 5, 1, 1000),
+                        (2, 100, 'Mining', 2, 2, 10, 2500, 2, 1, 1000),
+                        (3, 100, 'Mining', 0, 0, 0, 2500, 0, 0, 1000)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO anki_reviews (review_id, card_id, note_id, review_time_ms, ease, interval_days, last_interval_days, time_taken_ms)
+                 VALUES ('r1', 1, 100, 1001, 3, 30, 25, 4000),
+                        ('r2', 1, 100, 1002, 1, 1, 21, 5000),
+                        ('r3', 1, 100, 1003, 2, 25, 22, 4500),
+                        ('r4', 2, 100, 1004, 4, 10, 20, 3000),
+                        ('r5', 2, 100, 1005, 1, 1, 5, 6000)",
+                [],
+            )?;
+
+            let total = query_anki_total_retention(conn)?;
+            assert_eq!(total.cards_count, 3);
+            assert_eq!(total.mature_cards_count, 1);
+            assert_eq!(total.young_cards_count, 1);
+            assert!((total.avg_interval_days - (40.0 / 3.0)).abs() < 1e-6);
+
+            assert_eq!(total.reviews_count, 5);
+            assert_eq!(total.passed_reviews_count, 3);
+            assert!((total.retention_pct - 60.0).abs() < 1e-6);
+
+            assert_eq!(total.mature_reviews_count, 3);
+            assert_eq!(total.mature_passed_reviews_count, 2);
+            assert!((total.mature_retention_pct - (200.0 / 3.0)).abs() < 1e-6);
+
+            assert_eq!(total.young_reviews_count, 2);
+            assert_eq!(total.young_passed_reviews_count, 1);
+            assert!((total.young_retention_pct - 50.0).abs() < 1e-6);
             Ok(())
         })
         .await

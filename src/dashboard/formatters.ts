@@ -86,3 +86,20 @@ export function shiftIsoDate(isoDate: string, deltaDays: number): string {
   const dd = String(dt.getUTCDate()).padStart(2, "0");
   return `${yy}-${mm}-${dd}`;
 }
+
+export function formatSessionSourceLabel(source: string): string {
+  const trimmed = source.trim();
+  const lower = trimmed.toLowerCase();
+  if (!lower) return "";
+  if (lower === "kyaru:epub" || lower.startsWith("kyaru:epub:")) {
+    return "EPUB";
+  }
+  if (lower === "manual") return "MANUAL";
+  if (lower === "csv") return "CSV";
+  if (lower === "gsm_import" || lower === "gsm" || lower.startsWith("gsm:")) {
+    return "GSM";
+  }
+  if (lower.startsWith("http")) return "API";
+  if (lower === "live" || lower === "event") return "LIVE";
+  return trimmed.toUpperCase();
+}
