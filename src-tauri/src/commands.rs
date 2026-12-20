@@ -782,6 +782,43 @@ pub async fn force_publish_local_cmd(
     sync.force_publish_local().await.map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub async fn update_google_drive_oauth_config_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+    config: crate::sync::GoogleDriveOAuthConfigUpdate,
+) -> Result<crate::sync::SyncStatus, String> {
+    sync.update_google_drive_oauth_config(config)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn start_google_drive_auth_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+) -> Result<crate::sync::GoogleDriveAuthStartResult, String> {
+    sync.start_google_drive_auth(true)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cancel_google_drive_auth_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+) -> Result<crate::sync::SyncStatus, String> {
+    sync.cancel_google_drive_auth()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn disconnect_google_drive_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+) -> Result<crate::sync::SyncStatus, String> {
+    sync.disconnect_google_drive()
+        .await
+        .map_err(|e| e.to_string())
+}
+
 fn decode_percent_utf8(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

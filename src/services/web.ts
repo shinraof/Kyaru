@@ -446,6 +446,30 @@ export function createWebServices(baseUrl = ""): AppServices {
         body: "{}",
       });
     },
+    updateGoogleDriveOAuthConfig(config) {
+      return requestJson(api("/sync/gdrive/oauth-config"), {
+        method: "POST",
+        body: JSON.stringify(config),
+      });
+    },
+    startGoogleDriveAuth() {
+      return requestJson(api("/sync/gdrive/auth/start"), {
+        method: "POST",
+        body: "{}",
+      });
+    },
+    cancelGoogleDriveAuth() {
+      return requestJson(api("/sync/gdrive/auth/cancel"), {
+        method: "POST",
+        body: "{}",
+      });
+    },
+    disconnectGoogleDrive() {
+      return requestJson(api("/sync/gdrive/disconnect"), {
+        method: "POST",
+        body: "{}",
+      });
+    },
     inspectUnitMediaAsset(unitUid: string): Promise<MediaAssetInfo> {
       return requestJson<MediaAssetInfo>(
         api(`/units/${encodeURIComponent(unitUid)}/media/info`),

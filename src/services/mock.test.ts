@@ -352,6 +352,7 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
       transportKind: "local_folder",
       profileId: "conflict-demo",
       localFolderPath: "/tmp/kyaru-sync",
+      syncCovers: true,
       autoSyncIntervalMinutes: 15,
     });
     expect(status.config.localFolderPath).toBe("/tmp/kyaru-sync");
@@ -369,6 +370,33 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
     expect(resolvedRun.conflicts).toHaveLength(0);
     expect(resolvedRun.status.state).toBe("clean");
     expect(resolvedRun.pushedGeneration).toBeGreaterThan(0);
+
+    // Google Drive OAuth & sync lifecycle
+    const gdStatus = await services.updateSyncConfig({
+      enabled: true,
+      transportKind: "google_drive",
+      profileId: "default",
+      localFolderPath: "",
+      syncCovers: false,
+      autoSyncIntervalMinutes: 15,
+    });
+    expect(gdStatus.state).toBe("unconfigured");
+    expect(gdStatus.googleDrive.connected).toBe(false);
+    await expect(services.testSyncConnection()).rejects.toThrow("Google Drive is not connected");
+
+    const started = await services.startGoogleDriveAuth();
+    expect(started.authUrl).toContain("oauth2");
+    const connected = await services.getSyncStatus();
+    expect(connected.googleDrive.connected).toBe(true);
+    expect(connected.state).toBe("clean");
+    expect(connected.config.syncCovers).toBe(false);
+
+    expect((await services.testSyncConnection()).ok).toBe(true);
+    expect((await services.runSync()).pushedGeneration).toBeGreaterThan(0);
+
+    const disconnected = await services.disconnectGoogleDrive();
+    expect(disconnected.googleDrive.connected).toBe(false);
+    expect(disconnected.state).toBe("unconfigured");
   });
 
   it("emits camelCase differingFields and matches CSV (title, variant) case-insensitively", async () => {

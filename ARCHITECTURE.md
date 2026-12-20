@@ -34,7 +34,7 @@ Kyaru is designed as a single local-first desktop application (with a clean hexa
 | **Time & Day Rollover** | Split: `04:00` rollover on Today overlay vs `00:00` on `daily_stats_rollup` | Calendar date (`YYYY-MM-DD`) | **Unified `logical_stats_date(ts, tz, rollover_hour)`** across live stats, rollups, and queries + `rollup_config_hash` staleness tracking |
 | **Speed & Lookup Time** | Single active time (brief lookups absorbed in 2.5x cap); global CPH | Manual/wall-clock minutes; per-`content_type` speed | **Dual Time Accounting** (`active_reading_seconds` vs `lookup_seconds`) + **Category/Subcategory-Isolated Speeds** (Reading Novel/Prose CPH, Reading Manga PPH/CPH, Playing VN CPH, Watching & Listening study/runtime ratio) |
 | **NLP & Anki** | Out-of-process MeCab + `word_stats_cache` triggers + AnkiConnect SQLite mirror | None | **In-process Rust `lindera` worker** (`DbPriority::Low`) + `word_stats_cache` + **Lookup Leech** & **Relookup** analytics + AnkiConnect SQLite mirror |
-| **Multi-Device Sync** | Incremental line outbox to custom cloud relay | Google Drive `appDataFolder` 3-way aggregate snapshot merge + SHA-256 cover blobs | **Pluggable `SyncTransport` 3-way merge** (Local/Syncthing Folder; Google Drive `appDataFolder` planned) with split aggregate snapshot + immutable content-addressed event chunks |
+| **Multi-Device Sync** | Incremental line outbox to custom cloud relay | Google Drive `appDataFolder` 3-way aggregate snapshot merge + SHA-256 cover blobs | **Pluggable `SyncTransport` 3-way merge** (Local/Syncthing Folder + Google Drive `appDataFolder`) with split aggregate snapshot + immutable content-addressed event chunks |
 
 ### 1.3 System Topology
 
@@ -897,9 +897,9 @@ pub trait SyncTransport: Send + Sync {
 }
 ```
 
-One Phase 1 implementation ships with zero external OAuth client secrets:
+Two implementations ship on the `SyncTransport` trait:
 1. **`LocalFolderTransport`:** Syncs against any local/mounted folder (ideal for **Syncthing**, NAS, or rclone) using temp-file + `fsync` + atomic rename.
-2. **Planned — `GoogleDriveTransport`:** Private Google Drive `appDataFolder` sync built on the same `SyncTransport` trait.
+2. **`GoogleDriveTransport`:** Syncs privately inside Google Drive `appDataFolder` via loopback OAuth 2.0 + PKCE (`S256`) with tokens stored strictly outside `kyaru.db` in `<app_data_dir>/sync/google_drive_auth.json` (`0o600` on Unix).
 
 ### 9.2 Split Aggregate Snapshot + Content-Addressed Blobs & Event Chunks
 
@@ -969,7 +969,7 @@ One Phase 1 implementation ships with zero external OAuth client secrets:
         ├── remote_fetch.rs       # DNS-pinned SSRF-hardened fetch proxy & cover store
         ├── csv_import.rs         # Two-phase OCC CSV analyze/apply
         ├── backup.rs             # Atomic ZIP backup & staged restore
-        └── sync/                 # SyncTransport (LocalFolderTransport), snapshot, 3-way merge, orchestrator
+        └── sync/                 # SyncTransport (LocalFolderTransport, GoogleDriveTransport), snapshot, 3-way merge, orchestrator
 ```
 
 ### 10.3 5-Milestone Implementation & Verification Roadmap
@@ -980,7 +980,7 @@ One Phase 1 implementation ships with zero external OAuth client secrets:
 | **2. Metadata Importers & Proxy** | `remote_fetch.rs` DNS-pinned SSRF proxy, content-addressed cover store, 6 importers (`Jiten`, `AniList`, `VNDB`, `Bookmeter`, `Backloggd`, `DMM`), Jiten child-volume unit scaffolder, Diff-Merge modal. | SSRF unit tests (private/loopback/NAT64 IPv6 rejection), mock importer fixture tests, cover magic-byte validation tests. |
 | **3. Telemetry, Rollups & Dashboard** | `sessions` + `reading_events`/`breaks`, `LiveSessionTracker` (including `Watching`/`Listening` playback heartbeats & cue replay deduplication), dual time accounting & adaptive 2.5x speed, `logical_stats_date` + `rollup_config_hash`, `/api/v1/*` (with `(title, unit_number_label)` unit auto-resolution) + `/api/*` Kechimochi shim, Dashboard UI. | `proptest` invariants for adaptive time capping, `logical_stats_date` DST rollover tests, GSM-Kechimochi shim integration test. |
 | **4. NLP, Lookups, Anki & Goals** | Background `lindera` worker, `word_stats_cache` triggers, `lookup_events` & leech/relookup queries, AnkiConnect mirror, Vocab/Kanji/Anki tab, Goals + Easy Days + 30d Projections tab. | Tokenization accuracy & trigger consistency tests, leech-ranking & relookup SQL tests, goal projection math tests. |
-| **5. Pluggable 3-Way Sync & Backups** | `SyncTransport` (`LocalFolderTransport`), split snapshot + event-chunk 3-way merge, `DuplicateWorkIdentity` & conflict UI, `__sync_apply_commit_marker` recovery, ZIP backup & OCC CSV. | `proptest` 3-way merge commutativity/convergence tests, simulated crash-recovery tests, OCC `review_token` staleness tests. |
+| **5. Pluggable 3-Way Sync & Backups** | `SyncTransport` (`LocalFolderTransport` + `GoogleDriveTransport`), split snapshot + event-chunk 3-way merge, `DuplicateWorkIdentity` & conflict UI, `__sync_apply_commit_marker` recovery, ZIP backup & OCC CSV. | `proptest` 3-way merge commutativity/convergence tests, simulated crash-recovery tests, OCC `review_token` staleness tests. |
 
 ### 10.4 Phase 2 Consumption Architecture (M6–M8a Implemented, M8b+ `libmpv` & `Hachidori`)
 

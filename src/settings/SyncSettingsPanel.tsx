@@ -1,18 +1,22 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   Cloud,
   CloudOff,
+  ExternalLink,
   FolderSync,
   GitMerge,
+  KeyRound,
   Loader2,
+  LogOut,
   RefreshCw,
   ShieldAlert,
   Wifi,
 } from "lucide-react";
 import type {
   AppServices,
+  GoogleDriveAuthStartResult,
   SyncConfig,
   SyncConfigUpdate,
   SyncConflict,
@@ -34,6 +38,7 @@ function configToUpdate(cfg: SyncConfig): SyncConfigUpdate {
     transportKind: cfg.transportKind,
     profileId: cfg.profileId || "default",
     localFolderPath: cfg.localFolderPath,
+    syncCovers: cfg.syncCovers ?? true,
     autoSyncIntervalMinutes: cfg.autoSyncIntervalMinutes,
   };
 }
@@ -42,6 +47,21 @@ function formatValue(val: unknown): string {
   if (val === null || val === undefined) return "(empty)";
   if (typeof val === "string") return val.length > 0 ? val : "(empty string)";
   return JSON.stringify(val);
+}
+
+function credentialSourceLabel(
+  src: SyncStatus["googleDrive"]["credentialSource"],
+): string {
+  switch (src) {
+    case "custom":
+      return "Custom OAuth Client";
+    case "env":
+      return "Environment Variables";
+    case "bundled":
+      return "Built-in Client";
+    default:
+      return "Not Configured";
+  }
 }
 
 function stateBadgeInfo(state: SyncStatus["state"]): {
@@ -106,6 +126,19 @@ export function SyncSettingsPanel({
     "replace_local" | "force_publish" | null
   >(null);
 
+  const [gdriveStarting, setGdriveStarting] = useState(false);
+  const [gdriveDisconnecting, setGdriveDisconnecting] = useState(false);
+  const [gdriveAuthStart, setGdriveAuthStart] =
+    useState<GoogleDriveAuthStartResult | null>(null);
+  const [oauthClientIdDraft, setOauthClientIdDraft] = useState("");
+  const [oauthClientSecretDraft, setOauthClientSecretDraft] = useState("");
+  const [clearOauthSecret, setClearOauthSecret] = useState(false);
+  const [savingOauth, setSavingOauth] = useState(false);
+
+  const awaitGdriveAutoSaveRef = useRef(false);
+  const draftRef = useRef<SyncConfigUpdate | null>(null);
+  draftRef.current = draft;
+
   const [renameDrafts, setRenameDrafts] = useState<
     Record<string, { targetWorkUid: string; newVariant: string }>
   >({});
@@ -120,6 +153,9 @@ export function SyncSettingsPanel({
       setConflicts(nextConflicts);
       if (resetDraft) {
         setDraft(configToUpdate(nextStatus.config));
+        setOauthClientIdDraft(nextStatus.googleDrive.customClientId);
+        setOauthClientSecretDraft("");
+        setClearOauthSecret(false);
       }
       setRenameDrafts((prev) => {
         const next: Record<string, { targetWorkUid: string; newVariant: string }> = {
@@ -174,6 +210,60 @@ export function SyncSettingsPanel({
     };
   }, [services, applyLoadedState]);
 
+  const gdriveFlowState = status?.googleDrive.authFlowState ?? "idle";
+  useEffect(() => {
+    if (gdriveFlowState !== "pending") return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void services
+        .getSyncStatus()
+        .then(async (nextStatus) => {
+          if (!active) return;
+          setStatus(nextStatus);
+          onStatusChange?.(nextStatus);
+          if (nextStatus.googleDrive.authFlowState !== "pending") {
+            setGdriveAuthStart(null);
+            if (nextStatus.googleDrive.connected) {
+              setNotice("Signed in to Google Drive.");
+              if (
+                awaitGdriveAutoSaveRef.current &&
+                draftRef.current &&
+                (!nextStatus.config.enabled ||
+                  nextStatus.config.transportKind !== "google_drive")
+              ) {
+                awaitGdriveAutoSaveRef.current = false;
+                const autoPayload: SyncConfigUpdate = {
+                  ...draftRef.current,
+                  transportKind: "google_drive",
+                  enabled: true,
+                };
+                try {
+                  const saved = await services.updateSyncConfig(autoPayload);
+                  if (active) {
+                    const nextConflicts = await services.getSyncConflicts();
+                    applyLoadedState(saved, nextConflicts, true);
+                  }
+                } catch (err) {
+                  if (active) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }
+              } else {
+                awaitGdriveAutoSaveRef.current = false;
+              }
+            }
+          }
+        })
+        .catch(() => {
+          // Transient polling errors do not disrupt active OAuth flow.
+        });
+    }, 1500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [gdriveFlowState, services, onStatusChange, applyLoadedState]);
+
   const handleSaveConfig = async () => {
     if (!draft) return;
     setSaving(true);
@@ -203,6 +293,105 @@ export function SyncSettingsPanel({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleStartGoogleDriveAuth = async () => {
+    setGdriveStarting(true);
+    setError(null);
+    setNotice(null);
+    awaitGdriveAutoSaveRef.current = true;
+    try {
+      const started = await services.startGoogleDriveAuth();
+      const nextStatus = await services.getSyncStatus();
+      setStatus(nextStatus);
+      onStatusChange?.(nextStatus);
+      if (nextStatus.googleDrive.connected) {
+        setGdriveAuthStart(null);
+        setNotice("Signed in to Google Drive.");
+        if (
+          draftRef.current &&
+          (!nextStatus.config.enabled ||
+            nextStatus.config.transportKind !== "google_drive")
+        ) {
+          awaitGdriveAutoSaveRef.current = false;
+          const saved = await services.updateSyncConfig({
+            ...draftRef.current,
+            transportKind: "google_drive",
+            enabled: true,
+          });
+          const nextConflicts = await services.getSyncConflicts();
+          applyLoadedState(saved, nextConflicts, true);
+        } else {
+          awaitGdriveAutoSaveRef.current = false;
+        }
+      } else {
+        setGdriveAuthStart(started);
+        if (!started.openedBrowser && typeof window !== "undefined") {
+          window.open(started.authUrl, "_blank", "noopener,noreferrer");
+        }
+      }
+    } catch (err) {
+      awaitGdriveAutoSaveRef.current = false;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGdriveStarting(false);
+    }
+  };
+
+  const handleCancelGoogleDriveAuth = async () => {
+    awaitGdriveAutoSaveRef.current = false;
+    setError(null);
+    try {
+      const nextStatus = await services.cancelGoogleDriveAuth();
+      setGdriveAuthStart(null);
+      setStatus(nextStatus);
+      onStatusChange?.(nextStatus);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDisconnectGoogleDrive = async () => {
+    setGdriveDisconnecting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const nextStatus = await services.disconnectGoogleDrive();
+      setGdriveAuthStart(null);
+      setStatus(nextStatus);
+      onStatusChange?.(nextStatus);
+      setNotice("Signed out of Google Drive.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGdriveDisconnecting(false);
+    }
+  };
+
+  const handleSaveOAuthConfig = async () => {
+    setSavingOauth(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const nextStatus = await services.updateGoogleDriveOAuthConfig({
+        clientId: oauthClientIdDraft.trim(),
+        clientSecret: clearOauthSecret
+          ? ""
+          : oauthClientSecretDraft.trim().length > 0
+            ? oauthClientSecretDraft.trim()
+            : null,
+      });
+      setStatus(nextStatus);
+      onStatusChange?.(nextStatus);
+      setOauthClientIdDraft(nextStatus.googleDrive.customClientId);
+      setOauthClientSecretDraft("");
+      setClearOauthSecret(false);
+      setNotice("Google OAuth credentials saved.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingOauth(false);
     }
   };
 
@@ -295,10 +484,15 @@ export function SyncSettingsPanel({
     draft.transportKind !== savedBaseline.transportKind ||
     draft.profileId.trim() !== savedBaseline.profileId.trim() ||
     draft.localFolderPath.trim() !== savedBaseline.localFolderPath.trim() ||
+    draft.syncCovers !== savedBaseline.syncCovers ||
     draft.autoSyncIntervalMinutes !== savedBaseline.autoSyncIntervalMinutes;
+  const gdriveDisconnected =
+    draft.transportKind === "google_drive" && !status.googleDrive.connected;
   const canRunSync =
     status.config.enabled &&
     status.config.transportKind !== "disabled" &&
+    (status.config.transportKind !== "google_drive" ||
+      status.googleDrive.connected) &&
     !hasUnsavedConfig &&
     !syncing &&
     conflicts.length === 0;
@@ -362,7 +556,7 @@ export function SyncSettingsPanel({
             <button
               type="button"
               onClick={() => void handleTestConnection()}
-              disabled={testing || draft.transportKind === "disabled"}
+              disabled={testing || draft.transportKind === "disabled" || gdriveDisconnected}
               className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
             >
               {testing ? (
@@ -640,10 +834,11 @@ export function SyncSettingsPanel({
           </label>
         </div>
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-3 gap-2">
           {(
             [
               { id: "disabled", label: "Disabled" },
+              { id: "google_drive", label: "Google Drive" },
               { id: "local_folder", label: "Syncthing / Folder" },
             ] as Array<{ id: SyncTransportKind; label: string }>
           ).map((opt) => {
@@ -656,7 +851,7 @@ export function SyncSettingsPanel({
                   setDraft({
                     ...draft,
                     transportKind: opt.id,
-                    enabled: opt.id === "disabled" ? false : true,
+                    enabled: opt.id !== "disabled",
                   })
                 }
                 className={`rounded-xl border px-3 py-2 text-center text-xs font-medium transition-colors cursor-pointer ${
@@ -704,6 +899,230 @@ export function SyncSettingsPanel({
             />
           </label>
         </div>
+
+        {draft.transportKind === "google_drive" && (
+          <div className="space-y-3">
+            {status.googleDrive.connected ? (
+              <div className="space-y-3 rounded-2xl border border-[var(--success)]/45 bg-[var(--surface-2)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-[var(--text-primary)]">
+                        {status.googleDrive.accountEmail ||
+                          status.googleDrive.accountName ||
+                          "Google Account"}
+                      </span>
+                      <span className="rounded-full bg-[var(--success)]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[var(--success)]">
+                        Connected
+                      </span>
+                      <span className="rounded-full bg-[var(--surface-1)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                        appDataFolder · Private
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[var(--text-secondary)]">
+                      Only Kyaru&apos;s isolated app data folder is accessed.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={gdriveDisconnecting}
+                    onClick={() => void handleDisconnectGoogleDrive()}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                  >
+                    {gdriveDisconnecting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <LogOut className="h-3.5 w-3.5" />
+                    )}
+                    Sign out
+                  </button>
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 pt-1 text-[var(--text-primary)]">
+                  <input
+                    type="checkbox"
+                    checked={draft.syncCovers}
+                    onChange={(e) =>
+                      setDraft({ ...draft, syncCovers: e.target.checked })
+                    }
+                    className="accent-[var(--accent)]"
+                  />
+                  Sync cover images to Google Drive
+                </label>
+              </div>
+            ) : (
+              <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-2)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                    <Cloud className="h-4 w-4 text-[var(--m3-primary)]" />
+                    <span>Google Drive</span>
+                  </div>
+                  <span className="rounded-full bg-[var(--surface-1)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--text-secondary)]">
+                    {status.googleDrive.authFlowState === "pending"
+                      ? "Waiting for browser"
+                      : "Not connected"}
+                  </span>
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                  Sign in with Google to sync your library, reading history, bookmarks, and covers
+                  privately in Kyaru&apos;s hidden Google Drive{" "}
+                  <code className="font-mono">appDataFolder</code>. Kyaru only accesses its own app
+                  data and cannot see your other Drive files.
+                </p>
+
+                {!status.googleDrive.oauthConfigured && (
+                  <p className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
+                    No Google OAuth client is configured yet. Enter a custom Desktop OAuth Client ID
+                    below or set <code className="font-mono">KYARU_GOOGLE_CLIENT_ID</code> /{" "}
+                    <code className="font-mono">HOSHI_GOOGLE_CLIENT_ID</code>.
+                  </p>
+                )}
+
+                {status.googleDrive.authFlowState === "error" &&
+                  status.googleDrive.authFlowError && (
+                    <p className="rounded-lg bg-[var(--danger)]/10 px-2.5 py-1.5 text-[11px] text-[var(--danger)]">
+                      {status.googleDrive.authFlowError}
+                    </p>
+                  )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={
+                      gdriveStarting ||
+                      !status.googleDrive.oauthConfigured ||
+                      status.googleDrive.authFlowState === "pending"
+                    }
+                    onClick={() => void handleStartGoogleDriveAuth()}
+                    className="inline-flex items-center gap-2 rounded-full bg-[var(--m3-primary)] px-4 py-2 text-xs font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
+                  >
+                    {gdriveStarting || status.googleDrive.authFlowState === "pending" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Cloud className="h-3.5 w-3.5" />
+                    )}
+                    {status.googleDrive.authFlowState === "pending"
+                      ? "Waiting for Google Sign-In..."
+                      : "Sign in with Google"}
+                  </button>
+
+                  {status.googleDrive.authFlowState === "pending" && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelGoogleDriveAuth()}
+                      className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  )}
+
+                  {status.googleDrive.authFlowState === "pending" &&
+                    gdriveAuthStart?.authUrl && (
+                      <a
+                        href={gdriveAuthStart.authUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--m3-primary)] hover:underline"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        Open Google Sign-In Page
+                      </a>
+                    )}
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 pt-1 text-[var(--text-primary)]">
+                  <input
+                    type="checkbox"
+                    checked={draft.syncCovers}
+                    onChange={(e) =>
+                      setDraft({ ...draft, syncCovers: e.target.checked })
+                    }
+                    className="accent-[var(--accent)]"
+                  />
+                  Sync cover images to Google Drive
+                </label>
+              </div>
+            )}
+
+            <details
+              open={!status.googleDrive.oauthConfigured}
+              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] p-3"
+            >
+              <summary className="flex cursor-pointer items-center justify-between gap-2 font-medium text-[var(--text-primary)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <KeyRound className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                  Custom Google OAuth Client (Optional)
+                </span>
+                <span className="rounded-full bg-[var(--surface-1)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                  {credentialSourceLabel(status.googleDrive.credentialSource)}
+                </span>
+              </summary>
+              <div className="mt-3 space-y-2.5 text-[11px]">
+                <label className="block">
+                  <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                    Client ID
+                  </span>
+                  <input
+                    type="text"
+                    value={oauthClientIdDraft}
+                    onChange={(e) => setOauthClientIdDraft(e.target.value)}
+                    placeholder="123456789-abc.apps.googleusercontent.com"
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                  />
+                </label>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between">
+                    <span className="font-medium text-[var(--text-secondary)]">
+                      Client Secret (Optional)
+                    </span>
+                    {status.googleDrive.hasCustomClientSecret && !clearOauthSecret && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setClearOauthSecret(true);
+                          setOauthClientSecretDraft("");
+                        }}
+                        className="text-[11px] text-[var(--danger)] hover:underline cursor-pointer"
+                      >
+                        Clear saved secret
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="password"
+                    value={oauthClientSecretDraft}
+                    onChange={(e) => {
+                      setClearOauthSecret(false);
+                      setOauthClientSecretDraft(e.target.value);
+                    }}
+                    placeholder={
+                      clearOauthSecret
+                        ? "Secret will be cleared on save"
+                        : status.googleDrive.hasCustomClientSecret
+                          ? "Saved — leave blank to keep current secret"
+                          : "Enter OAuth client secret if required"
+                    }
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                  />
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={savingOauth}
+                    onClick={() => void handleSaveOAuthConfig()}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                  >
+                    {savingOauth && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    Save OAuth Credentials
+                  </button>
+                </div>
+              </div>
+            </details>
+          </div>
+        )}
 
         {draft.transportKind === "local_folder" && (
           <div className="space-y-1.5">

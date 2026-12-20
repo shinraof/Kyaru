@@ -144,6 +144,14 @@ export function createAutoWebServices(options?: {
     replaceLocalFromRemote: () =>
       resolveBackend().then((s) => s.replaceLocalFromRemote()),
     forcePublishLocal: () => resolveBackend().then((s) => s.forcePublishLocal()),
+    updateGoogleDriveOAuthConfig: (config) =>
+      resolveBackend().then((s) => s.updateGoogleDriveOAuthConfig(config)),
+    startGoogleDriveAuth: () =>
+      resolveBackend().then((s) => s.startGoogleDriveAuth()),
+    cancelGoogleDriveAuth: () =>
+      resolveBackend().then((s) => s.cancelGoogleDriveAuth()),
+    disconnectGoogleDrive: () =>
+      resolveBackend().then((s) => s.disconnectGoogleDrive()),
     inspectUnitMediaAsset: (unitUid) =>
       resolveBackend().then((s) => {
         rememberAutoBackend(s);

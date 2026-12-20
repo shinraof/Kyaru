@@ -537,6 +537,12 @@ export interface AppServices {
   resolveSyncConflict(req: SyncConflictResolveRequest): Promise<SyncRunResult>;
   replaceLocalFromRemote(): Promise<SyncRunResult>;
   forcePublishLocal(): Promise<SyncRunResult>;
+  updateGoogleDriveOAuthConfig(
+    config: GoogleDriveOAuthConfigUpdate,
+  ): Promise<SyncStatus>;
+  startGoogleDriveAuth(): Promise<GoogleDriveAuthStartResult>;
+  cancelGoogleDriveAuth(): Promise<SyncStatus>;
+  disconnectGoogleDrive(): Promise<SyncStatus>;
 
   // Milestone 6 — Media Asset Binding, Hoshi Progress & Reader Telemetry
   inspectUnitMediaAsset(unitUid: string): Promise<MediaAssetInfo>;
@@ -1596,13 +1602,43 @@ export interface MediaCsvApplyResult {
   keptCount: number;
 }
 
-export type SyncTransportKind = "disabled" | "local_folder";
+export type SyncTransportKind = "disabled" | "local_folder" | "google_drive";
+
+export type GoogleDriveCredentialSource = "none" | "custom" | "env" | "bundled";
+
+export type GoogleDriveAuthFlowState = "idle" | "pending" | "succeeded" | "error";
+
+export interface GoogleDriveAuthStatus {
+  connected: boolean;
+  accountEmail: string | null;
+  accountName: string | null;
+  tokenExpiresAtMs: number | null;
+  oauthConfigured: boolean;
+  credentialSource: GoogleDriveCredentialSource;
+  customClientId: string;
+  hasCustomClientSecret: boolean;
+  authFlowState: GoogleDriveAuthFlowState;
+  authFlowError: string | null;
+}
+
+export interface GoogleDriveOAuthConfigUpdate {
+  clientId: string;
+  clientSecret?: string | null;
+}
+
+export interface GoogleDriveAuthStartResult {
+  authUrl: string;
+  redirectUri: string;
+  expiresAtMs: number;
+  openedBrowser: boolean;
+}
 
 export interface SyncConfig {
   enabled: boolean;
   transportKind: SyncTransportKind;
   profileId: string;
   localFolderPath: string;
+  syncCovers: boolean;
   autoSyncIntervalMinutes: number;
 }
 
@@ -1611,6 +1647,7 @@ export interface SyncConfigUpdate {
   transportKind: SyncTransportKind;
   profileId: string;
   localFolderPath: string;
+  syncCovers: boolean;
   autoSyncIntervalMinutes: number;
 }
 
@@ -1632,6 +1669,7 @@ export interface SyncStatus {
   lastSyncDeviceId: string | null;
   remoteGeneration: number | null;
   lastError: string | null;
+  googleDrive: GoogleDriveAuthStatus;
 }
 
 export interface SyncConnectionTestResult {

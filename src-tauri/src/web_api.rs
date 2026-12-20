@@ -379,6 +379,22 @@ pub fn build_router_with_services(
                 "/api/v1/sync/recover/force-publish",
                 post(force_publish_local_handler),
             )
+            .route(
+                "/api/v1/sync/gdrive/oauth-config",
+                post(update_gdrive_oauth_config_handler),
+            )
+            .route(
+                "/api/v1/sync/gdrive/auth/start",
+                post(start_gdrive_auth_handler),
+            )
+            .route(
+                "/api/v1/sync/gdrive/auth/cancel",
+                post(cancel_gdrive_auth_handler),
+            )
+            .route(
+                "/api/v1/sync/gdrive/disconnect",
+                post(disconnect_gdrive_handler),
+            )
             .route("/api/v1/reader/continue", get(list_continue_immersion_handler))
             .route("/api/v1/bookshelf", get(get_reading_bookshelf_handler))
             .route(
@@ -1415,6 +1431,7 @@ async fn get_sync_status_handler(
     let mut status = state.sync.get_status().await?;
     if state.allow_lan {
         status.config.local_folder_path.clear();
+        status.google_drive.custom_client_id.clear();
     }
     Ok(Json(status))
 }
@@ -1501,6 +1518,63 @@ async fn force_publish_local_handler(
     }
     let res = state.sync.force_publish_local().await?;
     Ok(Json(res).into_response())
+}
+
+fn reject_gdrive_auth_over_lan(state: &AppState) -> Option<Response> {
+    if state.allow_lan {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: "Google Drive OAuth actions over HTTP are disabled when LAN access is enabled"
+                        .to_string(),
+                }),
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
+async fn update_gdrive_oauth_config_handler(
+    State(state): State<AppState>,
+    Json(config): Json<crate::sync::GoogleDriveOAuthConfigUpdate>,
+) -> Result<Response, SyncApiError> {
+    if let Some(resp) = reject_gdrive_auth_over_lan(&state) {
+        return Ok(resp);
+    }
+    let status = state.sync.update_google_drive_oauth_config(config).await?;
+    Ok(Json(status).into_response())
+}
+
+async fn start_gdrive_auth_handler(
+    State(state): State<AppState>,
+) -> Result<Response, SyncApiError> {
+    if let Some(resp) = reject_gdrive_auth_over_lan(&state) {
+        return Ok(resp);
+    }
+    let started = state.sync.start_google_drive_auth(false).await?;
+    Ok(Json(started).into_response())
+}
+
+async fn cancel_gdrive_auth_handler(
+    State(state): State<AppState>,
+) -> Result<Response, SyncApiError> {
+    if let Some(resp) = reject_gdrive_auth_over_lan(&state) {
+        return Ok(resp);
+    }
+    let status = state.sync.cancel_google_drive_auth().await?;
+    Ok(Json(status).into_response())
+}
+
+async fn disconnect_gdrive_handler(
+    State(state): State<AppState>,
+) -> Result<Response, SyncApiError> {
+    if let Some(resp) = reject_gdrive_auth_over_lan(&state) {
+        return Ok(resp);
+    }
+    let status = state.sync.disconnect_google_drive().await?;
+    Ok(Json(status).into_response())
 }
 
 async fn update_telemetry_config_handler(
@@ -4001,6 +4075,10 @@ mod tests {
             ("GET", "/api/v1/sync/status", ""),
             ("PUT", "/api/v1/sync/config", "{}"),
             ("POST", "/api/v1/sync/run", "{}"),
+            ("POST", "/api/v1/sync/gdrive/oauth-config", r#"{"clientId":""}"#),
+            ("POST", "/api/v1/sync/gdrive/auth/start", "{}"),
+            ("POST", "/api/v1/sync/gdrive/auth/cancel", "{}"),
+            ("POST", "/api/v1/sync/gdrive/disconnect", "{}"),
         ];
         for (method, uri, body) in blocked {
             let mut builder = Request::builder().method(method).uri(uri);
@@ -4139,6 +4217,28 @@ mod tests {
             serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(status_json["config"]["localFolderPath"], "");
+
+        for (uri, body) in [
+            ("/api/v1/sync/gdrive/oauth-config", r#"{"clientId":"abc"}"#),
+            ("/api/v1/sync/gdrive/auth/start", "{}"),
+            ("/api/v1/sync/gdrive/auth/cancel", "{}"),
+            ("/api/v1/sync/gdrive/disconnect", "{}"),
+        ] {
+            let resp = lan_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("host", "192.168.1.50:48721")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "expected 403 for {uri}");
+        }
 
         let lan_run_resp = lan_app
             .oneshot(

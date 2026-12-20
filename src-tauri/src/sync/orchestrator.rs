@@ -16,6 +16,10 @@ use crate::db::{DbError, DbHandle, DbPriority};
 use crate::telemetry::rollups::rebuild_stale_rollups;
 use crate::telemetry::runtime::TelemetryRuntime;
 
+use super::google_drive::{
+    self, GoogleDriveAuthRuntime, GoogleDriveAuthStartResult, GoogleDriveAuthStatus,
+    GoogleDriveEndpoints, GoogleDriveOAuthConfigUpdate, GoogleDriveTransport,
+};
 use super::local_folder::LocalFolderTransport;
 use super::merge::{
     apply_conflict_resolutions, remap_event_payload, three_way_merge, EntityUidRemap, MergeOutcome,
@@ -38,6 +42,7 @@ pub enum SyncTransportKind {
     #[default]
     Disabled,
     LocalFolder,
+    GoogleDrive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,12 +56,18 @@ struct StoredSyncConfig {
     pub profile_id: String,
     #[serde(default)]
     pub local_folder_path: String,
+    #[serde(default = "default_true")]
+    pub sync_covers: bool,
     #[serde(default)]
     pub auto_sync_interval_minutes: u32,
 }
 
 fn default_profile_id() -> String {
     "default".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for StoredSyncConfig {
@@ -66,6 +77,7 @@ impl Default for StoredSyncConfig {
             transport_kind: SyncTransportKind::Disabled,
             profile_id: default_profile_id(),
             local_folder_path: String::new(),
+            sync_covers: true,
             auto_sync_interval_minutes: 0,
         }
     }
@@ -78,6 +90,7 @@ pub struct SyncConfig {
     pub transport_kind: SyncTransportKind,
     pub profile_id: String,
     pub local_folder_path: String,
+    pub sync_covers: bool,
     pub auto_sync_interval_minutes: u32,
 }
 
@@ -90,6 +103,8 @@ pub struct SyncConfigUpdate {
     pub profile_id: String,
     #[serde(default)]
     pub local_folder_path: String,
+    #[serde(default = "default_true")]
+    pub sync_covers: bool,
     #[serde(default)]
     pub auto_sync_interval_minutes: u32,
 }
@@ -117,6 +132,7 @@ pub struct SyncStatus {
     pub last_sync_device_id: Option<String>,
     pub remote_generation: Option<u64>,
     pub last_error: Option<String>,
+    pub google_drive: GoogleDriveAuthStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +225,7 @@ pub struct SyncController {
     covers: CoverStore,
     telemetry: TelemetryRuntime,
     coord: Arc<SharedSyncCoord>,
+    gdrive_endpoints: Option<GoogleDriveEndpoints>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -245,19 +262,9 @@ fn normalize_stored_config(update: &SyncConfigUpdate) -> Result<StoredSyncConfig
         transport_kind: update.transport_kind,
         profile_id,
         local_folder_path: update.local_folder_path.trim().to_string(),
+        sync_covers: update.sync_covers,
         auto_sync_interval_minutes: update.auto_sync_interval_minutes,
     })
-}
-
-fn build_transport(cfg: &StoredSyncConfig) -> Result<Box<dyn SyncTransport>, SyncError> {
-    match cfg.transport_kind {
-        SyncTransportKind::Disabled => Err(SyncError::Validation(
-            "Multi-device sync transport is currently disabled".into(),
-        )),
-        SyncTransportKind::LocalFolder => {
-            Ok(Box::new(LocalFolderTransport::new(&cfg.local_folder_path)?))
-        }
-    }
 }
 
 fn manifest_key(profile_id: &str) -> String {
@@ -295,6 +302,7 @@ struct SharedSyncCoord {
     lock: Mutex<()>,
     auto_notify: tokio::sync::Notify,
     auto_started: std::sync::atomic::AtomicBool,
+    gdrive_auth_runtime: Arc<Mutex<GoogleDriveAuthRuntime>>,
 }
 
 fn shared_sync_coord(app_data_dir: &Path) -> Arc<SharedSyncCoord> {
@@ -310,6 +318,7 @@ fn shared_sync_coord(app_data_dir: &Path) -> Arc<SharedSyncCoord> {
                 lock: Mutex::new(()),
                 auto_notify: tokio::sync::Notify::new(),
                 auto_started: std::sync::atomic::AtomicBool::new(false),
+                gdrive_auth_runtime: Arc::new(Mutex::new(GoogleDriveAuthRuntime::default())),
             })
         })
         .clone()
@@ -329,7 +338,14 @@ impl SyncController {
             covers,
             telemetry,
             coord,
+            gdrive_endpoints: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_google_drive_endpoints(mut self, endpoints: GoogleDriveEndpoints) -> Self {
+        self.gdrive_endpoints = Some(endpoints);
+        self
     }
 
     pub fn app_data_dir(&self) -> &Path {
@@ -338,6 +354,29 @@ impl SyncController {
 
     fn sync_dir(&self) -> PathBuf {
         self.app_data_dir.join("sync")
+    }
+
+    fn google_drive_auth_path(&self) -> PathBuf {
+        self.sync_dir().join("google_drive_auth.json")
+    }
+
+    fn google_drive_endpoints(&self) -> GoogleDriveEndpoints {
+        self.gdrive_endpoints.clone().unwrap_or_default()
+    }
+
+    fn build_transport(&self, cfg: &StoredSyncConfig) -> Result<Box<dyn SyncTransport>, SyncError> {
+        match cfg.transport_kind {
+            SyncTransportKind::Disabled => Err(SyncError::Validation(
+                "Multi-device sync transport is currently disabled".into(),
+            )),
+            SyncTransportKind::LocalFolder => {
+                Ok(Box::new(LocalFolderTransport::new(&cfg.local_folder_path)?))
+            }
+            SyncTransportKind::GoogleDrive => Ok(Box::new(GoogleDriveTransport::from_auth_path(
+                self.google_drive_auth_path(),
+                self.google_drive_endpoints(),
+            )?)),
+        }
     }
 
     fn base_snapshot_path(&self) -> PathBuf {
@@ -497,8 +536,16 @@ impl SyncController {
         let pending = self.load_pending_state()?;
         let dirty = self.db.is_sync_dirty();
         let pending_count = pending.as_ref().map(|p| p.conflicts.len()).unwrap_or(0);
+        let google_drive = {
+            let rt = self.coord.gdrive_auth_runtime.lock().await;
+            google_drive::build_auth_status(&self.google_drive_auth_path(), &rt)
+        };
 
-        let state = if !cfg.enabled || cfg.transport_kind == SyncTransportKind::Disabled {
+        let unconfigured = !cfg.enabled
+            || cfg.transport_kind == SyncTransportKind::Disabled
+            || (cfg.transport_kind == SyncTransportKind::GoogleDrive && !google_drive.connected);
+
+        let state = if unconfigured {
             SyncLifecycleState::Unconfigured
         } else if meta.incompatible_remote {
             SyncLifecycleState::IncompatibleRemote
@@ -518,6 +565,7 @@ impl SyncController {
                 transport_kind: cfg.transport_kind,
                 profile_id: cfg.profile_id,
                 local_folder_path: cfg.local_folder_path,
+                sync_covers: cfg.sync_covers,
                 auto_sync_interval_minutes: cfg.auto_sync_interval_minutes,
             },
             state,
@@ -527,10 +575,50 @@ impl SyncController {
             last_sync_device_id: meta.last_sync_device_id,
             remote_generation: meta.remote_generation,
             last_error: meta.last_error,
+            google_drive,
         })
     }
 
     pub async fn get_status(&self) -> Result<SyncStatus, SyncError> {
+        self.compute_status().await
+    }
+
+    pub async fn update_google_drive_oauth_config(
+        &self,
+        update: GoogleDriveOAuthConfigUpdate,
+    ) -> Result<SyncStatus, SyncError> {
+        let _guard = self.coord.lock.lock().await;
+        google_drive::update_oauth_config(&self.google_drive_auth_path(), &update)?;
+        self.compute_status().await
+    }
+
+    pub async fn start_google_drive_auth(
+        &self,
+        open_browser: bool,
+    ) -> Result<GoogleDriveAuthStartResult, SyncError> {
+        google_drive::start_auth_flow(
+            self.google_drive_auth_path(),
+            self.coord.gdrive_auth_runtime.clone(),
+            self.google_drive_endpoints(),
+            open_browser,
+        )
+        .await
+    }
+
+    pub async fn cancel_google_drive_auth(&self) -> Result<SyncStatus, SyncError> {
+        google_drive::cancel_auth_flow(&self.coord.gdrive_auth_runtime).await;
+        self.compute_status().await
+    }
+
+    pub async fn disconnect_google_drive(&self) -> Result<SyncStatus, SyncError> {
+        let _guard = self.coord.lock.lock().await;
+        google_drive::disconnect(
+            &self.google_drive_auth_path(),
+            &self.coord.gdrive_auth_runtime,
+            &self.google_drive_endpoints(),
+        )
+        .await?;
+        self.coord.auto_notify.notify_one();
         self.compute_status().await
     }
 
@@ -599,7 +687,7 @@ impl SyncController {
             stored_cfg
         };
 
-        let transport = build_transport(&cfg)?;
+        let transport = self.build_transport(&cfg)?;
         let files: Vec<RemoteFileMeta> = transport.list_files("kyaru-").await?;
         let m_key = manifest_key(&cfg.profile_id);
         let manifest_opt = transport.get_bytes(&m_key).await?;
@@ -759,7 +847,7 @@ impl SyncController {
         if !cfg.enabled || cfg.transport_kind == SyncTransportKind::Disabled {
             return Err(SyncError::Validation("Sync is disabled".into()));
         }
-        let transport = build_transport(&cfg)?;
+        let transport = self.build_transport(&cfg)?;
 
         for attempt in 0..MAX_CAS_RETRIES {
             let dirty = self.db.is_sync_dirty();
@@ -866,6 +954,7 @@ impl SyncController {
                     remote_etag.as_deref(),
                     remote_snapshot.as_ref(),
                     captured_gen,
+                    cfg.sync_covers,
                 )
                 .await
             {
@@ -947,7 +1036,7 @@ impl SyncController {
         if !cfg.enabled || cfg.transport_kind == SyncTransportKind::Disabled {
             return Err(SyncError::Validation("Sync is disabled".into()));
         }
-        let transport = build_transport(&cfg)?;
+        let transport = self.build_transport(&cfg)?;
 
         for attempt in 0..MAX_CAS_RETRIES {
             let captured_gen = self.db.write_generation();
@@ -1119,6 +1208,7 @@ impl SyncController {
                     publish_etag.as_deref(),
                     publish_remote_snap.as_ref(),
                     captured_gen,
+                    cfg.sync_covers,
                 )
                 .await
             {
@@ -1139,7 +1229,7 @@ impl SyncController {
     pub async fn replace_local_from_remote(&self) -> Result<SyncRunResult, SyncError> {
         let _guard = self.coord.lock.lock().await;
         let (cfg, device_id) = self.load_config().await?;
-        let transport = build_transport(&cfg)?;
+        let transport = self.build_transport(&cfg)?;
 
         let (remote_manifest, _remote_etag, remote_snapshot) =
             self.fetch_remote_state(&*transport, &cfg.profile_id).await?;
@@ -1161,8 +1251,13 @@ impl SyncController {
         )
         .await?;
 
-        self.stage_missing_covers(&*transport, &snapshot.cover_blobs)
-            .await?;
+        let empty_covers = BTreeSet::new();
+        let cover_set = if cfg.sync_covers {
+            &snapshot.cover_blobs
+        } else {
+            &empty_covers
+        };
+        self.stage_missing_covers(&*transport, cover_set).await?;
         let (pulled_chunks, chunk_events) = self
             .stage_and_load_remote_chunks(&*transport, &snapshot.event_chunk_index)
             .await?;
@@ -1170,7 +1265,7 @@ impl SyncController {
         let op_id = Uuid::new_v4().to_string();
         let marker_json = serde_json::to_string(&SyncApplyCommitMarker {
             operation_id: op_id,
-            cover_hashes: snapshot.cover_blobs.iter().cloned().collect(),
+            cover_hashes: cover_set.iter().cloned().collect(),
         })
         .map_err(|e| SyncError::Transport(format!("Commit marker serialize failed: {e}")))?;
 
@@ -1191,8 +1286,10 @@ impl SyncController {
             })
             .await?;
 
-        let cover_hashes: Vec<String> = snapshot.cover_blobs.iter().cloned().collect();
-        self.materialize_staged_covers(&cover_hashes).await?;
+        let cover_hashes: Vec<String> = cover_set.iter().cloned().collect();
+        if !cover_hashes.is_empty() {
+            self.materialize_staged_covers(&cover_hashes).await?;
+        }
         self.db
             .write_internal(DbPriority::High, |conn| {
                 conn.execute(
@@ -1245,7 +1342,7 @@ impl SyncController {
     pub async fn force_publish_local(&self) -> Result<SyncRunResult, SyncError> {
         let _guard = self.coord.lock.lock().await;
         let (cfg, device_id) = self.load_config().await?;
-        let transport = build_transport(&cfg)?;
+        let transport = self.build_transport(&cfg)?;
 
         // Always create an atomic emergency ZIP backup before force-overwriting remote state.
         let _backup_file = create_emergency_zip_backup(
@@ -1295,12 +1392,14 @@ impl SyncController {
             build_incremental_event_chunks(&local_events, &self.chunks_dir(), &BTreeMap::new())?;
         local_snapshot.event_chunk_index = chunk_index;
 
+        let empty_covers = BTreeSet::new();
+        let cover_set = if cfg.sync_covers {
+            &local_snapshot.cover_blobs
+        } else {
+            &empty_covers
+        };
         let pushed_chunks = self
-            .upload_missing_blobs_and_chunks(
-                &*transport,
-                &local_snapshot.cover_blobs,
-                &new_chunks,
-            )
+            .upload_missing_blobs_and_chunks(&*transport, cover_set, &new_chunks)
             .await?;
 
         let (snap_gz, snap_sha256) = compress_json_gzip(&local_snapshot)?;
@@ -1663,13 +1762,19 @@ impl SyncController {
         remote_etag: Option<&str>,
         remote_snapshot: Option<&AggregateSnapshot>,
         captured_gen: u64,
+        sync_covers: bool,
     ) -> Result<SyncRunResult, SyncError> {
         let mut merged_snapshot = outcome.merged;
         let uid_remap = outcome.uid_remap;
+        let empty_covers = BTreeSet::new();
+        let cover_set = if sync_covers {
+            &merged_snapshot.cover_blobs
+        } else {
+            &empty_covers
+        };
 
         // 1. Download missing remote covers & missing remote event chunks.
-        self.stage_missing_covers(transport, &merged_snapshot.cover_blobs)
-            .await?;
+        self.stage_missing_covers(transport, cover_set).await?;
         let (pulled_chunks, remote_chunk_events) = self
             .stage_and_load_remote_chunks(transport, &merged_snapshot.event_chunk_index)
             .await?;
@@ -1697,9 +1802,14 @@ impl SyncController {
         let mut invalidated_dates = Vec::new();
         if local_changed {
             let op_id = Uuid::new_v4().to_string();
+            let marker_covers: Vec<String> = if sync_covers {
+                merged_snapshot.cover_blobs.iter().cloned().collect()
+            } else {
+                Vec::new()
+            };
             let marker_json = serde_json::to_string(&SyncApplyCommitMarker {
                 operation_id: op_id,
-                cover_hashes: merged_snapshot.cover_blobs.iter().cloned().collect(),
+                cover_hashes: marker_covers.clone(),
             })
             .map_err(|e| SyncError::Transport(format!("Commit marker serialize failed: {e}")))?;
 
@@ -1730,8 +1840,9 @@ impl SyncController {
                 Err(e) => return Err(SyncError::from(e)),
             };
 
-            let cover_hashes: Vec<String> = merged_snapshot.cover_blobs.iter().cloned().collect();
-            self.materialize_staged_covers(&cover_hashes).await?;
+            if !marker_covers.is_empty() {
+                self.materialize_staged_covers(&marker_covers).await?;
+            }
 
             // SQLite now contains both local edits and the fetched remote state. Update the 3-way
             // base snapshot to `remote_snapshot` and mark dirty before deleting the commit marker so
@@ -1783,12 +1894,13 @@ impl SyncController {
                 rm.remote_generation,
             )
         } else {
+            let upload_covers = if sync_covers {
+                &merged_snapshot.cover_blobs
+            } else {
+                &empty_covers
+            };
             let pushed_chunks = self
-                .upload_missing_blobs_and_chunks(
-                    transport,
-                    &merged_snapshot.cover_blobs,
-                    &chunks_to_upload,
-                )
+                .upload_missing_blobs_and_chunks(transport, upload_covers, &chunks_to_upload)
                 .await?;
 
             let (snap_gz, snap_sha256) = compress_json_gzip(&merged_snapshot)?;
@@ -1856,6 +1968,8 @@ impl SyncController {
         if !cfg.enabled
             || cfg.transport_kind == SyncTransportKind::Disabled
             || cfg.auto_sync_interval_minutes == 0
+            || (cfg.transport_kind == SyncTransportKind::GoogleDrive
+                && !google_drive::is_connected(&self.google_drive_auth_path()))
         {
             return Ok(false);
         }
@@ -1905,7 +2019,9 @@ impl SyncController {
                     Ok((cfg, _))
                         if cfg.enabled
                             && cfg.transport_kind != SyncTransportKind::Disabled
-                            && cfg.auto_sync_interval_minutes > 0 =>
+                            && cfg.auto_sync_interval_minutes > 0
+                            && (cfg.transport_kind != SyncTransportKind::GoogleDrive
+                                || google_drive::is_connected(&ctrl.google_drive_auth_path())) =>
                     {
                         let interval_ms = i64::from(cfg.auto_sync_interval_minutes) * 60_000;
                         let elapsed = Utc::now()
@@ -2033,6 +2149,7 @@ mod tests {
                 transport_kind: SyncTransportKind::LocalFolder,
                 profile_id: "default".into(),
                 local_folder_path: sync_folder.to_string_lossy().to_string(),
+                sync_covers: true,
                 auto_sync_interval_minutes: 0,
             })
             .await
@@ -2585,6 +2702,7 @@ mod tests {
                     transport_kind: SyncTransportKind::LocalFolder,
                     profile_id: "default".into(),
                     local_folder_path: sync_dir.path().to_string_lossy().to_string(),
+                    sync_covers: true,
                     auto_sync_interval_minutes: 0,
                 })
                 .await
@@ -2594,7 +2712,7 @@ mod tests {
             let base_stored = ctrl_b.load_base_snapshot("default").unwrap();
             let rem_manifest = {
                 let (cfg, _) = ctrl_b.load_config().await.unwrap();
-                let tr = build_transport(&cfg).unwrap();
+                let tr = ctrl_b.build_transport(&cfg).unwrap();
                 let (m, _, _) = ctrl_b.fetch_remote_state(&*tr, "default").await.unwrap();
                 m
             };
@@ -2741,6 +2859,7 @@ mod tests {
                 transport_kind: SyncTransportKind::LocalFolder,
                 profile_id: "default".into(),
                 local_folder_path: sync_dir.path().to_string_lossy().to_string(),
+                sync_covers: true,
                 auto_sync_interval_minutes: 5,
             })
             .await
@@ -2961,5 +3080,165 @@ mod tests {
         let (fallback, _) = dev.ctrl.load_config().await.unwrap();
         assert!(!fallback.enabled);
         assert_eq!(fallback.transport_kind, SyncTransportKind::Disabled);
+    }
+
+    #[tokio::test]
+    async fn two_device_sync_converges_over_google_drive_and_respects_sync_covers() {
+        let server = super::super::google_drive::test_support::FakeDriveServer::start().await;
+        let future_exp = Utc::now().timestamp_millis() + 3_600_000;
+
+        let dir_a = tempdir().unwrap();
+        let db_a = DbHandle::open(dir_a.path().join("kyaru.db")).unwrap();
+        let covers_a = CoverStore::new(dir_a.path().join("covers")).unwrap();
+        let tel_a = TelemetryRuntime::new(db_a.clone());
+        let ctrl_a = SyncController::new(dir_a.path().to_path_buf(), db_a.clone(), covers_a.clone(), tel_a)
+            .with_google_drive_endpoints(server.endpoints.clone());
+        server
+            .seed_auth_file(&ctrl_a.google_drive_auth_path(), future_exp)
+            .await;
+
+        let dir_b = tempdir().unwrap();
+        let db_b = DbHandle::open(dir_b.path().join("kyaru.db")).unwrap();
+        let covers_b = CoverStore::new(dir_b.path().join("covers")).unwrap();
+        let tel_b = TelemetryRuntime::new(db_b.clone());
+        let ctrl_b = SyncController::new(dir_b.path().to_path_buf(), db_b.clone(), covers_b.clone(), tel_b)
+            .with_google_drive_endpoints(server.endpoints.clone());
+        server
+            .seed_auth_file(&ctrl_b.google_drive_auth_path(), future_exp)
+            .await;
+
+        // Disconnected status returns Unconfigured when Drive auth file is absent.
+        let dir_unauth = tempdir().unwrap();
+        let db_u = DbHandle::open(dir_unauth.path().join("kyaru.db")).unwrap();
+        let covers_u = CoverStore::new(dir_unauth.path().join("covers")).unwrap();
+        let tel_u = TelemetryRuntime::new(db_u.clone());
+        let ctrl_u = SyncController::new(dir_unauth.path().to_path_buf(), db_u, covers_u, tel_u)
+            .with_google_drive_endpoints(server.endpoints.clone());
+        let st_u = ctrl_u
+            .update_config(SyncConfigUpdate {
+                enabled: true,
+                transport_kind: SyncTransportKind::GoogleDrive,
+                profile_id: "default".into(),
+                local_folder_path: String::new(),
+                sync_covers: true,
+                auto_sync_interval_minutes: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(st_u.state, SyncLifecycleState::Unconfigured);
+        assert!(!st_u.google_drive.connected);
+
+        // Device A pushes work + cover with sync_covers = false (no cover blob uploaded).
+        ctrl_a
+            .update_config(SyncConfigUpdate {
+                enabled: true,
+                transport_kind: SyncTransportKind::GoogleDrive,
+                profile_id: "gdrive-prof".into(),
+                local_folder_path: String::new(),
+                sync_covers: false,
+                auto_sync_interval_minutes: 0,
+            })
+            .await
+            .unwrap();
+        ctrl_b
+            .update_config(SyncConfigUpdate {
+                enabled: true,
+                transport_kind: SyncTransportKind::GoogleDrive,
+                profile_id: "gdrive-prof".into(),
+                local_folder_path: String::new(),
+                sync_covers: false,
+                auto_sync_interval_minutes: 0,
+            })
+            .await
+            .unwrap();
+
+        let cover_sha = covers_a.store_bytes(&make_png([42, 120, 200, 255])).unwrap();
+        let dev_a_wrap = TestDevice {
+            _dir: dir_a,
+            app_data_dir: ctrl_a.app_data_dir().to_path_buf(),
+            db: db_a.clone(),
+            covers: covers_a.clone(),
+            ctrl: ctrl_a.clone(),
+        };
+        create_sample_work_with_event(
+            &dev_a_wrap,
+            "DriveSyncedBook",
+            "",
+            Some(cover_sha.clone()),
+            "ドライブ同期テスト",
+        )
+        .await;
+
+        let run1 = ctrl_a.run_sync().await.unwrap();
+        assert_eq!(run1.pushed_generation, Some(1));
+        assert!(
+            server
+                .list_file_names()
+                .await
+                .iter()
+                .all(|n| !n.starts_with("kyaru-blob-")),
+            "cover blobs must not upload when sync_covers = false"
+        );
+
+        let pull1 = ctrl_b.run_sync().await.unwrap();
+        assert_eq!(pull1.pushed_generation, None);
+        assert_eq!(pull1.pulled_chunks, 1);
+        assert!(covers_b.list_all_covers().unwrap().is_empty());
+
+        let has_work_b: bool = db_b
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM works WHERE title = 'DriveSyncedBook')",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(has_work_b);
+
+        // Enable sync_covers = true on both devices, trigger a change, and verify cover transfers.
+        ctrl_a
+            .update_config(SyncConfigUpdate {
+                enabled: true,
+                transport_kind: SyncTransportKind::GoogleDrive,
+                profile_id: "gdrive-prof".into(),
+                local_folder_path: String::new(),
+                sync_covers: true,
+                auto_sync_interval_minutes: 0,
+            })
+            .await
+            .unwrap();
+        ctrl_b
+            .update_config(SyncConfigUpdate {
+                enabled: true,
+                transport_kind: SyncTransportKind::GoogleDrive,
+                profile_id: "gdrive-prof".into(),
+                local_folder_path: String::new(),
+                sync_covers: true,
+                auto_sync_interval_minutes: 0,
+            })
+            .await
+            .unwrap();
+
+        create_sample_work_with_event(
+            &dev_a_wrap,
+            "DriveSyncedBook2",
+            "",
+            None,
+            "カバー同期確認",
+        )
+        .await;
+        let run2 = ctrl_a.run_sync().await.unwrap();
+        assert_eq!(run2.pushed_generation, Some(2));
+        assert!(server
+            .list_file_names()
+            .await
+            .iter()
+            .any(|n| n == &format!("kyaru-blob-{cover_sha}")));
+
+        ctrl_b.run_sync().await.unwrap();
+        let covers_after = covers_b.list_all_covers().unwrap();
+        assert!(covers_after.iter().any(|(sha, _, _)| sha == &cover_sha));
     }
 }

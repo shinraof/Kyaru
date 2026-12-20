@@ -364,6 +364,18 @@ export function createDesktopServices(): AppServices {
     forcePublishLocal() {
       return invoke("force_publish_local_cmd");
     },
+    updateGoogleDriveOAuthConfig(config) {
+      return invoke("update_google_drive_oauth_config_cmd", { config });
+    },
+    startGoogleDriveAuth() {
+      return invoke("start_google_drive_auth_cmd");
+    },
+    cancelGoogleDriveAuth() {
+      return invoke("cancel_google_drive_auth_cmd");
+    },
+    disconnectGoogleDrive() {
+      return invoke("disconnect_google_drive_cmd");
+    },
     inspectUnitMediaAsset(unitUid: string): Promise<MediaAssetInfo> {
       return invoke<MediaAssetInfo>("inspect_unit_media_asset_cmd", { unitUid });
     },

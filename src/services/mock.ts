@@ -3698,6 +3698,7 @@ export function createMockServices(): AppServices {
         transportKind: config.transportKind,
         profileId: config.profileId.trim() || "default",
         localFolderPath: config.localFolderPath.trim(),
+        syncCovers: config.syncCovers,
         autoSyncIntervalMinutes: config.autoSyncIntervalMinutes,
       };
       if (config.profileId.trim() === "conflict-demo" && mockSyncConflicts.length === 0) {
@@ -3731,6 +3732,9 @@ export function createMockServices(): AppServices {
       if (target.transportKind === "local_folder" && !target.localFolderPath.trim()) {
         throw new Error("Local folder path is required");
       }
+      if (target.transportKind === "google_drive" && !mockGoogleDriveAuth.connected) {
+        throw new Error("Google Drive is not connected");
+      }
       return {
         ok: true,
         message: `Connected cleanly to mock ${target.transportKind} target for profile '${target.profileId || "default"}'.`,
@@ -3743,6 +3747,9 @@ export function createMockServices(): AppServices {
     async runSync() {
       if (!mockSyncConfig.enabled || mockSyncConfig.transportKind === "disabled") {
         throw new Error("Multi-device sync is disabled");
+      }
+      if (mockSyncConfig.transportKind === "google_drive" && !mockGoogleDriveAuth.connected) {
+        throw new Error("Google Drive is not connected");
       }
       if (mockSyncConflicts.length > 0) {
         return {
@@ -3835,6 +3842,63 @@ export function createMockServices(): AppServices {
         pushedChunks: 1,
         invalidatedDates: [],
       };
+    },
+
+    async updateGoogleDriveOAuthConfig(config) {
+      mockGoogleDriveAuth = {
+        ...mockGoogleDriveAuth,
+        customClientId: config.clientId.trim(),
+        hasCustomClientSecret:
+          config.clientSecret !== undefined && config.clientSecret !== null
+            ? config.clientSecret.trim().length > 0
+            : mockGoogleDriveAuth.hasCustomClientSecret,
+      };
+      mockGoogleDriveAuth.oauthConfigured = true;
+      mockGoogleDriveAuth.credentialSource =
+        mockGoogleDriveAuth.customClientId.length > 0 ? "custom" : "env";
+      return buildMockSyncStatus();
+    },
+
+    async startGoogleDriveAuth() {
+      const expiresAtMs = Date.now() + 300_000;
+      mockGoogleDriveAuth = {
+        ...mockGoogleDriveAuth,
+        connected: true,
+        accountEmail: "demo@gmail.com",
+        accountName: "Kyaru Demo",
+        tokenExpiresAtMs: Date.now() + 3_600_000,
+        oauthConfigured: true,
+        authFlowState: "succeeded",
+        authFlowError: null,
+      };
+      return {
+        authUrl: "https://accounts.google.com/o/oauth2/v2/auth?mock=1",
+        redirectUri: "http://127.0.0.1:41234/oauth2/callback",
+        expiresAtMs,
+        openedBrowser: true,
+      };
+    },
+
+    async cancelGoogleDriveAuth() {
+      mockGoogleDriveAuth = {
+        ...mockGoogleDriveAuth,
+        authFlowState: "idle",
+        authFlowError: null,
+      };
+      return buildMockSyncStatus();
+    },
+
+    async disconnectGoogleDrive() {
+      mockGoogleDriveAuth = {
+        ...mockGoogleDriveAuth,
+        connected: false,
+        accountEmail: null,
+        accountName: null,
+        tokenExpiresAtMs: null,
+        authFlowState: "idle",
+        authFlowError: null,
+      };
+      return buildMockSyncStatus();
     },
 
     async inspectUnitMediaAsset(unitUid: string): Promise<MediaAssetInfo> {
@@ -5491,7 +5555,20 @@ let mockSyncConfig: import("./types").SyncConfig = {
   transportKind: "disabled",
   profileId: "default",
   localFolderPath: "",
+  syncCovers: true,
   autoSyncIntervalMinutes: 0,
+};
+let mockGoogleDriveAuth: import("./types").GoogleDriveAuthStatus = {
+  connected: false,
+  accountEmail: null,
+  accountName: null,
+  tokenExpiresAtMs: null,
+  oauthConfigured: true,
+  credentialSource: "env",
+  customClientId: "",
+  hasCustomClientSecret: false,
+  authFlowState: "idle",
+  authFlowError: null,
 };
 let mockRemoteGeneration: number | null = null;
 let mockLastSyncAtMs: number | null = null;
@@ -5499,12 +5576,15 @@ let mockSyncConflicts: import("./types").SyncConflict[] = [];
 let mockRemoteBackupState: Work[] | null = null;
 
 function buildMockSyncStatus(): import("./types").SyncStatus {
-  const state =
-    !mockSyncConfig.enabled || mockSyncConfig.transportKind === "disabled"
-      ? "unconfigured"
-      : mockSyncConflicts.length > 0
-        ? "conflict"
-        : "clean";
+  const unconfigured =
+    !mockSyncConfig.enabled ||
+    mockSyncConfig.transportKind === "disabled" ||
+    (mockSyncConfig.transportKind === "google_drive" && !mockGoogleDriveAuth.connected);
+  const state = unconfigured
+    ? "unconfigured"
+    : mockSyncConflicts.length > 0
+      ? "conflict"
+      : "clean";
   return {
     config: { ...mockSyncConfig },
     state,
@@ -5514,6 +5594,7 @@ function buildMockSyncStatus(): import("./types").SyncStatus {
     lastSyncDeviceId: mockLastSyncAtMs ? "mock-device" : null,
     remoteGeneration: mockRemoteGeneration,
     lastError: null,
+    googleDrive: { ...mockGoogleDriveAuth },
   };
 }
 
