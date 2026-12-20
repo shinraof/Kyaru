@@ -61,6 +61,7 @@ pub(crate) struct AppState {
     pub(crate) covers: CoverStore,
     pub(crate) media_assets: MediaAssetStore,
     pub(crate) epub_cache: crate::epub::EpubCache,
+    pub(crate) manga_cache: crate::manga::MangaCache,
     pub(crate) telemetry: TelemetryRuntime,
     pub(crate) sync: crate::sync::SyncController,
     pub(crate) http_client: reqwest::Client,
@@ -257,6 +258,7 @@ pub fn build_router_with_services(
         covers,
         media_assets,
         epub_cache: crate::epub::EpubCache::new(),
+        manga_cache: crate::manga::MangaCache::new(),
         telemetry,
         sync,
         http_client,
@@ -439,7 +441,44 @@ pub fn build_router_with_services(
                 post(import_uploaded_epub_handler)
                     .layer(DefaultBodyLimit::max(crate::media_assets::MAX_MANAGED_UPLOAD_BYTES)),
             )
-            .route("/api/v1/epub/import/path", post(import_local_epub_handler));
+            .route("/api/v1/epub/import/path", post(import_local_epub_handler))
+            .route("/api/v1/units/{uid}/manga", get(open_unit_manga_handler))
+            .route(
+                "/api/v1/units/{uid}/manga/pages/{page_index}",
+                get(read_unit_manga_page_handler),
+            )
+            .route(
+                "/api/v1/units/{uid}/manga/search",
+                get(search_unit_manga_handler),
+            )
+            .route(
+                "/api/v1/units/{uid}/manga/mokuro/upload",
+                post(attach_unit_uploaded_mokuro_handler)
+                    .layer(DefaultBodyLimit::max(crate::manga::MAX_MANGA_MOKURO_BYTES)),
+            )
+            .route(
+                "/api/v1/units/{uid}/manga/mokuro/path",
+                post(attach_unit_local_mokuro_handler),
+            )
+            .route(
+                "/api/v1/units/{uid}/manga/mokuro",
+                axum::routing::delete(detach_unit_mokuro_handler),
+            )
+            .route(
+                "/api/v1/manga/import/inspect-upload",
+                post(inspect_uploaded_manga_handler)
+                    .layer(DefaultBodyLimit::max(crate::media_assets::MAX_MANAGED_UPLOAD_BYTES)),
+            )
+            .route(
+                "/api/v1/manga/import/inspect-path",
+                post(inspect_local_manga_handler),
+            )
+            .route(
+                "/api/v1/manga/import/upload",
+                post(import_uploaded_manga_handler)
+                    .layer(DefaultBodyLimit::max(crate::media_assets::MAX_MANAGED_UPLOAD_BYTES)),
+            )
+            .route("/api/v1/manga/import/path", post(import_local_manga_handler));
     }
 
     router
@@ -1307,6 +1346,8 @@ async fn import_full_backup_handler(
         .sync
         .restore_full_backup_base64(&body.zip_base64)
         .await?;
+    state.epub_cache.clear();
+    state.manga_cache.clear();
     Ok(Json(res).into_response())
 }
 
@@ -1475,6 +1516,7 @@ async fn update_telemetry_config_handler(
         .await?;
     state.telemetry.reset_cache();
     state.epub_cache.clear();
+    state.manga_cache.clear();
     let db_bg = state.db.clone();
     tokio::spawn(async move {
         let _ = rebuild_stale_rollups(&db_bg).await;
@@ -1904,6 +1946,8 @@ async fn bind_unit_local_media_handler(
         &body.local_path,
     )
     .await?;
+    state.epub_cache.invalidate_unit(&uid);
+    state.manga_cache.invalidate_unit(&uid);
     Ok(Json(info).into_response())
 }
 
@@ -1919,6 +1963,8 @@ async fn bind_unit_stream_media_handler(
         &body.stream_url,
     )
     .await?;
+    state.epub_cache.invalidate_unit(&uid);
+    state.manga_cache.invalidate_unit(&uid);
     if state.allow_lan {
         media_assets::sanitize_media_asset_info_for_lan(&mut info);
     }
@@ -1949,6 +1995,7 @@ async fn upload_unit_media_handler(
         .into());
     }
     state.epub_cache.invalidate_unit(&uid);
+    state.manga_cache.invalidate_unit(&uid);
     let mut info = media_assets::bind_unit_uploaded_bytes(
         &state.db,
         &state.media_assets,
@@ -1969,6 +2016,8 @@ async fn unbind_unit_media_handler(
 ) -> Result<impl IntoResponse, ApiError> {
     let mut unit =
         media_assets::unbind_unit_media_asset(&state.db, &state.media_assets, &uid).await?;
+    state.epub_cache.invalidate_unit(&uid);
+    state.manga_cache.invalidate_unit(&uid);
     if state.allow_lan {
         media_assets::sanitize_unit_for_lan(&mut unit);
     }
@@ -1996,6 +2045,10 @@ async fn relink_work_media_folder_handler(
         &body.folder_path,
     )
     .await?;
+    for m in &res.matches {
+        state.epub_cache.invalidate_unit(&m.unit_uid);
+        state.manga_cache.invalidate_unit(&m.unit_uid);
+    }
     Ok(Json(res).into_response())
 }
 
@@ -2328,6 +2381,337 @@ async fn search_unit_epub_handler(
     Ok(Json(matches))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectLocalMangaBody {
+    local_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportLocalMangaBody {
+    local_path: String,
+    #[serde(default)]
+    target: Option<crate::manga::ImportMangaTargetInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachLocalMokuroBody {
+    local_path: String,
+}
+
+#[derive(Deserialize)]
+struct MangaSearchQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn resolve_web_unit_manga_paths(
+    state: &AppState,
+    uid: &str,
+) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>), ApiError> {
+    let uid_owned = uid.to_string();
+    let store = state.media_assets.clone();
+    let paths = state
+        .db
+        .read(move |conn| {
+            let unit = crate::db::library::get_unit_by_uid(conn, &uid_owned)?;
+            let path = media_assets::resolve_unit_backing_file(&unit, &store)?.ok_or_else(|| {
+                DbError::NotFound(format!(
+                    "Unit '{uid_owned}' does not have a local or managed manga file bound"
+                ))
+            })?;
+            let mokuro = media_assets::resolve_unit_mokuro_backing_file(&unit, &store)?;
+            Ok((path, mokuro))
+        })
+        .await?;
+    Ok(paths)
+}
+
+fn web_manga_page_base(uid: &str) -> String {
+    format!(
+        "/api/v1/units/{}/manga/pages",
+        crate::epub::percent_encode_path(uid)
+    )
+}
+
+async fn open_unit_manga_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (file_path, mokuro_path) = resolve_web_unit_manga_paths(&state, &uid).await?;
+    let page_base = web_manga_page_base(&uid);
+    let strip_opts = state
+        .db
+        .read(|conn| Ok(crate::epub::epub_strip_options_from_conn(conn)))
+        .await?;
+    let manifest = crate::manga::open_unit_manga(
+        &state.manga_cache,
+        &uid,
+        &file_path,
+        mokuro_path.as_deref(),
+        Some(state.media_assets.dir()),
+        &page_base,
+        &strip_opts,
+    )
+    .await?;
+    Ok(Json(manifest))
+}
+
+async fn read_unit_manga_page_handler(
+    State(state): State<AppState>,
+    Path((uid, page_index)): Path<(String, usize)>,
+) -> Result<Response, ApiError> {
+    let (file_path, mokuro_path) = resolve_web_unit_manga_paths(&state, &uid).await?;
+    let payload = crate::manga::read_unit_manga_page(
+        &state.manga_cache,
+        &uid,
+        &file_path,
+        mokuro_path.as_deref(),
+        Some(state.media_assets.dir()),
+        page_index,
+    )
+    .await?;
+    let ct = header::HeaderValue::try_from(payload.mime_type.as_str())
+        .unwrap_or_else(|_| header::HeaderValue::from_static("application/octet-stream"));
+    let mut resp = Response::new(Body::from(payload.bytes));
+    *resp.status_mut() = StatusCode::OK;
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, ct);
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, max-age=3600"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        header::HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+async fn search_unit_manga_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Query(query): Query<MangaSearchQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (file_path, mokuro_path) = resolve_web_unit_manga_paths(&state, &uid).await?;
+    let matches = crate::manga::search_unit_manga(
+        &state.manga_cache,
+        &uid,
+        &file_path,
+        mokuro_path.as_deref(),
+        Some(state.media_assets.dir()),
+        query.q.as_deref().unwrap_or(""),
+        query.limit,
+    )
+    .await?;
+    Ok(Json(matches))
+}
+
+async fn attach_unit_uploaded_mokuro_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Query(query): Query<UploadMediaQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let raw_name = query
+        .file_name
+        .or_else(|| {
+            headers
+                .get("x-file-name")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
+        .map(|s| decode_percent_utf8_http(s.trim()))
+        .unwrap_or_default();
+    if raw_name.trim().is_empty() {
+        return Err(DbError::Validation(
+            "Missing fileName query parameter or x-file-name header".to_string(),
+        )
+        .into());
+    }
+    let page_base = web_manga_page_base(&uid);
+    let manifest = crate::manga::attach_unit_uploaded_mokuro(
+        &state.db,
+        &state.media_assets,
+        &state.manga_cache,
+        &uid,
+        &raw_name,
+        body.to_vec(),
+        &page_base,
+    )
+    .await?;
+    Ok(Json(manifest))
+}
+
+async fn attach_unit_local_mokuro_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Json(body): Json<AttachLocalMokuroBody>,
+) -> Result<Response, ApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local filesystem Mokuro attachment is disabled when LAN access is enabled; upload the file instead".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let page_base = web_manga_page_base(&uid);
+    let manifest = crate::manga::attach_unit_local_mokuro(
+        &state.db,
+        &state.media_assets,
+        &state.manga_cache,
+        &uid,
+        &body.local_path,
+        &page_base,
+    )
+    .await?;
+    Ok(Json(manifest).into_response())
+}
+
+async fn detach_unit_mokuro_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let page_base = web_manga_page_base(&uid);
+    let manifest = crate::manga::detach_unit_mokuro(
+        &state.db,
+        &state.media_assets,
+        &state.manga_cache,
+        &uid,
+        &page_base,
+    )
+    .await?;
+    Ok(Json(manifest))
+}
+
+async fn inspect_uploaded_manga_handler(
+    State(state): State<AppState>,
+    Query(query): Query<UploadMediaQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let raw_name = query
+        .file_name
+        .or_else(|| {
+            headers
+                .get("x-file-name")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
+        .map(|s| decode_percent_utf8_http(s.trim()))
+        .unwrap_or_default();
+    if raw_name.trim().is_empty() {
+        return Err(DbError::Validation(
+            "Missing fileName query parameter or x-file-name header".to_string(),
+        )
+        .into());
+    }
+    let preview =
+        crate::manga::inspect_uploaded_manga(&state.db, &raw_name, body.to_vec()).await?;
+    Ok(Json(preview))
+}
+
+async fn inspect_local_manga_handler(
+    State(state): State<AppState>,
+    Json(body): Json<InspectLocalMangaBody>,
+) -> Result<Response, ApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local filesystem manga inspection is disabled when LAN access is enabled; upload the file instead".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let preview = crate::manga::inspect_local_manga(&state.db, &body.local_path).await?;
+    Ok(Json(preview).into_response())
+}
+
+async fn import_uploaded_manga_handler(
+    State(state): State<AppState>,
+    Query(query): Query<UploadMediaQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let raw_name = query
+        .file_name
+        .or_else(|| {
+            headers
+                .get("x-file-name")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
+        .map(|s| decode_percent_utf8_http(s.trim()))
+        .unwrap_or_default();
+    if raw_name.trim().is_empty() {
+        return Err(DbError::Validation(
+            "Missing fileName query parameter or x-file-name header".to_string(),
+        )
+        .into());
+    }
+    let target = headers
+        .get("x-import-target")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let decoded = decode_percent_utf8_http(raw);
+            serde_json::from_str::<crate::manga::ImportMangaTargetInput>(&decoded).map_err(|e| {
+                DbError::Validation(format!("Invalid x-import-target JSON: {e}"))
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
+
+    let mut res = crate::manga::import_uploaded_manga(
+        &state.db,
+        &state.media_assets,
+        &state.covers,
+        &state.manga_cache,
+        &raw_name,
+        body.to_vec(),
+        target,
+    )
+    .await?;
+    if state.allow_lan {
+        media_assets::sanitize_work_detail_for_lan(&mut res.work);
+        media_assets::sanitize_unit_for_lan(&mut res.unit);
+        media_assets::sanitize_media_asset_info_for_lan(&mut res.media_asset);
+    }
+    Ok(Json(res))
+}
+
+async fn import_local_manga_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ImportLocalMangaBody>,
+) -> Result<Response, ApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local filesystem manga import is disabled when LAN access is enabled; upload the file instead".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let res = crate::manga::import_local_manga(
+        &state.db,
+        &state.media_assets,
+        &state.covers,
+        &state.manga_cache,
+        &body.local_path,
+        body.target.unwrap_or_default(),
+    )
+    .await?;
+    Ok(Json(res).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2551,6 +2935,278 @@ mod tests {
         assert_eq!(hits.as_array().unwrap().len(), 1);
         assert_eq!(hits[0]["chapterIndex"], 0);
         assert_eq!(hits[0]["charOffset"], 0);
+    }
+
+    #[tokio::test]
+    async fn manga_http_endpoints_enforce_lan_guards_and_preserve_mokuro_uri_on_progress_save() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("web_manga.db")).expect("open db");
+        let app = build_router(db.clone());
+
+        // Build minimal 4x6 PNG and CBZ archive
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(4, 6, Rgba([240, 240, 250, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode png");
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("001.png", opts).unwrap();
+            zw.write_all(&png_bytes).unwrap();
+            zw.start_file("002.png", opts).unwrap();
+            zw.write_all(&png_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let cbz_bytes = cursor.into_inner();
+
+        // Import CBZ via HTTP upload
+        let import_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/manga/import/upload?fileName=yotsuba_01.cbz")
+                    .header("host", "127.0.0.1:3031")
+                    .header("x-kyaru-api", "1")
+                    .body(Body::from(cbz_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(import_resp.status(), StatusCode::OK);
+        let imported: serde_json::Value = serde_json::from_slice(
+            &import_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let unit_uid = imported["unit"]["uid"].as_str().unwrap().to_string();
+        assert_eq!(imported["manifest"]["pageCount"], 2);
+        assert_eq!(imported["manifest"]["hasMokuro"], false);
+
+        // Fetch manifest
+        let manifest_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/units/{unit_uid}/manga"))
+                    .header("host", "127.0.0.1:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manifest_resp.status(), StatusCode::OK);
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &manifest_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(manifest["pageCount"], 2);
+        assert_eq!(
+            manifest["pages"][0]["imageUrl"],
+            format!("/api/v1/units/{unit_uid}/manga/pages/0")
+        );
+
+        // Fetch page image with MIME & nosniff header
+        let page_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/units/{unit_uid}/manga/pages/0"))
+                    .header("host", "127.0.0.1:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page_resp.status(), StatusCode::OK);
+        assert_eq!(
+            page_resp.headers().get("content-type").unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            page_resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        let page_bytes = page_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(page_bytes.starts_with(b"\x89PNG"));
+
+        // Attach .mokuro sidecar via upload
+        let mokuro_json = serde_json::json!({
+            "title": "よつばと!",
+            "volume": "vol1",
+            "pages": [{
+                "img_path": "001.png",
+                "img_width": 4,
+                "img_height": 6,
+                "blocks": [{
+                    "box": [0, 0, 4, 6],
+                    "vertical": true,
+                    "lines": ["アイスたべる！"]
+                }]
+            }]
+        })
+        .to_string();
+
+        let attach_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/units/{unit_uid}/manga/mokuro/upload?fileName=yotsuba_01.mokuro"
+                    ))
+                    .header("host", "127.0.0.1:3031")
+                    .header("x-kyaru-api", "1")
+                    .body(Body::from(mokuro_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(attach_resp.status(), StatusCode::OK);
+        let attached: serde_json::Value = serde_json::from_slice(
+            &attach_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(attached["hasMokuro"], true);
+        assert_eq!(attached["mokuroSource"], "attached");
+
+        // Verify OCR search hits attached sidecar
+        let search_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/v1/units/{unit_uid}/manga/search?q=%E3%82%A2%E3%82%A4%E3%82%B9"
+                    ))
+                    .header("host", "127.0.0.1:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_resp.status(), StatusCode::OK);
+        let hits: serde_json::Value = serde_json::from_slice(
+            &search_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["pageIndex"], 0);
+
+        // Read persisted mokuro_asset_uri before progress PUT attempt
+        let uid_for_read = unit_uid.clone();
+        let before_uri = db
+            .read(move |conn| {
+                let u = crate::db::library::get_unit_by_uid(conn, &uid_for_read)?;
+                let p: crate::media_assets::UnitReaderProgress =
+                    serde_json::from_str(&u.reader_progress_json).unwrap();
+                Ok(p.manga.and_then(|m| m.mokuro_asset_uri))
+            })
+            .await
+            .expect("read uri");
+        assert!(before_uri
+            .as_deref()
+            .is_some_and(|u| u.starts_with("managed://")));
+
+        // Attempt to overwrite mokuroAssetUri via PUT /api/v1/units/{uid}/progress -> must preserve existing URI
+        let put_progress = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/units/{unit_uid}/progress"))
+                    .header("host", "127.0.0.1:3031")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "progress": {
+                                "schemaVersion": 1,
+                                "activeSurface": "manga",
+                                "percentComplete": 50.0,
+                                "manga": {
+                                    "currentPage": 2,
+                                    "totalPages": 2,
+                                    "mokuroAssetUri": "/etc/passwd"
+                                }
+                            },
+                            "markOpened": false,
+                            "autoSetOngoing": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_progress.status(), StatusCode::OK);
+
+        let uid_for_check = unit_uid.clone();
+        let after_uri = db
+            .read(move |conn| {
+                let u = crate::db::library::get_unit_by_uid(conn, &uid_for_check)?;
+                let p: crate::media_assets::UnitReaderProgress =
+                    serde_json::from_str(&u.reader_progress_json).unwrap();
+                Ok(p.manga.and_then(|m| m.mokuro_asset_uri))
+            })
+            .await
+            .expect("check uri");
+        assert_eq!(after_uri, before_uri);
+
+        // Detach sidecar
+        let detach_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/units/{unit_uid}/manga/mokuro"))
+                    .header("host", "127.0.0.1:3031")
+                    .header("x-kyaru-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detach_resp.status(), StatusCode::OK);
+        let detached: serde_json::Value = serde_json::from_slice(
+            &detach_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(detached["hasMokuro"], false);
+        assert_eq!(detached["mokuroSource"], "none");
+
+        // All local-path manga endpoints must return 403 FORBIDDEN when allow_lan = true
+        let lan_app = build_router_with_options(
+            db,
+            WebApiOptions {
+                allow_lan: true,
+                scope: ApiScope::Full,
+            },
+        );
+        for uri in [
+            "/api/v1/manga/import/inspect-path".to_string(),
+            "/api/v1/manga/import/path".to_string(),
+            format!("/api/v1/units/{unit_uid}/manga/mokuro/path"),
+        ] {
+            let resp = lan_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("host", "192.168.1.20:3031")
+                        .header("x-kyaru-api", "1")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"localPath":"/tmp/secret.cbz"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
     }
 
     #[tokio::test]

@@ -33,6 +33,8 @@ describe("dashboard formatters", () => {
   it("formats user-facing session and sentence source labels", () => {
     expect(formatSessionSourceLabel("kyaru:epub")).toBe("EPUB");
     expect(formatSessionSourceLabel("kyaru:epub:v1")).toBe("EPUB");
+    expect(formatSessionSourceLabel("kyaru:manga")).toBe("MANGA");
+    expect(formatSessionSourceLabel("kyaru:manga:v1")).toBe("MANGA");
     expect(formatSessionSourceLabel("manual")).toBe("MANUAL");
     expect(formatSessionSourceLabel("csv")).toBe("CSV");
     expect(formatSessionSourceLabel("gsm_import")).toBe("GSM");

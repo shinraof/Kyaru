@@ -28,6 +28,7 @@ import type {
   WorkDetail,
 } from "../services/types";
 import { HoshiEpubReader } from "./epub/HoshiEpubReader";
+import { MangaReader } from "./manga/MangaReader";
 import { MediaAssetBindModal } from "./MediaAssetBindModal";
 import {
   computePercentComplete,
@@ -74,6 +75,7 @@ export function ReaderShell({
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showBindModal, setShowBindModal] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [sidePanelOverride, setSidePanelOverride] = useState<boolean | null>(
     null,
   );
@@ -144,7 +146,22 @@ export function ReaderShell({
         (assetInfo.sourceKind === "managed" ||
           assetInfo.sourceKind === "local_path"),
     );
-  const showSidePanel = sidePanelOverride ?? !hasReadableEpub;
+  const hasReadableManga =
+    surface === "manga" &&
+    Boolean(
+      assetInfo &&
+        assetInfo.exists &&
+        (assetInfo.sourceKind === "managed" ||
+          assetInfo.sourceKind === "local_path") &&
+        /\.(cbz|zip|mokuro)$/i.test(
+          assetInfo.mediaAssetUri ??
+            unit?.mediaAssetUri ??
+            assetInfo.fileName ??
+            "",
+        ),
+    );
+  const showSidePanel =
+    sidePanelOverride ?? !(hasReadableEpub || hasReadableManga);
 
   const flushProgress = useCallback(
     async (
@@ -529,6 +546,80 @@ export function ReaderShell({
               );
               setMediaLoadError(null);
               setInitialSeekApplied(false);
+              setReloadNonce((n) => n + 1);
+            }}
+          />
+        )}
+      </div>
+    );
+  }
+
+  if (!loading && detail && unit && surface === "manga" && hasReadableManga) {
+    return (
+      <div className="relative h-full w-full overflow-hidden">
+        <MangaReader
+          services={services}
+          workUid={workUid}
+          workCategory={detail.work.category}
+          workSubcategory={detail.work.subcategory}
+          unit={unit}
+          mangaProgress={progress.manga}
+          onUpdateMangaProgress={(mangaUpdater, volPct) =>
+            scheduleProgressUpdate(
+              (prev) => ({
+                ...prev,
+                manga: mangaUpdater(
+                  prev.manga ?? {
+                    currentPage: 1,
+                    totalPages: unit.pageCount || 1,
+                    pageMode: "spread",
+                    readingDirection: "rtl",
+                  },
+                ),
+              }),
+              volPct,
+            )
+          }
+          onFlushProgress={() =>
+            flushProgress(unitUid, { autoSetOngoing: true })
+          }
+          onLiveStats={setLiveStats}
+          onBack={() => void handleCloseShell()}
+          liveStats={liveStats}
+          assetInfo={assetInfo}
+          sortedUnits={sortedUnits}
+          onSelectUnit={(nextUid) => void handleSwitchUnit(nextUid)}
+          onOpenBindModal={() => setShowBindModal(true)}
+          reloadNonce={reloadNonce}
+        />
+        {showBindModal && (
+          <MediaAssetBindModal
+            services={services}
+            work={detail.work}
+            unit={unit}
+            onClose={() => setShowBindModal(false)}
+            onUnitUpdated={(updatedUnit, nextInfo) => {
+              if (nextInfo) setAssetInfo(nextInfo);
+              setDetail((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      units: prev.units.map((u) =>
+                        u.uid === updatedUnit.uid
+                          ? {
+                              ...u,
+                              mediaAssetUri: updatedUnit.mediaAssetUri,
+                              mediaAssetSha256: updatedUnit.mediaAssetSha256,
+                              updatedAt: Date.now(),
+                            }
+                          : u,
+                      ),
+                    }
+                  : prev,
+              );
+              setMediaLoadError(null);
+              setInitialSeekApplied(false);
+              setReloadNonce((n) => n + 1);
             }}
           />
         )}

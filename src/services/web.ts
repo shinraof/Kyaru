@@ -15,12 +15,17 @@ import type {
   EpubSearchMatch,
   HeartbeatEventInput,
   ImportedEpubResult,
+  ImportedMangaResult,
   ImportEpubTargetInput,
+  ImportMangaTargetInput,
   LibrarySnapshot,
   LibrarySnapshotRequest,
   LibraryUiPreferences,
   LiveStatsSnapshot,
   LookupEventInput,
+  MangaImportPreview,
+  MangaSearchMatch,
+  MangaVolumeManifest,
   ManualSessionInput,
   MediaAssetInfo,
   MiningEventInput,
@@ -679,6 +684,192 @@ export function createWebServices(baseUrl = ""): AppServices {
         method: "POST",
         body: JSON.stringify({ localPath, target }),
       });
+    },
+    async openUnitManga(unitUid: string): Promise<MangaVolumeManifest> {
+      const manifest = await requestJson<MangaVolumeManifest>(
+        api(`/units/${encodeURIComponent(unitUid)}/manga`),
+      );
+      if (baseUrl) {
+        return {
+          ...manifest,
+          pages: manifest.pages.map((p) =>
+            p.imageUrl.startsWith("/api/v1/")
+              ? { ...p, imageUrl: `${baseUrl}${p.imageUrl}` }
+              : p,
+          ),
+        };
+      }
+      return manifest;
+    },
+    getUnitMangaPageUrl(unitUid: string, pageIndex: number): string {
+      return api(`/units/${encodeURIComponent(unitUid)}/manga/pages/${pageIndex}`);
+    },
+    searchUnitManga(
+      unitUid: string,
+      query: string,
+      limit?: number,
+    ): Promise<MangaSearchMatch[]> {
+      const params = new URLSearchParams({ q: query });
+      if (limit !== undefined) {
+        params.set("limit", String(limit));
+      }
+      return requestJson<MangaSearchMatch[]>(
+        api(`/units/${encodeURIComponent(unitUid)}/manga/search?${params.toString()}`),
+      );
+    },
+    async attachUnitUploadedMokuro(
+      unitUid: string,
+      file: File,
+    ): Promise<MangaVolumeManifest> {
+      const buffer = await file.arrayBuffer();
+      const params = new URLSearchParams({ fileName: file.name });
+      const manifest = await requestJson<MangaVolumeManifest>(
+        api(
+          `/units/${encodeURIComponent(unitUid)}/manga/mokuro/upload?${params.toString()}`,
+        ),
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-file-name": encodeURIComponent(file.name),
+          },
+          body: buffer,
+        },
+      );
+      if (baseUrl) {
+        return {
+          ...manifest,
+          pages: manifest.pages.map((p) =>
+            p.imageUrl.startsWith("/api/v1/")
+              ? { ...p, imageUrl: `${baseUrl}${p.imageUrl}` }
+              : p,
+          ),
+        };
+      }
+      return manifest;
+    },
+    async attachUnitLocalMokuro(
+      unitUid: string,
+      localPath: string,
+    ): Promise<MangaVolumeManifest> {
+      const manifest = await requestJson<MangaVolumeManifest>(
+        api(`/units/${encodeURIComponent(unitUid)}/manga/mokuro/path`),
+        {
+          method: "POST",
+          body: JSON.stringify({ localPath }),
+        },
+      );
+      if (baseUrl) {
+        return {
+          ...manifest,
+          pages: manifest.pages.map((p) =>
+            p.imageUrl.startsWith("/api/v1/")
+              ? { ...p, imageUrl: `${baseUrl}${p.imageUrl}` }
+              : p,
+          ),
+        };
+      }
+      return manifest;
+    },
+    async detachUnitMokuro(unitUid: string): Promise<MangaVolumeManifest> {
+      const manifest = await requestJson<MangaVolumeManifest>(
+        api(`/units/${encodeURIComponent(unitUid)}/manga/mokuro`),
+        { method: "DELETE" },
+      );
+      if (baseUrl) {
+        return {
+          ...manifest,
+          pages: manifest.pages.map((p) =>
+            p.imageUrl.startsWith("/api/v1/")
+              ? { ...p, imageUrl: `${baseUrl}${p.imageUrl}` }
+              : p,
+          ),
+        };
+      }
+      return manifest;
+    },
+    async inspectUploadedMangaFile(file: File): Promise<MangaImportPreview> {
+      const buffer = await file.arrayBuffer();
+      const params = new URLSearchParams({ fileName: file.name });
+      return requestJson<MangaImportPreview>(
+        api(`/manga/import/inspect-upload?${params.toString()}`),
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-file-name": encodeURIComponent(file.name),
+          },
+          body: buffer,
+        },
+      );
+    },
+    inspectLocalMangaPath(localPath: string): Promise<MangaImportPreview> {
+      return requestJson<MangaImportPreview>(api("/manga/import/inspect-path"), {
+        method: "POST",
+        body: JSON.stringify({ localPath }),
+      });
+    },
+    async importUploadedMangaFile(
+      file: File,
+      target?: ImportMangaTargetInput,
+    ): Promise<ImportedMangaResult> {
+      const buffer = await file.arrayBuffer();
+      const params = new URLSearchParams({ fileName: file.name });
+      const headers: Record<string, string> = {
+        "content-type": "application/octet-stream",
+        "x-file-name": encodeURIComponent(file.name),
+      };
+      if (target) {
+        headers["x-import-target"] = encodeURIComponent(JSON.stringify(target));
+      }
+      const res = await requestJson<ImportedMangaResult>(
+        api(`/manga/import/upload?${params.toString()}`),
+        {
+          method: "POST",
+          headers,
+          body: buffer,
+        },
+      );
+      if (baseUrl) {
+        return {
+          ...res,
+          manifest: {
+            ...res.manifest,
+            pages: res.manifest.pages.map((p) =>
+              p.imageUrl.startsWith("/api/v1/")
+                ? { ...p, imageUrl: `${baseUrl}${p.imageUrl}` }
+                : p,
+            ),
+          },
+        };
+      }
+      return res;
+    },
+    async importLocalMangaPath(
+      localPath: string,
+      target?: ImportMangaTargetInput,
+    ): Promise<ImportedMangaResult> {
+      const res = await requestJson<ImportedMangaResult>(
+        api("/manga/import/path"),
+        {
+          method: "POST",
+          body: JSON.stringify({ localPath, target }),
+        },
+      );
+      if (baseUrl) {
+        return {
+          ...res,
+          manifest: {
+            ...res.manifest,
+            pages: res.manifest.pages.map((p) =>
+              p.imageUrl.startsWith("/api/v1/")
+                ? { ...p, imageUrl: `${baseUrl}${p.imageUrl}` }
+                : p,
+            ),
+          },
+        };
+      }
+      return res;
     },
   };
 }

@@ -20,12 +20,17 @@ import type {
   EpubSearchMatch,
   HeartbeatEventInput,
   ImportedEpubResult,
+  ImportedMangaResult,
   ImportEpubTargetInput,
+  ImportMangaTargetInput,
   LibrarySnapshot,
   LibrarySnapshotRequest,
   LibraryUiPreferences,
   LiveStatsSnapshot,
   LookupEventInput,
+  MangaImportPreview,
+  MangaSearchMatch,
+  MangaVolumeManifest,
   ManualSessionInput,
   MediaAssetInfo,
   MiningEventInput,
@@ -536,6 +541,110 @@ export function createDesktopServices(): AppServices {
       target?: ImportEpubTargetInput,
     ): Promise<ImportedEpubResult> {
       return invoke<ImportedEpubResult>("import_local_epub_cmd", {
+        localPath,
+        target: target ?? null,
+      });
+    },
+    openUnitManga(unitUid: string): Promise<MangaVolumeManifest> {
+      const pageBase = convertFileSrc(
+        `manga/${encodeURIComponent(unitUid)}`,
+        "kyaru-media",
+      ).replace(/\/+$/, "");
+      return invoke<MangaVolumeManifest>("open_unit_manga_cmd", {
+        unitUid,
+        pageBase,
+      });
+    },
+    getUnitMangaPageUrl(unitUid: string, pageIndex: number): string {
+      const pageBase = convertFileSrc(
+        `manga/${encodeURIComponent(unitUid)}`,
+        "kyaru-media",
+      ).replace(/\/+$/, "");
+      return `${pageBase}/${pageIndex}`;
+    },
+    searchUnitManga(
+      unitUid: string,
+      query: string,
+      limit?: number,
+    ): Promise<MangaSearchMatch[]> {
+      return invoke<MangaSearchMatch[]>("search_unit_manga_cmd", {
+        unitUid,
+        query,
+        limit: limit ?? null,
+      });
+    },
+    async attachUnitUploadedMokuro(
+      unitUid: string,
+      file: File,
+    ): Promise<MangaVolumeManifest> {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const pageBase = convertFileSrc(
+        `manga/${encodeURIComponent(unitUid)}`,
+        "kyaru-media",
+      ).replace(/\/+$/, "");
+      return invoke<MangaVolumeManifest>("attach_unit_uploaded_mokuro_cmd", bytes, {
+        headers: {
+          "x-unit-uid": unitUid,
+          "x-file-name": encodeURIComponent(file.name),
+          "x-page-base": encodeURIComponent(pageBase),
+        },
+      });
+    },
+    attachUnitLocalMokuro(
+      unitUid: string,
+      localPath: string,
+    ): Promise<MangaVolumeManifest> {
+      const pageBase = convertFileSrc(
+        `manga/${encodeURIComponent(unitUid)}`,
+        "kyaru-media",
+      ).replace(/\/+$/, "");
+      return invoke<MangaVolumeManifest>("attach_unit_local_mokuro_cmd", {
+        unitUid,
+        localPath,
+        pageBase,
+      });
+    },
+    detachUnitMokuro(unitUid: string): Promise<MangaVolumeManifest> {
+      const pageBase = convertFileSrc(
+        `manga/${encodeURIComponent(unitUid)}`,
+        "kyaru-media",
+      ).replace(/\/+$/, "");
+      return invoke<MangaVolumeManifest>("detach_unit_mokuro_cmd", {
+        unitUid,
+        pageBase,
+      });
+    },
+    async inspectUploadedMangaFile(file: File): Promise<MangaImportPreview> {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      return invoke<MangaImportPreview>("inspect_uploaded_manga_cmd", bytes, {
+        headers: {
+          "x-file-name": encodeURIComponent(file.name),
+        },
+      });
+    },
+    inspectLocalMangaPath(localPath: string): Promise<MangaImportPreview> {
+      return invoke<MangaImportPreview>("inspect_local_manga_cmd", { localPath });
+    },
+    async importUploadedMangaFile(
+      file: File,
+      target?: ImportMangaTargetInput,
+    ): Promise<ImportedMangaResult> {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const headers: Record<string, string> = {
+        "x-file-name": encodeURIComponent(file.name),
+      };
+      if (target) {
+        headers["x-import-target"] = encodeURIComponent(JSON.stringify(target));
+      }
+      return invoke<ImportedMangaResult>("import_uploaded_manga_cmd", bytes, {
+        headers,
+      });
+    },
+    importLocalMangaPath(
+      localPath: string,
+      target?: ImportMangaTargetInput,
+    ): Promise<ImportedMangaResult> {
+      return invoke<ImportedMangaResult>("import_local_manga_cmd", {
         localPath,
         target: target ?? null,
       });

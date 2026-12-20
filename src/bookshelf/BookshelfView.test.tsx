@@ -76,14 +76,15 @@ describe("BookshelfView", () => {
     expect(onOpenReader).toHaveBeenCalledTimes(1);
     expect(onOpenReader).toHaveBeenCalledWith("work-bookworm", expect.any(String));
 
-    // Import EPUB modal opens from the series header
-    fireEvent.click(screen.getByRole("button", { name: "Import EPUB" }));
+    // Import Novel modal opens from the Bookworm series header
+    fireEvent.click(screen.getByRole("button", { name: "Import Novel" }));
     await waitFor(() => {
-      expect(screen.getByText(/Import EPUB/i)).toBeTruthy();
+      expect(screen.getByRole("heading", { name: /Import Novel/i })).toBeTruthy();
     });
+    expect(document.body.textContent).not.toMatch(/\b(chars|cph|pph|lookup)\b/i);
   });
 
-  it("opens Import EPUB modal from the bookshelf toolbar", async () => {
+  it("exposes separate Import Novel and Import Manga buttons in the bookshelf toolbar", async () => {
     const services = createMockServices();
     render(
       <BookshelfView
@@ -97,9 +98,18 @@ describe("BookshelfView", () => {
       expect(screen.getByText("本好きの下剋上")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Import" }));
+    fireEvent.click(screen.getByRole("button", { name: "Import Novel" }));
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: /Import EPUB/i })).toBeTruthy();
+      expect(screen.getByRole("heading", { name: /Import Novel/i })).toBeTruthy();
     });
+    expect(document.body.textContent).not.toMatch(/\b(chars|cph|pph|lookup)\b/i);
+    fireEvent.click(screen.getByRole("button", { name: "Close import modal" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Import Manga" }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: /Import Manga/i })).toBeTruthy();
+      expect(screen.getByText(/popup dictionary/i)).toBeTruthy();
+    });
+    expect(document.body.textContent).not.toMatch(/\b(chars|cph|pph|lookup)\b/i);
   });
 });

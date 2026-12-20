@@ -380,6 +380,7 @@ pub async fn update_telemetry_config_cmd(
     telemetry: State<'_, TelemetryRuntime>,
     http_server: State<'_, HttpServerController>,
     epub_cache: State<'_, crate::epub::EpubCache>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
     input: TelemetryConfig,
 ) -> Result<TelemetryConfigResponse, DbError> {
     let device_id = db.device_id().to_string();
@@ -390,6 +391,7 @@ pub async fn update_telemetry_config_cmd(
         .await?;
     telemetry.reset_cache();
     epub_cache.clear();
+    manga_cache.clear();
     http_server.apply_config(&config).await;
     let db_bg = db.inner().clone();
     tokio::spawn(async move {
@@ -668,11 +670,17 @@ pub async fn export_full_backup_cmd(
 #[tauri::command]
 pub async fn import_full_backup_cmd(
     sync: State<'_, crate::sync::SyncController>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
     zip_base64: String,
 ) -> Result<crate::backup::FullBackupRestoreResult, String> {
-    sync.restore_full_backup_base64(&zip_base64)
+    let res = sync
+        .restore_full_backup_base64(&zip_base64)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    epub_cache.clear();
+    manga_cache.clear();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -809,27 +817,42 @@ pub async fn inspect_unit_media_asset_cmd(
 pub async fn bind_unit_local_media_cmd(
     db: State<'_, DbHandle>,
     media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
     unit_uid: String,
     local_path: String,
 ) -> Result<crate::media_assets::MediaAssetInfo, DbError> {
-    crate::media_assets::bind_unit_local_path(db.inner(), media_assets.inner(), &unit_uid, &local_path)
-        .await
+    let info = crate::media_assets::bind_unit_local_path(
+        db.inner(),
+        media_assets.inner(),
+        &unit_uid,
+        &local_path,
+    )
+    .await?;
+    epub_cache.invalidate_unit(&unit_uid);
+    manga_cache.invalidate_unit(&unit_uid);
+    Ok(info)
 }
 
 #[tauri::command]
 pub async fn bind_unit_stream_media_cmd(
     db: State<'_, DbHandle>,
     media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
     unit_uid: String,
     stream_url: String,
 ) -> Result<crate::media_assets::MediaAssetInfo, DbError> {
-    crate::media_assets::bind_unit_stream_url(
+    let info = crate::media_assets::bind_unit_stream_url(
         db.inner(),
         media_assets.inner(),
         &unit_uid,
         &stream_url,
     )
-    .await
+    .await?;
+    epub_cache.invalidate_unit(&unit_uid);
+    manga_cache.invalidate_unit(&unit_uid);
+    Ok(info)
 }
 
 #[tauri::command]
@@ -837,6 +860,7 @@ pub async fn upload_unit_media_bytes_cmd(
     db: State<'_, DbHandle>,
     media_assets: State<'_, crate::media_assets::MediaAssetStore>,
     epub_cache: State<'_, crate::epub::EpubCache>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<crate::media_assets::MediaAssetInfo, DbError> {
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
@@ -862,6 +886,7 @@ pub async fn upload_unit_media_bytes_cmd(
     let file_name = decode_percent_utf8(raw_file_name);
     let bytes_owned = bytes.clone();
     epub_cache.invalidate_unit(&unit_uid);
+    manga_cache.invalidate_unit(&unit_uid);
 
     crate::media_assets::bind_unit_uploaded_bytes(
         db.inner(),
@@ -877,25 +902,37 @@ pub async fn upload_unit_media_bytes_cmd(
 pub async fn unbind_unit_media_cmd(
     db: State<'_, DbHandle>,
     media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
     unit_uid: String,
 ) -> Result<Unit, DbError> {
-    crate::media_assets::unbind_unit_media_asset(db.inner(), media_assets.inner(), &unit_uid).await
+    let unit = crate::media_assets::unbind_unit_media_asset(db.inner(), media_assets.inner(), &unit_uid).await?;
+    epub_cache.invalidate_unit(&unit_uid);
+    manga_cache.invalidate_unit(&unit_uid);
+    Ok(unit)
 }
 
 #[tauri::command]
 pub async fn relink_work_media_folder_cmd(
     db: State<'_, DbHandle>,
     media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
     work_uid: String,
     folder_path: String,
 ) -> Result<crate::media_assets::RelinkWorkAssetsResult, DbError> {
-    crate::media_assets::relink_work_assets_in_folder(
+    let res = crate::media_assets::relink_work_assets_in_folder(
         db.inner(),
         media_assets.inner(),
         &work_uid,
         &folder_path,
     )
-    .await
+    .await?;
+    for m in &res.matches {
+        epub_cache.invalidate_unit(&m.unit_uid);
+        manga_cache.invalidate_unit(&m.unit_uid);
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1147,6 +1184,269 @@ pub async fn import_local_epub_cmd(
         media_assets.inner(),
         covers.inner(),
         epub_cache.inner(),
+        &local_path,
+        target.unwrap_or_default(),
+    )
+    .await
+}
+
+async fn resolve_local_manga_for_unit(
+    db: &DbHandle,
+    store: &crate::media_assets::MediaAssetStore,
+    unit_uid: &str,
+) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>), DbError> {
+    let uid_owned = unit_uid.to_string();
+    let store_clone = store.clone();
+    db.read(move |conn| {
+        let unit = crate::db::library::get_unit_by_uid(conn, &uid_owned)?;
+        let path = crate::media_assets::resolve_unit_backing_file(&unit, &store_clone)?
+            .ok_or_else(|| {
+                DbError::NotFound(format!(
+                    "Unit '{uid_owned}' does not have a local or managed manga file bound"
+                ))
+            })?;
+        let mokuro =
+            crate::media_assets::resolve_unit_mokuro_backing_file(&unit, &store_clone)?;
+        Ok((path, mokuro))
+    })
+    .await
+}
+
+fn default_manga_page_base(unit_uid: &str) -> String {
+    format!(
+        "kyaru-media://localhost/manga/{}",
+        crate::epub::percent_encode_path(unit_uid)
+    )
+}
+
+#[tauri::command]
+pub async fn open_unit_manga_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
+    unit_uid: String,
+    page_base: Option<String>,
+) -> Result<crate::manga::MangaVolumeManifest, DbError> {
+    let (file_path, mokuro_path) =
+        resolve_local_manga_for_unit(&db, &media_assets, &unit_uid).await?;
+    let base = page_base.unwrap_or_else(|| default_manga_page_base(&unit_uid));
+    let strip_opts = db
+        .read(|conn| Ok(crate::epub::epub_strip_options_from_conn(conn)))
+        .await?;
+    crate::manga::open_unit_manga(
+        &manga_cache,
+        &unit_uid,
+        &file_path,
+        mokuro_path.as_deref(),
+        Some(media_assets.dir()),
+        &base,
+        &strip_opts,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn search_unit_manga_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
+    unit_uid: String,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<crate::manga::MangaSearchMatch>, DbError> {
+    let (file_path, mokuro_path) =
+        resolve_local_manga_for_unit(&db, &media_assets, &unit_uid).await?;
+    crate::manga::search_unit_manga(
+        &manga_cache,
+        &unit_uid,
+        &file_path,
+        mokuro_path.as_deref(),
+        Some(media_assets.dir()),
+        &query,
+        limit,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn attach_unit_uploaded_mokuro_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::manga::MangaVolumeManifest, DbError> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(DbError::Validation(
+            "Expected raw binary payload for Mokuro sidecar upload".to_string(),
+        ));
+    };
+    let unit_uid = request
+        .headers()
+        .get("x-unit-uid")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DbError::Validation("Missing x-unit-uid header".to_string()))?
+        .to_string();
+    let raw_file_name = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DbError::Validation("Missing x-file-name header".to_string()))?;
+    let file_name = decode_percent_utf8(raw_file_name);
+    let page_base = request
+        .headers()
+        .get("x-page-base")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(decode_percent_utf8)
+        .unwrap_or_else(|| default_manga_page_base(&unit_uid));
+    crate::manga::attach_unit_uploaded_mokuro(
+        db.inner(),
+        media_assets.inner(),
+        manga_cache.inner(),
+        &unit_uid,
+        &file_name,
+        bytes.clone(),
+        &page_base,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn attach_unit_local_mokuro_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
+    unit_uid: String,
+    local_path: String,
+    page_base: Option<String>,
+) -> Result<crate::manga::MangaVolumeManifest, DbError> {
+    let base = page_base.unwrap_or_else(|| default_manga_page_base(&unit_uid));
+    crate::manga::attach_unit_local_mokuro(
+        db.inner(),
+        media_assets.inner(),
+        manga_cache.inner(),
+        &unit_uid,
+        &local_path,
+        &base,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn detach_unit_mokuro_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
+    unit_uid: String,
+    page_base: Option<String>,
+) -> Result<crate::manga::MangaVolumeManifest, DbError> {
+    let base = page_base.unwrap_or_else(|| default_manga_page_base(&unit_uid));
+    crate::manga::detach_unit_mokuro(
+        db.inner(),
+        media_assets.inner(),
+        manga_cache.inner(),
+        &unit_uid,
+        &base,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn inspect_uploaded_manga_cmd(
+    db: State<'_, DbHandle>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::manga::MangaImportPreview, DbError> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(DbError::Validation(
+            "Expected raw binary payload for manga inspection".to_string(),
+        ));
+    };
+    let raw_file_name = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DbError::Validation("Missing x-file-name header".to_string()))?;
+    let file_name = decode_percent_utf8(raw_file_name);
+    crate::manga::inspect_uploaded_manga(db.inner(), &file_name, bytes.clone()).await
+}
+
+#[tauri::command]
+pub async fn inspect_local_manga_cmd(
+    db: State<'_, DbHandle>,
+    local_path: String,
+) -> Result<crate::manga::MangaImportPreview, DbError> {
+    crate::manga::inspect_local_manga(db.inner(), &local_path).await
+}
+
+#[tauri::command]
+pub async fn import_uploaded_manga_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    covers: State<'_, CoverStore>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::manga::ImportedMangaResult, DbError> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err(DbError::Validation(
+            "Expected raw binary payload for manga import".to_string(),
+        ));
+    };
+    let raw_file_name = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DbError::Validation("Missing x-file-name header".to_string()))?;
+    let file_name = decode_percent_utf8(raw_file_name);
+    let target = request
+        .headers()
+        .get("x-import-target")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let decoded = decode_percent_utf8(raw);
+            serde_json::from_str::<crate::manga::ImportMangaTargetInput>(&decoded).map_err(|e| {
+                DbError::Validation(format!("Invalid x-import-target JSON: {e}"))
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
+
+    crate::manga::import_uploaded_manga(
+        db.inner(),
+        media_assets.inner(),
+        covers.inner(),
+        manga_cache.inner(),
+        &file_name,
+        bytes.clone(),
+        target,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn import_local_manga_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    covers: State<'_, CoverStore>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
+    local_path: String,
+    target: Option<crate::manga::ImportMangaTargetInput>,
+) -> Result<crate::manga::ImportedMangaResult, DbError> {
+    crate::manga::import_local_manga(
+        db.inner(),
+        media_assets.inner(),
+        covers.inner(),
+        manga_cache.inner(),
         &local_path,
         target.unwrap_or_default(),
     )

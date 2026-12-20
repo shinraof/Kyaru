@@ -798,4 +798,140 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
       expect(Object.keys(work)).not.toContain("sessionCount");
     }
   });
+
+  it("supports seeded Mokuro manga manifest, search, CBZ import, and sidecar attach/detach", async () => {
+    const services = createMockServices();
+
+    const manifest = await services.openUnitManga("unit-yt-2");
+    expect(manifest.pageCount).toBe(6);
+    expect(manifest.hasMokuro).toBe(true);
+    expect(manifest.totalChars).toBeGreaterThan(0);
+
+    const hits = await services.searchUnitManga("unit-yt-2", "アイス", 20);
+    expect(hits.length).toBeGreaterThan(0);
+
+    // Build minimal uncompressed stored ZIP (.cbz) with two 1x1 PNG entries
+    const crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[i] = c >>> 0;
+    }
+    const crc32 = (data: Uint8Array) => {
+      let c = 0xffffffff;
+      for (let i = 0; i < data.length; i++) c = crcTable[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const tinyPng = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+      0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+      0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+      0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]);
+    const buildStoredZip = (entries: Array<[string, Uint8Array]>) => {
+      const enc = new TextEncoder();
+      const parts: Uint8Array[] = [];
+      const central: Uint8Array[] = [];
+      let offset = 0;
+      for (const [name, data] of entries) {
+        const nameBytes = enc.encode(name);
+        const crc = crc32(data);
+        const lfh = new Uint8Array(30 + nameBytes.length);
+        const lv = new DataView(lfh.buffer);
+        lv.setUint32(0, 0x04034b50, true);
+        lv.setUint16(4, 20, true);
+        lv.setUint16(8, 0, true);
+        lv.setUint32(14, crc, true);
+        lv.setUint32(18, data.length, true);
+        lv.setUint32(22, data.length, true);
+        lv.setUint16(26, nameBytes.length, true);
+        lfh.set(nameBytes, 30);
+        parts.push(lfh, data);
+
+        const cdh = new Uint8Array(46 + nameBytes.length);
+        const cv = new DataView(cdh.buffer);
+        cv.setUint32(0, 0x02014b50, true);
+        cv.setUint16(4, 20, true);
+        cv.setUint16(6, 20, true);
+        cv.setUint16(10, 0, true);
+        cv.setUint32(16, crc, true);
+        cv.setUint32(20, data.length, true);
+        cv.setUint32(24, data.length, true);
+        cv.setUint16(28, nameBytes.length, true);
+        cv.setUint32(42, offset, true);
+        cdh.set(nameBytes, 46);
+        central.push(cdh);
+        offset += lfh.length + data.length;
+      }
+      const cdSize = central.reduce((sum, b) => sum + b.length, 0);
+      const eocd = new Uint8Array(22);
+      const ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(8, entries.length, true);
+      ev.setUint16(10, entries.length, true);
+      ev.setUint32(12, cdSize, true);
+      ev.setUint32(16, offset, true);
+      const all = [...parts, ...central, eocd];
+      const total = all.reduce((sum, b) => sum + b.length, 0);
+      const out = new Uint8Array(total);
+      let pos = 0;
+      for (const b of all) {
+        out.set(b, pos);
+        pos += b.length;
+      }
+      return out;
+    };
+
+    const cbzBytes = buildStoredZip([
+      ["001.png", tinyPng],
+      ["002.png", tinyPng],
+    ]);
+    const cbzFile = new File([cbzBytes], "テスト漫画 1.cbz", {
+      type: "application/zip",
+    });
+
+    const preview = await services.inspectUploadedMangaFile(cbzFile);
+    expect(preview.pageCount).toBe(2);
+    expect(preview.hasMokuro).toBe(false);
+
+    const imported = await services.importUploadedMangaFile(cbzFile, {
+      workTitle: "テスト漫画",
+      subcategory: "Manga",
+      numberLabel: "1",
+    });
+    expect(imported.createdWork).toBe(true);
+    expect(imported.manifest.pageCount).toBe(2);
+
+    const mokuroFile = new File(
+      [
+        JSON.stringify({
+          title: "テスト漫画",
+          volume: "1",
+          pages: [
+            {
+              img_path: "001.png",
+              img_width: 1,
+              img_height: 1,
+              blocks: [{ box: [0, 0, 1, 1], vertical: true, lines: ["こんにちは"] }],
+            },
+          ],
+        }),
+      ],
+      "テスト漫画 1.mokuro",
+      { type: "application/json" },
+    );
+
+    const attached = await services.attachUnitUploadedMokuro(
+      imported.unit.uid,
+      mokuroFile,
+    );
+    expect(attached.hasMokuro).toBe(true);
+    expect(attached.mokuroSource).toBe("attached");
+
+    const detached = await services.detachUnitMokuro(imported.unit.uid);
+    expect(detached.hasMokuro).toBe(false);
+    expect(detached.mokuroSource).toBe("none");
+  });
 });

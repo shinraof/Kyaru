@@ -2404,7 +2404,7 @@ pub async fn parse_epub_summary_for_bind(
     .map_err(|e| DbError::Validation(format!("EPUB parse join error: {e}")))?
 }
 
-fn match_existing_reading_work_conn(
+pub(crate) fn match_existing_reading_work_conn(
     conn: &Connection,
     suggested_work_title: &str,
     strip_options: &EpubStripOptions,

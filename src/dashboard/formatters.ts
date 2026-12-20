@@ -94,6 +94,9 @@ export function formatSessionSourceLabel(source: string): string {
   if (lower === "kyaru:epub" || lower.startsWith("kyaru:epub:")) {
     return "EPUB";
   }
+  if (lower === "kyaru:manga" || lower.startsWith("kyaru:manga:")) {
+    return "MANGA";
+  }
   if (lower === "manual") return "MANUAL";
   if (lower === "csv") return "CSV";
   if (lower === "gsm_import" || lower === "gsm" || lower.startsWith("gsm:")) {

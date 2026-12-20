@@ -1194,7 +1194,8 @@ export function SentenceCorpusBrowser({
                             )}
                             {(s.source === "gsm_import" ||
                               s.source === "manual" ||
-                              s.source.startsWith("kyaru:epub")) && (
+                              s.source.startsWith("kyaru:epub") ||
+                              s.source.startsWith("kyaru:manga")) && (
                               <>
                                 <span aria-hidden="true">·</span>
                                 <span>{formatSessionSourceLabel(s.source)}</span>

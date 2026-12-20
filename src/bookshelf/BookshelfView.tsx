@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   BookOpen,
   FolderSync,
+  Images,
   Link2,
   Minus,
   MoreHorizontal,
@@ -141,7 +142,9 @@ export function BookshelfView({
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSeriesUid, setSelectedSeriesUid] = useState<string | null>(null);
 
-  const [showImportModal, setShowImportModal] = useState(false);
+  const [importModalMode, setImportModalMode] = useState<"novel" | "manga" | null>(
+    null,
+  );
   const [importExistingWorks, setImportExistingWorks] = useState<WorkSummary[]>([]);
   const [bindTarget, setBindTarget] = useState<{
     work: Pick<BookshelfWork, "uid" | "title">;
@@ -198,7 +201,7 @@ export function BookshelfView({
     }
   }, [selectedSeries, onTitleChange]);
 
-  const openImportModal = async () => {
+  const openImportModal = async (mode: "novel" | "manga") => {
     setError(null);
     try {
       const snap = await services.getLibrarySnapshot({ includeArchived: false });
@@ -206,7 +209,7 @@ export function BookshelfView({
     } catch {
       setImportExistingWorks([]);
     }
-    setShowImportModal(true);
+    setImportModalMode(mode);
   };
 
   const handleRelinkSubmit = async (e: FormEvent) => {
@@ -290,11 +293,19 @@ export function BookshelfView({
             </button>
             <button
               type="button"
-              onClick={() => void openImportModal()}
+              onClick={() =>
+                void openImportModal(isMangaWork(selectedSeries) ? "manga" : "novel")
+              }
               className="m3-fab inline-flex h-10 items-center gap-1.5 px-4 text-xs font-semibold cursor-pointer"
             >
-              <Plus className="h-4 w-4" />
-              <span>Import EPUB</span>
+              {isMangaWork(selectedSeries) ? (
+                <Images className="h-4 w-4" />
+              ) : (
+                <BookOpen className="h-4 w-4" />
+              )}
+              <span>
+                {isMangaWork(selectedSeries) ? "Import Manga" : "Import Novel"}
+              </span>
             </button>
           </div>
         </div>
@@ -460,19 +471,20 @@ export function BookshelfView({
           </div>
         </section>
 
-        {showImportModal && (
+        {importModalMode !== null && (
           <EpubImportModal
             services={services}
             existingWorks={importExistingWorks}
+            mode={importModalMode}
             onImported={() => {
               void loadBookshelf();
               onShelfMutated?.();
             }}
             onOpenReader={(wUid, uUid) => {
-              setShowImportModal(false);
+              setImportModalMode(null);
               onOpenReader(wUid, uUid);
             }}
-            onClose={() => setShowImportModal(false)}
+            onClose={() => setImportModalMode(null)}
           />
         )}
 
@@ -585,11 +597,19 @@ export function BookshelfView({
 
             <button
               type="button"
-              onClick={() => void openImportModal()}
-              className="m3-fab inline-flex h-10 items-center gap-1.5 px-4 text-xs font-semibold cursor-pointer"
+              onClick={() => void openImportModal("novel")}
+              className="m3-fab inline-flex h-10 items-center gap-1.5 px-3.5 text-xs font-semibold cursor-pointer"
             >
-              <Plus className="h-4 w-4" />
-              <span>Import</span>
+              <BookOpen className="h-4 w-4" />
+              <span>Import Novel</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void openImportModal("manga")}
+              className="m3-fab inline-flex h-10 items-center gap-1.5 px-3.5 text-xs font-semibold cursor-pointer"
+            >
+              <Images className="h-4 w-4" />
+              <span>Import Manga</span>
             </button>
           </div>
         </div>
@@ -674,17 +694,27 @@ export function BookshelfView({
             </p>
             <p className="text-xs text-[var(--m3-on-surface-variant)]">
               {books.length === 0
-                ? "Import .epub novels to start reading."
+                ? "Import .epub novels or .cbz / .mokuro manga to start reading."
                 : "Try clearing search terms or switching your format and bookmark filters."}
             </p>
-            <button
-              type="button"
-              onClick={() => void openImportModal()}
-              className="m3-fab inline-flex h-10 items-center gap-1.5 px-4 text-xs font-semibold cursor-pointer"
-            >
-              <Plus className="h-4 w-4" />
-              <span>Import EPUB</span>
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => void openImportModal("novel")}
+                className="m3-fab inline-flex h-10 items-center gap-1.5 px-4 text-xs font-semibold cursor-pointer"
+              >
+                <BookOpen className="h-4 w-4" />
+                <span>Import Novel</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void openImportModal("manga")}
+                className="m3-fab inline-flex h-10 items-center gap-1.5 px-4 text-xs font-semibold cursor-pointer"
+              >
+                <Images className="h-4 w-4" />
+                <span>Import Manga</span>
+              </button>
+            </div>
           </div>
         ) : (
           <div
@@ -824,19 +854,20 @@ export function BookshelfView({
         )}
       </div>
 
-      {showImportModal && (
+      {importModalMode !== null && (
         <EpubImportModal
           services={services}
           existingWorks={importExistingWorks}
+          mode={importModalMode}
           onImported={() => {
             void loadBookshelf();
             onShelfMutated?.();
           }}
           onOpenReader={(wUid, uUid) => {
-            setShowImportModal(false);
+            setImportModalMode(null);
             onOpenReader(wUid, uUid);
           }}
-          onClose={() => setShowImportModal(false)}
+          onClose={() => setImportModalMode(null)}
         />
       )}
 

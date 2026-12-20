@@ -648,7 +648,7 @@ async function decompressDeflateRaw(compressed: Uint8Array): Promise<Uint8Array>
   return new Uint8Array(ab);
 }
 
-async function extractZipMapFromBytes(
+export async function extractZipMapFromBytes(
   bytes: Uint8Array,
 ): Promise<Map<string, Uint8Array>> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

@@ -7,6 +7,7 @@ pub mod db;
 pub mod goals;
 pub mod http_server;
 pub mod epub;
+pub mod manga;
 pub mod kechimochi_api;
 pub mod media_assets;
 pub mod nlp;
@@ -96,6 +97,31 @@ fn extract_protocol_epub_asset(request: &Request<Vec<u8>>) -> Option<(String, St
     Some((uid_clean.to_string(), asset))
 }
 
+fn extract_protocol_manga_page(request: &Request<Vec<u8>>) -> Option<(String, usize)> {
+    let uri = request.uri();
+    let raw_path = uri.path();
+    let rest = if let Some(r) = raw_path.strip_prefix("/manga/") {
+        r
+    } else if uri.host() == Some("manga") {
+        raw_path.trim_start_matches('/')
+    } else {
+        return None;
+    };
+    let trimmed = rest.trim_start_matches('/');
+    let (raw_uid, raw_page) = trimmed.split_once('/')?;
+    let uid = crate::epub::percent_decode_utf8(raw_uid);
+    let uid_clean = uid.trim_matches('/');
+    if uid_clean.is_empty()
+        || uid_clean.contains('/')
+        || uid_clean.contains('\\')
+        || uid_clean.contains("..")
+    {
+        return None;
+    }
+    let page_idx = raw_page.trim_matches('/').parse::<usize>().ok()?;
+    Some((uid_clean.to_string(), page_idx))
+}
+
 fn handle_kyaru_media_protocol<R: tauri::Runtime>(
     ctx: UriSchemeContext<'_, R>,
     request: Request<Vec<u8>>,
@@ -163,6 +189,95 @@ fn handle_kyaru_media_protocol<R: tauri::Runtime>(
 
             match crate::epub::read_unit_epub_resource(&epub_cache, &unit_uid, &path, &asset_path)
                 .await
+            {
+                Ok(payload) => {
+                    let body = if method == Method::HEAD {
+                        Vec::new()
+                    } else {
+                        payload.bytes
+                    };
+                    responder.respond(build_protocol_response(
+                        StatusCode::OK,
+                        &payload.mime_type,
+                        &[
+                            ("Cache-Control", "private, max-age=3600".to_string()),
+                            ("X-Content-Type-Options", "nosniff".to_string()),
+                        ],
+                        body,
+                    ));
+                }
+                Err(crate::db::DbError::NotFound(msg)) => {
+                    responder.respond(build_protocol_response(
+                        StatusCode::NOT_FOUND,
+                        "text/plain",
+                        &[],
+                        msg.into_bytes(),
+                    ));
+                }
+                Err(crate::db::DbError::Validation(msg)) => {
+                    responder.respond(build_protocol_response(
+                        StatusCode::BAD_REQUEST,
+                        "text/plain",
+                        &[],
+                        msg.into_bytes(),
+                    ));
+                }
+                Err(err) => {
+                    responder.respond(build_protocol_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "text/plain",
+                        &[],
+                        err.to_string().into_bytes(),
+                    ));
+                }
+            }
+        });
+        return;
+    }
+
+    if let Some((unit_uid, page_index)) = extract_protocol_manga_page(&request) {
+        let app_handle = ctx.app_handle().clone();
+        tauri::async_runtime::spawn(async move {
+            let db = app_handle.state::<DbHandle>().inner().clone();
+            let store = app_handle.state::<MediaAssetStore>().inner().clone();
+            let manga_cache = app_handle.state::<crate::manga::MangaCache>().inner().clone();
+
+            let uid_lookup = unit_uid.clone();
+            let unit = match db.read(move |conn| get_unit_by_uid(conn, &uid_lookup)).await {
+                Ok(u) => u,
+                Err(_) => {
+                    responder.respond(build_protocol_response(
+                        StatusCode::NOT_FOUND,
+                        "text/plain",
+                        &[],
+                        b"Unit not found".to_vec(),
+                    ));
+                    return;
+                }
+            };
+
+            let Ok(Some(path)) = resolve_unit_backing_file(&unit, &store) else {
+                responder.respond(build_protocol_response(
+                    StatusCode::NOT_FOUND,
+                    "text/plain",
+                    &[],
+                    b"Local manga file not bound".to_vec(),
+                ));
+                return;
+            };
+            let mokuro_path = crate::media_assets::resolve_unit_mokuro_backing_file(&unit, &store)
+                .ok()
+                .flatten();
+
+            match crate::manga::read_unit_manga_page(
+                &manga_cache,
+                &unit_uid,
+                &path,
+                mokuro_path.as_deref(),
+                Some(store.dir()),
+                page_index,
+            )
+            .await
             {
                 Ok(payload) => {
                     let body = if method == Method::HEAD {
@@ -455,10 +570,12 @@ pub fn run() {
             });
 
             let epub_cache = crate::epub::EpubCache::new();
+            let manga_cache = crate::manga::MangaCache::new();
             app.manage(db);
             app.manage(covers);
             app.manage(media_assets);
             app.manage(epub_cache);
+            app.manage(manga_cache);
             app.manage(telemetry);
             app.manage(sync);
             app.manage(http_server);
@@ -546,6 +663,15 @@ pub fn run() {
             commands::inspect_local_epub_cmd,
             commands::import_uploaded_epub_cmd,
             commands::import_local_epub_cmd,
+            commands::open_unit_manga_cmd,
+            commands::search_unit_manga_cmd,
+            commands::attach_unit_uploaded_mokuro_cmd,
+            commands::attach_unit_local_mokuro_cmd,
+            commands::detach_unit_mokuro_cmd,
+            commands::inspect_uploaded_manga_cmd,
+            commands::inspect_local_manga_cmd,
+            commands::import_uploaded_manga_cmd,
+            commands::import_local_manga_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kyaru");

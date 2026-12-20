@@ -81,7 +81,12 @@ import type {
   EpubImportPreview,
   EpubSearchMatch,
   ImportedEpubResult,
+  ImportedMangaResult,
   ImportEpubTargetInput,
+  ImportMangaTargetInput,
+  MangaImportPreview,
+  MangaSearchMatch,
+  MangaVolumeManifest,
   UnitKind,
   Work,
   WorkDetail,
@@ -100,6 +105,14 @@ import {
   searchMockParsedEpub,
   type MockParsedEpub,
 } from "./mockEpub";
+import {
+  applyMokuroJsonToMockManga,
+  buildSeededYotsubaManga,
+  clearMokuroFromMockManga,
+  parseMockMangaZipBytes,
+  searchMockManga,
+  type MockParsedManga,
+} from "./mockManga";
 import { formatWindowTitle } from "./windowTitle";
 
 function makeUid(prefix: string, seq: number): string {
@@ -555,7 +568,7 @@ export function createMockServices(): AppServices {
         numberLabel: "2",
         title: "よつばと! 2",
         characterCount: 19200,
-        pageCount: 208,
+        pageCount: 6,
         durationSeconds: 0,
         coverBlobSha256: "cov-yotsuba",
         trackingStatus: "Ongoing",
@@ -566,13 +579,16 @@ export function createMockServices(): AppServices {
         readerProgressJson: JSON.stringify({
           schemaVersion: 1,
           activeSurface: "manga",
-          percentComplete: 62.5,
+          percentComplete: 33.3,
           manga: {
-            currentPage: 130,
-            totalPages: 208,
+            currentPage: 2,
+            totalPages: 6,
             pageMode: "spread",
             readingDirection: "rtl",
-            zoomMode: "fit_height",
+            zoomMode: "fit_screen",
+            firstPageSingle: true,
+            mokuroVisible: true,
+            mokuroDisplayMode: "hover",
           },
           updatedAt: nowMs - 5_400_000,
           lastOpenedAt: nowMs - 5_400_000,
@@ -979,6 +995,59 @@ export function createMockServices(): AppServices {
       throw new Error(`Unit '${unitUid}' does not have an EPUB asset bound`);
     }
     mockParsedEpubCache.set(unitUid, parsed);
+    return parsed;
+  };
+
+  const mockParsedMangaCache = new Map<string, MockParsedManga>();
+
+  const invalidateMockManga = (unitUid: string): void => {
+    const existing = mockParsedMangaCache.get(unitUid);
+    if (existing && typeof URL.revokeObjectURL === "function") {
+      for (const u of existing.objectUrlsToRevoke) {
+        URL.revokeObjectURL(u);
+      }
+    }
+    mockParsedMangaCache.delete(unitUid);
+  };
+
+  const readMockFileBytes = async (f: File): Promise<Uint8Array> => {
+    if (typeof f.arrayBuffer === "function") {
+      return new Uint8Array(await f.arrayBuffer());
+    }
+    if (typeof FileReader !== "undefined") {
+      const ab = await new Promise<ArrayBuffer>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as ArrayBuffer);
+        reader.onerror = () =>
+          reject(reader.error ?? new Error("Failed reading uploaded file"));
+        reader.readAsArrayBuffer(f);
+      });
+      return new Uint8Array(ab);
+    }
+    throw new Error("Unable to read uploaded file bytes in this environment");
+  };
+
+  const resolveMockParsedManga = async (unitUid: string): Promise<MockParsedManga> => {
+    const cached = mockParsedMangaCache.get(unitUid);
+    if (cached) return cached;
+    const unit = units.get(unitUid);
+    if (!unit) {
+      throw new Error(`Unit not found: ${unitUid}`);
+    }
+    const stripOptions = getMockEpubStripOptions();
+    const blob = mockMediaBlobs.get(unitUid);
+    let parsed: MockParsedManga;
+    if (
+      blob?.bytes &&
+      (/\.(cbz|zip)$/i.test(blob.fileName) || blob.assetKind === "manga")
+    ) {
+      parsed = await parseMockMangaZipBytes(unitUid, blob.fileName, blob.bytes, stripOptions);
+    } else if (unit.mediaAssetUri && /\.(cbz|zip|mokuro)(?:$|[?#])/i.test(unit.mediaAssetUri)) {
+      parsed = buildSeededYotsubaManga(unitUid);
+    } else {
+      throw new Error(`Unit '${unitUid}' does not have a Manga archive bound`);
+    }
+    mockParsedMangaCache.set(unitUid, parsed);
     return parsed;
   };
 
@@ -2498,6 +2567,9 @@ export function createMockServices(): AppServices {
       for (const uid of Array.from(mockParsedEpubCache.keys())) {
         invalidateMockEpub(uid);
       }
+      for (const uid of Array.from(mockParsedMangaCache.keys())) {
+        invalidateMockManga(uid);
+      }
       return {
         config: { ...telemetryConfig },
         httpServerStatus: {
@@ -3806,6 +3878,7 @@ export function createMockServices(): AppServices {
         throw new Error(`Unsupported media file extension for '${trimmed}'`);
       }
       mockMediaBlobs.delete(unitUid);
+      invalidateMockManga(unitUid);
       let backfilledTitle = unit.title;
       if (meta.assetKind === "epub" && !backfilledTitle.trim()) {
         const stem = trimmed.replace(/^.*[\\/]/, "").replace(/\.[^.]+$/, "");
@@ -3845,6 +3918,7 @@ export function createMockServices(): AppServices {
         throw new Error("Stream URL must use http:// or https://");
       }
       mockMediaBlobs.delete(unitUid);
+      invalidateMockManga(unitUid);
       const updated: Unit = {
         ...unit,
         mediaAssetUri: parsedUrl.toString(),
@@ -3879,6 +3953,7 @@ export function createMockServices(): AppServices {
           ? URL.createObjectURL(new Blob([copyBytes as BlobPart], { type: meta.mimeType }))
           : `mock://blob/${sha}.${meta.ext}`;
       invalidateMockEpub(unitUid);
+      invalidateMockManga(unitUid);
       mockMediaBlobs.set(unitUid, {
         objectUrl,
         sizeBytes: copyBytes.length,
@@ -3890,6 +3965,7 @@ export function createMockServices(): AppServices {
 
       let backfilledTitle = unit.title;
       let backfilledChars = unit.characterCount;
+      let backfilledPages = unit.pageCount;
       if (meta.assetKind === "epub" && (!backfilledTitle.trim() || backfilledChars <= 0)) {
         try {
           const parsed = await parseUploadedEpubInBrowser(
@@ -3907,12 +3983,37 @@ export function createMockServices(): AppServices {
         } catch {
           // Leave existing metadata untouched on malformed EPUB upload
         }
+      } else if (
+        meta.assetKind === "manga" &&
+        /\.(cbz|zip)$/i.test(fileName) &&
+        (!backfilledTitle.trim() || backfilledPages <= 0 || backfilledChars <= 0)
+      ) {
+        try {
+          const parsed = await parseMockMangaZipBytes(
+            unitUid,
+            fileName,
+            copyBytes,
+            getMockEpubStripOptions(),
+          );
+          if (!backfilledTitle.trim() && parsed.manifest.title.trim()) {
+            backfilledTitle = parsed.manifest.title.trim();
+          }
+          if (backfilledPages <= 0 && parsed.manifest.pageCount > 0) {
+            backfilledPages = parsed.manifest.pageCount;
+          }
+          if (backfilledChars <= 0 && parsed.manifest.totalChars > 0) {
+            backfilledChars = parsed.manifest.totalChars;
+          }
+        } catch {
+          // Leave existing metadata untouched on malformed CBZ upload
+        }
       }
 
       const updated: Unit = {
         ...unit,
         title: backfilledTitle,
         characterCount: backfilledChars,
+        pageCount: backfilledPages,
         mediaAssetUri: managedUri,
         mediaAssetSha256: sha,
         updatedAt: Date.now(),
@@ -3927,6 +4028,7 @@ export function createMockServices(): AppServices {
         throw new Error(`Unit not found: ${unitUid}`);
       }
       invalidateMockEpub(unitUid);
+      invalidateMockManga(unitUid);
       mockMediaBlobs.delete(unitUid);
       const updated: Unit = {
         ...unit,
@@ -4979,6 +5081,415 @@ export function createMockServices(): AppServices {
         rawTitle: preview.rawTitle,
         strippedTags: preview.strippedTags,
       };
+      return {
+        work: buildWorkDetail(work.uid),
+        unit,
+        mediaAsset: buildMockAssetInfo(unit),
+        manifest,
+        createdWork,
+        createdUnit: true,
+      };
+    },
+
+    async openUnitManga(unitUid: string): Promise<MangaVolumeManifest> {
+      const parsed = await resolveMockParsedManga(unitUid);
+      return {
+        ...parsed.manifest,
+        pages: parsed.manifest.pages.map((p) => ({
+          ...p,
+          imageUrl: parsed.pageUrls.get(p.index) ?? p.imageUrl,
+        })),
+      };
+    },
+
+    getUnitMangaPageUrl(unitUid: string, pageIndex: number): string {
+      const cached = mockParsedMangaCache.get(unitUid);
+      const hit = cached?.pageUrls.get(pageIndex);
+      if (hit) return hit;
+      return `/api/v1/units/${encodeURIComponent(unitUid)}/manga/pages/${pageIndex}`;
+    },
+
+    async searchUnitManga(
+      unitUid: string,
+      query: string,
+      limit?: number,
+    ): Promise<MangaSearchMatch[]> {
+      const parsed = await resolveMockParsedManga(unitUid);
+      return searchMockManga(parsed, query, limit);
+    },
+
+    async attachUnitUploadedMokuro(
+      unitUid: string,
+      file: File,
+    ): Promise<MangaVolumeManifest> {
+      const unit = units.get(unitUid);
+      if (!unit) {
+        throw new Error(`Unit not found: ${unitUid}`);
+      }
+      const existing = await resolveMockParsedManga(unitUid);
+      const bytes = await readMockFileBytes(file);
+      const text = new TextDecoder("utf-8").decode(bytes);
+      const nextParsed = applyMokuroJsonToMockManga(existing, file.name, text);
+      mockParsedMangaCache.set(unitUid, nextParsed);
+
+      const sha = computeMockSha256Hex(bytes);
+      let prog: Record<string, unknown> = {};
+      try {
+        prog = JSON.parse(unit.readerProgressJson || "{}") as Record<string, unknown>;
+      } catch {
+        prog = {};
+      }
+      const prevManga =
+        prog.manga && typeof prog.manga === "object"
+          ? (prog.manga as Record<string, unknown>)
+          : { currentPage: 1, totalPages: nextParsed.manifest.pageCount };
+      prog.manga = { ...prevManga, mokuroAssetUri: `managed://${sha}.mokuro` };
+      prog.updatedAt = Date.now();
+      units.set(unitUid, {
+        ...unit,
+        readerProgressJson: JSON.stringify(prog),
+        characterCount:
+          unit.characterCount > 0 ? unit.characterCount : nextParsed.manifest.totalChars,
+        updatedAt: Date.now(),
+      });
+      return nextParsed.manifest;
+    },
+
+    async attachUnitLocalMokuro(
+      unitUid: string,
+      localPath: string,
+    ): Promise<MangaVolumeManifest> {
+      const unit = units.get(unitUid);
+      if (!unit) {
+        throw new Error(`Unit not found: ${unitUid}`);
+      }
+      const trimmed = localPath.trim();
+      if (!trimmed.toLowerCase().endsWith(".mokuro")) {
+        throw new Error("Mokuro sidecar file must have a .mokuro extension");
+      }
+      const existing = await resolveMockParsedManga(unitUid);
+      const nextParsed: MockParsedManga = {
+        ...existing,
+        manifest: {
+          ...existing.manifest,
+          hasMokuro: true,
+          mokuroSource: "attached",
+          mokuroFileName: trimmed.split(/[/\\]/).pop() ?? "sidecar.mokuro",
+        },
+      };
+      mockParsedMangaCache.set(unitUid, nextParsed);
+      let prog: Record<string, unknown> = {};
+      try {
+        prog = JSON.parse(unit.readerProgressJson || "{}") as Record<string, unknown>;
+      } catch {
+        prog = {};
+      }
+      const prevManga =
+        prog.manga && typeof prog.manga === "object"
+          ? (prog.manga as Record<string, unknown>)
+          : { currentPage: 1, totalPages: nextParsed.manifest.pageCount };
+      prog.manga = { ...prevManga, mokuroAssetUri: trimmed };
+      prog.updatedAt = Date.now();
+      units.set(unitUid, {
+        ...unit,
+        readerProgressJson: JSON.stringify(prog),
+        updatedAt: Date.now(),
+      });
+      return nextParsed.manifest;
+    },
+
+    async detachUnitMokuro(unitUid: string): Promise<MangaVolumeManifest> {
+      const unit = units.get(unitUid);
+      if (!unit) {
+        throw new Error(`Unit not found: ${unitUid}`);
+      }
+      const existing = await resolveMockParsedManga(unitUid);
+      const nextParsed = clearMokuroFromMockManga(existing);
+      mockParsedMangaCache.set(unitUid, nextParsed);
+      let prog: Record<string, unknown> = {};
+      try {
+        prog = JSON.parse(unit.readerProgressJson || "{}") as Record<string, unknown>;
+      } catch {
+        prog = {};
+      }
+      if (prog.manga && typeof prog.manga === "object") {
+        const nextManga = { ...(prog.manga as Record<string, unknown>) };
+        delete nextManga.mokuroAssetUri;
+        prog.manga = nextManga;
+        prog.updatedAt = Date.now();
+        units.set(unitUid, {
+          ...unit,
+          readerProgressJson: JSON.stringify(prog),
+          updatedAt: Date.now(),
+        });
+      }
+      return nextParsed.manifest;
+    },
+
+    async inspectUploadedMangaFile(file: File): Promise<MangaImportPreview> {
+      const bytes = await readMockFileBytes(file);
+      const stripOpts = getMockEpubStripOptions();
+      const parsed = await parseMockMangaZipBytes("preview", file.name, bytes, stripOpts);
+      const derived = deriveWorkAndUnitFromTitle(
+        parsed.manifest.rawTitle,
+        null,
+        null,
+        file.name,
+        stripOpts,
+      );
+      const matched = Array.from(works.values()).find(
+        (w) =>
+          w.category === "Reading" &&
+          cleanEpubTitle(w.title, null, stripOpts)
+            .cleaned.trim()
+            .toLowerCase() === derived.suggestedWorkTitle.toLowerCase(),
+      );
+      return {
+        fileName: file.name,
+        sizeBytes: bytes.length,
+        sha256: computeMockSha256Hex(bytes),
+        rawTitle: parsed.manifest.rawTitle,
+        cleanedTitle: parsed.manifest.title,
+        strippedTags: parsed.manifest.strippedTags,
+        volumeName: parsed.manifest.volumeName ?? null,
+        pageCount: parsed.manifest.pageCount,
+        hasMokuro: parsed.manifest.hasMokuro,
+        mokuroSource: parsed.manifest.mokuroSource,
+        totalChars: parsed.manifest.totalChars,
+        suggestedWorkTitle: derived.suggestedWorkTitle,
+        suggestedUnitTitle: derived.suggestedUnitTitle,
+        suggestedNumberLabel: derived.suggestedNumberLabel,
+        suggestedUnitKind: derived.suggestedUnitKind,
+        matchedWorkUid: matched?.uid ?? null,
+        matchedWorkTitle: matched?.title ?? null,
+        coverPreviewDataUrl: parsed.coverDataUrl ?? null,
+      };
+    },
+
+    async inspectLocalMangaPath(localPath: string): Promise<MangaImportPreview> {
+      const trimmed = localPath.trim();
+      const fileName = trimmed.split(/[/\\]/).pop() ?? "manga.cbz";
+      const stripOpts = getMockEpubStripOptions();
+      const seeded = buildSeededYotsubaManga("preview");
+      const rawTitle = fileName.replace(/\.(cbz|zip|mokuro)$/i, "");
+      const cleaned = cleanEpubTitle(rawTitle, null, stripOpts);
+      const derived = deriveWorkAndUnitFromTitle(rawTitle, null, null, fileName, stripOpts);
+      const matched = Array.from(works.values()).find(
+        (w) =>
+          w.category === "Reading" &&
+          cleanEpubTitle(w.title, null, stripOpts)
+            .cleaned.trim()
+            .toLowerCase() === derived.suggestedWorkTitle.toLowerCase(),
+      );
+      return {
+        fileName,
+        sizeBytes: 0,
+        sha256: computeMockSha256Hex(new TextEncoder().encode(trimmed)),
+        rawTitle: cleaned.raw,
+        cleanedTitle: cleaned.cleaned,
+        strippedTags: cleaned.strippedTags,
+        volumeName: cleaned.cleaned,
+        pageCount: seeded.manifest.pageCount,
+        hasMokuro: true,
+        mokuroSource: fileName.toLowerCase().endsWith(".mokuro") ? "direct" : "embedded",
+        totalChars: seeded.manifest.totalChars,
+        suggestedWorkTitle: derived.suggestedWorkTitle,
+        suggestedUnitTitle: derived.suggestedUnitTitle,
+        suggestedNumberLabel: derived.suggestedNumberLabel,
+        suggestedUnitKind: derived.suggestedUnitKind,
+        matchedWorkUid: matched?.uid ?? null,
+        matchedWorkTitle: matched?.title ?? null,
+        coverPreviewDataUrl: seeded.coverDataUrl ?? null,
+      };
+    },
+
+    async importUploadedMangaFile(
+      file: File,
+      target?: ImportMangaTargetInput,
+    ): Promise<ImportedMangaResult> {
+      const bytes = await readMockFileBytes(file);
+      const stripOpts = getMockEpubStripOptions();
+      const sha = computeMockSha256Hex(bytes);
+      const parsed = await parseMockMangaZipBytes("importing", file.name, bytes, stripOpts);
+      const derived = deriveWorkAndUnitFromTitle(
+        parsed.manifest.rawTitle,
+        null,
+        null,
+        file.name,
+        stripOpts,
+      );
+      const finalWorkTitle = target?.workTitle?.trim() || derived.suggestedWorkTitle;
+      const finalSubcategory = target?.subcategory?.trim() || "Manga";
+      const finalLanguage = target?.language?.trim() || "Japanese";
+      const finalUnitKind: UnitKind = target?.unitKind ?? derived.suggestedUnitKind;
+      const finalNumberLabel = target?.numberLabel?.trim() || derived.suggestedNumberLabel;
+      const finalUnitTitle = target?.unitTitle?.trim() || derived.suggestedUnitTitle;
+      const now = Date.now();
+
+      let work = target?.workUid?.trim() ? works.get(target.workUid.trim()) : undefined;
+      if (!work) {
+        work = Array.from(works.values()).find(
+          (w) =>
+            w.category === "Reading" &&
+            cleanEpubTitle(w.title, null, stripOpts)
+              .cleaned.trim()
+              .toLowerCase() === finalWorkTitle.toLowerCase(),
+        );
+      }
+      let createdWork = false;
+      if (!work) {
+        createdWork = true;
+        work = {
+          uid: nextUid("work"),
+          title: finalWorkTitle,
+          variant: "",
+          category: "Reading",
+          subcategory: finalSubcategory,
+          status: "Active",
+          trackingStatus: "Ongoing",
+          language: finalLanguage,
+          description: "",
+          coverBlobSha256: null,
+          characterCountTarget: 0,
+          unitCountTarget: 0,
+          extraData: {},
+          createdAt: now,
+          updatedAt: now,
+          updatedByDeviceId: "mock-device",
+        };
+        works.set(work.uid, work);
+      }
+      const workUnits = Array.from(units.values()).filter((u) => u.workUid === work.uid);
+      const nextSort = workUnits.reduce((max, u) => Math.max(max, u.sortIndex), 0) + 1;
+      const existingUnit = workUnits.find(
+        (u) =>
+          u.mediaAssetSha256 === sha ||
+          (!u.mediaAssetUri && finalNumberLabel && u.numberLabel.trim() === finalNumberLabel),
+      );
+      const createdUnit = !existingUnit;
+      const unitUid = existingUnit?.uid ?? nextUid("unit");
+      const ext = file.name.toLowerCase().endsWith(".zip") ? "zip" : "cbz";
+      const managedUri = `managed://${sha}.${ext}`;
+      const unit: Unit = {
+        uid: unitUid,
+        workUid: work.uid,
+        unitKind: existingUnit?.unitKind ?? finalUnitKind,
+        sortIndex: target?.sortIndex ?? existingUnit?.sortIndex ?? nextSort,
+        numberLabel: finalNumberLabel,
+        title: finalUnitTitle,
+        characterCount: parsed.manifest.totalChars || existingUnit?.characterCount || 0,
+        pageCount: parsed.manifest.pageCount,
+        durationSeconds: existingUnit?.durationSeconds ?? 0,
+        coverBlobSha256: existingUnit?.coverBlobSha256 ?? null,
+        trackingStatus: existingUnit?.trackingStatus ?? "Ongoing",
+        mediaAssetUri: managedUri,
+        mediaAssetSha256: sha,
+        readerProgressJson: existingUnit?.readerProgressJson ?? "{}",
+        createdAt: existingUnit?.createdAt ?? now,
+        updatedAt: now,
+        updatedByDeviceId: "mock-device",
+      };
+      units.set(unit.uid, unit);
+      invalidateMockManga(unit.uid);
+      mockMediaBlobs.set(unit.uid, {
+        objectUrl: parsed.coverDataUrl ?? `mock://blob/${sha}.${ext}`,
+        sizeBytes: bytes.length,
+        fileName: file.name,
+        mimeType: ext === "zip" ? "application/zip" : "application/vnd.comicbook+zip",
+        assetKind: "manga",
+        bytes: new Uint8Array(bytes),
+      });
+      const manifest = { ...parsed.manifest, unitUid: unit.uid };
+      mockParsedMangaCache.set(unit.uid, { ...parsed, manifest });
+
+      return {
+        work: buildWorkDetail(work.uid),
+        unit,
+        mediaAsset: buildMockAssetInfo(unit),
+        manifest,
+        createdWork,
+        createdUnit,
+      };
+    },
+
+    async importLocalMangaPath(
+      localPath: string,
+      target?: ImportMangaTargetInput,
+    ): Promise<ImportedMangaResult> {
+      const preview = await this.inspectLocalMangaPath(localPath);
+      const stripOpts = getMockEpubStripOptions();
+      const finalWorkTitle = target?.workTitle?.trim() || preview.suggestedWorkTitle;
+      const finalSubcategory = target?.subcategory?.trim() || "Manga";
+      const finalLanguage = target?.language?.trim() || "Japanese";
+      const finalUnitKind: UnitKind = target?.unitKind ?? preview.suggestedUnitKind;
+      const finalNumberLabel = target?.numberLabel?.trim() || preview.suggestedNumberLabel;
+      const finalUnitTitle = target?.unitTitle?.trim() || preview.suggestedUnitTitle;
+      const now = Date.now();
+
+      let work = target?.workUid?.trim() ? works.get(target.workUid.trim()) : undefined;
+      if (!work) {
+        work = Array.from(works.values()).find(
+          (w) =>
+            w.category === "Reading" &&
+            cleanEpubTitle(w.title, null, stripOpts)
+              .cleaned.trim()
+              .toLowerCase() === finalWorkTitle.toLowerCase(),
+        );
+      }
+      let createdWork = false;
+      if (!work) {
+        createdWork = true;
+        work = {
+          uid: nextUid("work"),
+          title: finalWorkTitle,
+          variant: "",
+          category: "Reading",
+          subcategory: finalSubcategory,
+          status: "Active",
+          trackingStatus: "Ongoing",
+          language: finalLanguage,
+          description: "",
+          coverBlobSha256: null,
+          characterCountTarget: 0,
+          unitCountTarget: 0,
+          extraData: {},
+          createdAt: now,
+          updatedAt: now,
+          updatedByDeviceId: "mock-device",
+        };
+        works.set(work.uid, work);
+      }
+      const workUnits = Array.from(units.values()).filter((u) => u.workUid === work.uid);
+      const nextSort = workUnits.reduce((max, u) => Math.max(max, u.sortIndex), 0) + 1;
+      const unitUid = nextUid("unit");
+      const seeded = buildSeededYotsubaManga(unitUid);
+      const unit: Unit = {
+        uid: unitUid,
+        workUid: work.uid,
+        unitKind: finalUnitKind,
+        sortIndex: target?.sortIndex ?? nextSort,
+        numberLabel: finalNumberLabel,
+        title: finalUnitTitle,
+        characterCount: seeded.manifest.totalChars,
+        pageCount: seeded.manifest.pageCount,
+        durationSeconds: 0,
+        coverBlobSha256: null,
+        trackingStatus: "Ongoing",
+        mediaAssetUri: localPath.trim(),
+        mediaAssetSha256: preview.sha256,
+        readerProgressJson: "{}",
+        createdAt: now,
+        updatedAt: now,
+        updatedByDeviceId: "mock-device",
+      };
+      units.set(unit.uid, unit);
+      const manifest: MangaVolumeManifest = {
+        ...seeded.manifest,
+        title: preview.cleanedTitle,
+        rawTitle: preview.rawTitle,
+        strippedTags: preview.strippedTags,
+      };
+      mockParsedMangaCache.set(unit.uid, { ...seeded, manifest });
       return {
         work: buildWorkDetail(work.uid),
         unit,

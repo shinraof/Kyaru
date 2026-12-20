@@ -579,6 +579,32 @@ export interface AppServices {
     localPath: string,
     target?: ImportEpubTargetInput,
   ): Promise<ImportedEpubResult>;
+  openUnitManga(unitUid: string): Promise<MangaVolumeManifest>;
+  getUnitMangaPageUrl(unitUid: string, pageIndex: number): string;
+  searchUnitManga(
+    unitUid: string,
+    query: string,
+    limit?: number,
+  ): Promise<MangaSearchMatch[]>;
+  attachUnitUploadedMokuro(
+    unitUid: string,
+    file: File,
+  ): Promise<MangaVolumeManifest>;
+  attachUnitLocalMokuro(
+    unitUid: string,
+    localPath: string,
+  ): Promise<MangaVolumeManifest>;
+  detachUnitMokuro(unitUid: string): Promise<MangaVolumeManifest>;
+  inspectUploadedMangaFile(file: File): Promise<MangaImportPreview>;
+  inspectLocalMangaPath(localPath: string): Promise<MangaImportPreview>;
+  importUploadedMangaFile(
+    file: File,
+    target?: ImportMangaTargetInput,
+  ): Promise<ImportedMangaResult>;
+  importLocalMangaPath(
+    localPath: string,
+    target?: ImportMangaTargetInput,
+  ): Promise<ImportedMangaResult>;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -751,6 +777,106 @@ export interface MangaReaderProgress {
   pageMode?: "single" | "spread" | "long_strip" | string | null;
   readingDirection?: "rtl" | "ltr" | string | null;
   zoomMode?: string | null;
+  firstPageSingle?: boolean | null;
+  mokuroVisible?: boolean | null;
+  mokuroDisplayMode?: "hover" | "always" | "outline" | string | null;
+  mokuroFontScale?: number | null;
+  readerTheme?: string | null;
+  mokuroAssetUri?: string | null;
+}
+
+export type MangaMokuroSource =
+  | "embedded"
+  | "sibling"
+  | "attached"
+  | "direct"
+  | "none";
+
+export interface MangaOcrBlock {
+  blockIndex: number;
+  box: [number, number, number, number];
+  vertical: boolean;
+  fontSize: number;
+  lines: string[];
+  text: string;
+  charCount: number;
+}
+
+export interface MangaPageInfo {
+  index: number;
+  pageNumber: number;
+  fileName: string;
+  imageUrl: string;
+  width: number;
+  height: number;
+  charCount: number;
+  cumulativeCharStart: number;
+  cumulativeCharEnd: number;
+  blocks: MangaOcrBlock[];
+}
+
+export interface MangaVolumeManifest {
+  unitUid: string;
+  title: string;
+  rawTitle: string;
+  strippedTags: string[];
+  volumeName?: string | null;
+  pageCount: number;
+  hasMokuro: boolean;
+  mokuroSource: MangaMokuroSource;
+  mokuroFileName?: string | null;
+  totalChars: number;
+  pages: MangaPageInfo[];
+}
+
+export interface MangaSearchMatch {
+  pageIndex: number;
+  pageNumber: number;
+  blockIndex: number;
+  snippet: string;
+  matchText: string;
+  charOffset: number;
+}
+
+export interface MangaImportPreview {
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  rawTitle: string;
+  cleanedTitle: string;
+  strippedTags: string[];
+  volumeName?: string | null;
+  pageCount: number;
+  hasMokuro: boolean;
+  mokuroSource: MangaMokuroSource;
+  totalChars: number;
+  suggestedWorkTitle: string;
+  suggestedUnitTitle: string;
+  suggestedNumberLabel: string;
+  suggestedUnitKind: UnitKind;
+  matchedWorkUid?: string | null;
+  matchedWorkTitle?: string | null;
+  coverPreviewDataUrl?: string | null;
+}
+
+export interface ImportMangaTargetInput {
+  workUid?: string | null;
+  workTitle?: string | null;
+  subcategory?: string | null;
+  language?: string | null;
+  unitKind?: UnitKind | null;
+  numberLabel?: string | null;
+  unitTitle?: string | null;
+  sortIndex?: number | null;
+}
+
+export interface ImportedMangaResult {
+  work: WorkDetail;
+  unit: Unit;
+  mediaAsset: MediaAssetInfo;
+  manifest: MangaVolumeManifest;
+  createdWork: boolean;
+  createdUnit: boolean;
 }
 
 export interface MediaPlaybackProgress {

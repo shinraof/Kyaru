@@ -135,6 +135,18 @@ pub struct MangaReaderProgress {
     pub reading_direction: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoom_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_page_single: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mokuro_visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mokuro_display_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mokuro_font_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mokuro_asset_uri: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -432,15 +444,36 @@ impl MediaAssetStore {
 }
 
 pub fn referenced_managed_asset_uris(conn: &Connection) -> Result<HashSet<String>, DbError> {
+    let mut out = HashSet::new();
     let mut stmt = conn.prepare_cached(
         "SELECT DISTINCT media_asset_uri
          FROM units
          WHERE media_asset_uri IS NOT NULL AND media_asset_uri LIKE 'managed://%'",
     )?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    let mut out = HashSet::new();
     for row in rows {
         out.insert(row?);
+    }
+
+    let mut prog_stmt = conn.prepare_cached(
+        "SELECT reader_progress_json
+         FROM units
+         WHERE reader_progress_json IS NOT NULL AND reader_progress_json LIKE '%managed://%'",
+    )?;
+    let prog_rows = prog_stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in prog_rows {
+        let raw = row?;
+        let progress = parse_unit_progress(&raw);
+        if let Some(uri) = progress
+            .manga
+            .as_ref()
+            .and_then(|m| m.mokuro_asset_uri.as_deref())
+        {
+            let trimmed = uri.trim();
+            if trimmed.starts_with(MANAGED_URI_PREFIX) {
+                out.insert(trimmed.to_string());
+            }
+        }
     }
     Ok(out)
 }
@@ -567,6 +600,25 @@ pub fn sanitize_unit_for_lan(unit: &mut Unit) {
             *uri = redact_local_path(uri);
         }
     }
+    if unit.reader_progress_json.contains("mokuroAssetUri") {
+        let mut progress = parse_unit_progress(&unit.reader_progress_json);
+        let mut changed = false;
+        if let Some(uri) = progress
+            .manga
+            .as_mut()
+            .and_then(|m| m.mokuro_asset_uri.as_mut())
+        {
+            if is_local_filesystem_uri(uri) {
+                *uri = redact_local_path(uri);
+                changed = true;
+            }
+        }
+        if changed {
+            if let Ok(serialized) = serde_json::to_string(&progress) {
+                unit.reader_progress_json = serialized;
+            }
+        }
+    }
 }
 
 pub fn sanitize_work_detail_for_lan(detail: &mut WorkDetail) {
@@ -623,6 +675,28 @@ pub fn resolve_unit_backing_file(
         return Ok(None);
     };
     let trimmed = uri.trim();
+    if trimmed.is_empty() || is_remote_stream_uri(trimmed) || trimmed.starts_with("local:///") {
+        return Ok(None);
+    }
+    if trimmed.starts_with(MANAGED_URI_PREFIX) {
+        return Ok(Some(store.resolve_managed_path(trimmed)?));
+    }
+    Ok(Some(PathBuf::from(trimmed)))
+}
+
+pub fn resolve_unit_mokuro_backing_file(
+    unit: &Unit,
+    store: &MediaAssetStore,
+) -> Result<Option<PathBuf>, DbError> {
+    let progress = parse_unit_progress(&unit.reader_progress_json);
+    let Some(raw_uri) = progress
+        .manga
+        .as_ref()
+        .and_then(|m| m.mokuro_asset_uri.as_deref())
+    else {
+        return Ok(None);
+    };
+    let trimmed = raw_uri.trim();
     if trimmed.is_empty() || is_remote_stream_uri(trimmed) || trimmed.starts_with("local:///") {
         return Ok(None);
     }
@@ -943,7 +1017,10 @@ pub async fn bind_unit_local_path(
         spawn_background_file_hash(db.clone(), unit.uid.clone(), canonical);
     }
 
-    let updated = maybe_backfill_unit_epub_metadata(db, store, &unit.uid).await;
+    let updated = match maybe_backfill_unit_epub_metadata(db, store, &unit.uid).await {
+        Some(u) => Some(u),
+        None => maybe_backfill_unit_manga_metadata(db, store, &unit.uid).await,
+    };
     Ok(build_media_asset_info(updated.as_ref().unwrap_or(&unit), store))
 }
 
@@ -1012,6 +1089,90 @@ pub async fn maybe_backfill_unit_epub_metadata(
     .ok()
 }
 
+pub async fn maybe_backfill_unit_manga_metadata(
+    db: &DbHandle,
+    store: &MediaAssetStore,
+    unit_uid: &str,
+) -> Option<Unit> {
+    let uid_owned = unit_uid.trim().to_string();
+    if uid_owned.is_empty() {
+        return None;
+    }
+    let store_clone = store.clone();
+    let check = db
+        .read(move |conn| {
+            let unit = get_unit_by_uid(conn, &uid_owned)?;
+            let needs_title = unit.title.trim().is_empty();
+            let needs_pages = unit.page_count <= 0;
+            let needs_chars = unit.character_count <= 0;
+            if !needs_title && !needs_pages && !needs_chars {
+                return Ok(None);
+            }
+            let Some(path) = resolve_unit_backing_file(&unit, &store_clone)? else {
+                return Ok(None);
+            };
+            let is_supported_manga = infer_asset_kind_and_mime(&path.to_string_lossy())
+                .map(|(k, ext, _)| {
+                    k == MediaAssetKind::Manga && matches!(ext, "cbz" | "zip" | "mokuro")
+                })
+                .unwrap_or(false);
+            if !is_supported_manga {
+                return Ok(None);
+            }
+            let mokuro_path = resolve_unit_mokuro_backing_file(&unit, &store_clone)
+                .ok()
+                .flatten();
+            let strip_opts = crate::epub::epub_strip_options_from_conn(conn);
+            Ok(Some((unit.uid, path, mokuro_path, strip_opts)))
+        })
+        .await
+        .ok()??;
+
+    let (uid, path, mokuro_path, strip_opts) = check;
+    let (cleaned_title, page_count, total_chars) =
+        crate::manga::parse_manga_summary_for_bind(&path, mokuro_path.as_deref(), &strip_opts)
+            .await
+            .ok()?;
+
+    let title_for_db = cleaned_title.trim().to_string();
+    let pages_for_db = page_count as i64;
+    let chars_for_db = total_chars as i64;
+    if title_for_db.is_empty() && pages_for_db <= 0 && chars_for_db <= 0 {
+        return None;
+    }
+
+    let device_id = db.device_id().to_string();
+    let uid_write = uid.clone();
+    db.write(DbPriority::High, move |conn| {
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE units
+             SET title = CASE WHEN TRIM(title) = '' AND ?2 != '' THEN ?2 ELSE title END,
+                 page_count = CASE WHEN page_count <= 0 AND ?3 > 0 THEN ?3 ELSE page_count END,
+                 character_count = CASE WHEN character_count <= 0 AND ?4 > 0 THEN ?4 ELSE character_count END,
+                 updated_at = ?5,
+                 updated_by_device_id = ?6
+             WHERE uid = ?1
+               AND (
+                    (TRIM(title) = '' AND ?2 != '')
+                 OR (page_count <= 0 AND ?3 > 0)
+                 OR (character_count <= 0 AND ?4 > 0)
+               )",
+            params![
+                uid_write,
+                title_for_db,
+                pages_for_db,
+                chars_for_db,
+                now,
+                device_id
+            ],
+        )?;
+        get_unit_by_uid(conn, &uid_write)
+    })
+    .await
+    .ok()
+}
+
 pub async fn bind_unit_stream_url(
     db: &DbHandle,
     store: &MediaAssetStore,
@@ -1062,7 +1223,10 @@ pub async fn bind_unit_uploaded_bytes(
         })
         .await?;
 
-    let updated = maybe_backfill_unit_epub_metadata(db, store, &unit.uid).await;
+    let updated = match maybe_backfill_unit_epub_metadata(db, store, &unit.uid).await {
+        Some(u) => Some(u),
+        None => maybe_backfill_unit_manga_metadata(db, store, &unit.uid).await,
+    };
     Ok(build_media_asset_info(updated.as_ref().unwrap_or(&unit), store))
 }
 
@@ -1476,12 +1640,24 @@ fn validate_unit_reader_progress(
         }
     }
 
-    if let Some(manga) = progress.manga.as_ref() {
+    if let Some(manga) = progress.manga.as_mut() {
         if manga.current_page < 0 || manga.total_pages < 0 {
             return Err(DbError::Validation(
                 "Manga page counters cannot be negative".to_string(),
             ));
         }
+        if let Some(font_scale) = manga.mokuro_font_scale {
+            if !font_scale.is_finite() {
+                return Err(DbError::Validation(
+                    "Manga mokuroFontScale must be a finite number".to_string(),
+                ));
+            }
+            manga.mokuro_font_scale = Some(font_scale.clamp(0.5, 2.5));
+        }
+        // Security invariant: only dedicated attach/detach endpoints may modify mokuroAssetUri.
+        manga.mokuro_asset_uri = existing
+            .and_then(|e| e.manga.as_ref())
+            .and_then(|m| m.mokuro_asset_uri.clone());
     }
 
     if let Some(playback) = progress.playback.as_mut() {

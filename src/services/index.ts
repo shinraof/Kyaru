@@ -280,6 +280,57 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.importLocalEpubPath(localPath, target);
       }),
+    openUnitManga: (unitUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.openUnitManga(unitUid);
+      }),
+    getUnitMangaPageUrl: (unitUid, pageIndex) => {
+      if (lastAutoResolvedBackend) {
+        return lastAutoResolvedBackend.getUnitMangaPageUrl(unitUid, pageIndex);
+      }
+      return `/api/v1/units/${encodeURIComponent(unitUid)}/manga/pages/${pageIndex}`;
+    },
+    searchUnitManga: (unitUid, query, limit) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.searchUnitManga(unitUid, query, limit);
+      }),
+    attachUnitUploadedMokuro: (unitUid, file) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.attachUnitUploadedMokuro(unitUid, file);
+      }),
+    attachUnitLocalMokuro: (unitUid, localPath) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.attachUnitLocalMokuro(unitUid, localPath);
+      }),
+    detachUnitMokuro: (unitUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.detachUnitMokuro(unitUid);
+      }),
+    inspectUploadedMangaFile: (file) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.inspectUploadedMangaFile(file);
+      }),
+    inspectLocalMangaPath: (localPath) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.inspectLocalMangaPath(localPath);
+      }),
+    importUploadedMangaFile: (file, target) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.importUploadedMangaFile(file, target);
+      }),
+    importLocalMangaPath: (localPath, target) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.importLocalMangaPath(localPath, target);
+      }),
   };
 }
 
