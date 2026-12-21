@@ -17,6 +17,7 @@ pub mod remote_fetch;
 pub mod sync;
 pub mod telemetry;
 pub mod theme;
+pub mod torrent;
 pub mod video;
 pub mod web_api;
 
@@ -371,6 +372,28 @@ fn handle_kyaru_media_protocol<R: tauri::Runtime>(
             return;
         };
 
+        // Still-downloading torrent files are served through the engine's
+        // piece-prioritising stream instead of the (sparse) file on disk.
+        if let Some(torrents) = app_handle.try_state::<crate::torrent::TorrentController>() {
+            let torrents = torrents.inner().clone();
+            if let Some((info_hash, file_index, total_len)) =
+                torrents.incomplete_stream_target(&path)
+            {
+                serve_torrent_stream_range(
+                    &torrents,
+                    &info_hash,
+                    file_index,
+                    total_len,
+                    &path,
+                    range_header.as_deref(),
+                    &method,
+                    responder,
+                )
+                .await;
+                return;
+            }
+        }
+
         let mut file = match tokio::fs::File::open(&path).await {
             Ok(f) => f,
             Err(_) => {
@@ -513,6 +536,82 @@ fn handle_kyaru_media_protocol<R: tauri::Runtime>(
     });
 }
 
+const MAX_TORRENT_STREAM_CHUNK: u64 = 2 * 1024 * 1024;
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_torrent_stream_range(
+    torrents: &crate::torrent::TorrentController,
+    info_hash: &str,
+    file_index: usize,
+    total_len: u64,
+    path: &std::path::Path,
+    range_header: Option<&str>,
+    method: &Method,
+    responder: UriSchemeResponder,
+) {
+    let mime = infer_mime_fallback(&path.to_string_lossy());
+    if total_len == 0 {
+        responder.respond(build_protocol_response(
+            StatusCode::OK,
+            mime,
+            &[("Content-Length", "0".to_string())],
+            Vec::new(),
+        ));
+        return;
+    }
+    let spec = match parse_single_byte_range(range_header.unwrap_or("bytes=0-"), total_len) {
+        Ok(s) => s,
+        Err(ByteRangeError::Malformed) | Err(ByteRangeError::Unsatisfiable) => {
+            responder.respond(build_protocol_response(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "text/plain",
+                &[("Content-Range", format!("bytes */{total_len}"))],
+                Vec::new(),
+            ));
+            return;
+        }
+    };
+    let end_inclusive = spec
+        .end_inclusive
+        .min(spec.start.saturating_add(MAX_TORRENT_STREAM_CHUNK - 1))
+        .min(total_len.saturating_sub(1));
+    let chunk_len = end_inclusive.saturating_sub(spec.start).saturating_add(1);
+    let headers = [
+        (
+            "Content-Range",
+            format!("bytes {}-{end_inclusive}/{total_len}", spec.start),
+        ),
+        ("Content-Length", chunk_len.to_string()),
+        ("Cache-Control", "no-store".to_string()),
+    ];
+    if *method == Method::HEAD {
+        responder.respond(build_protocol_response(
+            StatusCode::PARTIAL_CONTENT,
+            mime,
+            &headers,
+            Vec::new(),
+        ));
+        return;
+    }
+    match torrents
+        .read_stream_range(info_hash, file_index, spec.start, chunk_len as usize)
+        .await
+    {
+        Ok(buf) => responder.respond(build_protocol_response(
+            StatusCode::PARTIAL_CONTENT,
+            mime,
+            &headers,
+            buf,
+        )),
+        Err(err) => responder.respond(build_protocol_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            &[],
+            err.to_string().into_bytes(),
+        )),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -574,6 +673,30 @@ pub fn run() {
 
             let epub_cache = crate::epub::EpubCache::new();
             let manga_cache = crate::manga::MangaCache::new();
+
+            let torrents = crate::torrent::TorrentController::new(
+                app_data_dir.join("torrents"),
+                db.clone(),
+                media_assets.clone(),
+            );
+            let torrent_events = app.handle().clone();
+            let mut torrent_rx = torrents.subscribe();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match torrent_rx.recv().await {
+                        Ok(jobs) => {
+                            let _ = torrent_events.emit("kyaru://torrents", &jobs);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+            let torrents_boot = torrents.clone();
+            tauri::async_runtime::spawn(async move {
+                torrents_boot.resume_on_startup().await;
+            });
+
             app.manage(db);
             app.manage(covers);
             app.manage(media_assets);
@@ -582,6 +705,7 @@ pub fn run() {
             app.manage(telemetry);
             app.manage(sync);
             app.manage(http_server);
+            app.manage(torrents);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -696,6 +820,15 @@ pub fn run() {
             commands::inspect_youtube_url_cmd,
             commands::import_youtube_video_cmd,
             commands::resolve_unit_video_stream_cmd,
+            commands::search_nyaa_cmd,
+            commands::inspect_torrent_cmd,
+            commands::import_torrent_cmd,
+            commands::list_torrents_cmd,
+            commands::pause_torrent_cmd,
+            commands::resume_torrent_cmd,
+            commands::remove_torrent_cmd,
+            commands::get_torrent_settings_cmd,
+            commands::update_torrent_settings_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kyaru");

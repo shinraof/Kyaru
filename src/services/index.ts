@@ -424,6 +424,58 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.resolveUnitVideoStream(unitUid);
       }),
+    // Torrents are desktop-only; the auto web backend never supports them.
+    torrentsSupported: false,
+    searchNyaa: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.searchNyaa(input);
+      }),
+    inspectTorrent: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.inspectTorrent(input);
+      }),
+    importTorrent: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.importTorrent(input);
+      }),
+    listTorrents: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.listTorrents();
+      }),
+    pauseTorrent: (infoHash) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.pauseTorrent(infoHash);
+      }),
+    resumeTorrent: (infoHash) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.resumeTorrent(infoHash);
+      }),
+    removeTorrent: (infoHash, deleteFiles) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.removeTorrent(infoHash, deleteFiles);
+      }),
+    getTorrentSettings: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getTorrentSettings();
+      }),
+    updateTorrentSettings: (settings) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.updateTorrentSettings(settings);
+      }),
+    subscribeTorrents: (cb) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.subscribeTorrents(cb);
+      }),
   };
 }
 

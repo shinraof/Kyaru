@@ -644,6 +644,18 @@ export interface AppServices {
   inspectYoutubeUrl(url: string): Promise<YoutubeInspectResult>;
   importYoutubeVideo(req: YoutubeImportRequest): Promise<YoutubeImportResult>;
   resolveUnitVideoStream(unitUid: string): Promise<ResolvedVideoStream>;
+  /** Torrent downloads are desktop-only; the web adapter reports `torrentsSupported = false`. */
+  torrentsSupported: boolean;
+  searchNyaa(input: NyaaSearchInput): Promise<NyaaSearchResult[]>;
+  inspectTorrent(input: InspectTorrentInput): Promise<TorrentInspectResult>;
+  importTorrent(input: ImportTorrentInput): Promise<ImportTorrentResult>;
+  listTorrents(): Promise<TorrentJobSnapshot[]>;
+  pauseTorrent(infoHash: string): Promise<void>;
+  resumeTorrent(infoHash: string): Promise<void>;
+  removeTorrent(infoHash: string, deleteFiles: boolean): Promise<void>;
+  getTorrentSettings(): Promise<TorrentSettings>;
+  updateTorrentSettings(settings: TorrentSettings): Promise<TorrentSettings>;
+  subscribeTorrents(cb: (jobs: TorrentJobSnapshot[]) => void): Promise<() => void>;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -2089,6 +2101,128 @@ export interface ResolvedVideoStream {
   streamUrl: string;
   isExternal: boolean;
 }
+
+// ---------------------------------------------------------------------------
+// BitTorrent downloads (desktop only; mirrors src-tauri/src/torrent)
+// ---------------------------------------------------------------------------
+
+export type TorrentFileKind = "video" | "subtitle" | "other";
+export type TorrentMode = "stream" | "download";
+export type TorrentJobState =
+  | "offline"
+  | "initializing"
+  | "downloading"
+  | "paused"
+  | "completed"
+  | "error";
+
+export type NyaaCategory =
+  | "anime_raw"
+  | "anime_all"
+  | "anime_english"
+  | "anime_non_english"
+  | "live_action_raw"
+  | "all";
+export type NyaaFilter = "none" | "no_remakes" | "trusted_only";
+
+export interface NyaaSearchInput {
+  query: string;
+  category?: NyaaCategory;
+  filter?: NyaaFilter;
+}
+
+export interface NyaaSearchResult {
+  title: string;
+  infoHash: string;
+  magnet: string;
+  torrentUrl: string | null;
+  viewUrl: string | null;
+  size: string;
+  sizeBytes: number;
+  seeders: number;
+  leechers: number;
+  downloads: number;
+  category: string;
+  publishedAt: number | null;
+  trusted: boolean;
+  remake: boolean;
+}
+
+export interface InspectTorrentInput {
+  magnet?: string | null;
+  torrentUrl?: string | null;
+  torrentBase64?: string | null;
+}
+
+export interface TorrentInspectFile {
+  index: number;
+  path: string;
+  size: number;
+  kind: TorrentFileKind;
+  episode: number | null;
+  pairedSubtitleIndex: number | null;
+}
+
+export interface TorrentInspectResult {
+  infoHash: string;
+  name: string;
+  suggestedTitle: string;
+  totalBytes: number;
+  files: TorrentInspectFile[];
+}
+
+export interface ImportTorrentInput {
+  infoHash: string;
+  mode: TorrentMode;
+  workTitle?: string | null;
+  workUid?: string | null;
+  selectedFileIndices: number[];
+}
+
+export interface ImportTorrentResult {
+  infoHash: string;
+  workUid: string;
+  unitUids: string[];
+  firstUnitUid: string | null;
+  mode: TorrentMode;
+}
+
+export interface TorrentFileSnapshot {
+  fileIndex: number;
+  relPath: string;
+  kind: TorrentFileKind;
+  unitUid: string | null;
+  size: number;
+  downloaded: number;
+  complete: boolean;
+}
+
+export interface TorrentJobSnapshot {
+  infoHash: string;
+  name: string;
+  workUid: string;
+  workTitle: string;
+  mode: TorrentMode;
+  state: TorrentJobState;
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  downloadSpeedBps: number;
+  etaSeconds: number | null;
+  error: string | null;
+  addedAt: number;
+  completedAt: number | null;
+  files: TorrentFileSnapshot[];
+}
+
+export interface TorrentSettings {
+  downloadDir: string | null;
+  downloadLimitKbps: number;
+  maxPeers: number;
+  listenPort: number;
+  dhtEnabled: boolean;
+}
+
 
 
 

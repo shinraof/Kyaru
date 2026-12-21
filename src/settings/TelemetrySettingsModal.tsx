@@ -15,6 +15,7 @@ import {
   ChevronDown,
   Cloud,
   Copy,
+  Download,
   Loader2,
   Moon,
   Palette,
@@ -45,6 +46,7 @@ import { KYARU_THEME_LIST } from "../theme/colorEngine";
 import { useTheme } from "../theme/ThemeContext";
 import { BackupCsvPanel } from "./BackupCsvPanel";
 import { SyncSettingsPanel } from "./SyncSettingsPanel";
+import { TorrentSettingsPanel } from "./TorrentSettingsPanel";
 
 interface TelemetrySettingsModalProps {
   services: AppServices;
@@ -58,6 +60,7 @@ type SettingsTab =
   | "reader"
   | "hachidori"
   | "gsm"
+  | "downloads"
   | "sync"
   | "backup"
   | "bulk";
@@ -463,6 +466,17 @@ export function TelemetrySettingsModal({
             GSM Sync
           </button>
 
+          {services.torrentsSupported && (
+            <button
+              type="button"
+              onClick={() => setActiveTab("downloads")}
+              className={tabButtonClass("downloads")}
+            >
+              <Download className="h-3.5 w-3.5" />
+              Downloads
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setActiveTab("sync")}
@@ -604,6 +618,21 @@ export function TelemetrySettingsModal({
               </div>
             </div>
 
+            <div className="flex items-center justify-end border-t border-[var(--border-subtle)] px-6 py-3">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-full px-4 py-2 text-xs font-medium text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : activeTab === "downloads" ? (
+          <div className="flex flex-1 flex-col overflow-hidden">
+            <div className="flex-1 overflow-y-auto p-6">
+              <TorrentSettingsPanel services={services} />
+            </div>
             <div className="flex items-center justify-end border-t border-[var(--border-subtle)] px-6 py-3">
               <button
                 type="button"

@@ -38,6 +38,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 futures-util = "0.3"
 base64 = "0.22"
 lindera = { version = "7", features = ["embed-ipadic"] }
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls", "disable-upload"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

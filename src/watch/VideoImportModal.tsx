@@ -5,6 +5,7 @@ import {
   Download,
   Film,
   Loader2,
+  Magnet,
   Play,
   Radio,
   Search,
@@ -14,12 +15,14 @@ import {
 } from "lucide-react";
 import type {
   AppServices,
+  ImportTorrentResult,
   WatchShelfWork,
   YoutubeImportResult,
   YoutubeInspectResult,
   YtdlpStatus,
 } from "../services/types";
 import { formatTimestampSeconds } from "../reader/progress";
+import { TorrentImportPanel } from "./TorrentImportPanel";
 
 export interface VideoImportModalProps {
   services: AppServices;
@@ -27,9 +30,10 @@ export interface VideoImportModalProps {
   defaultWorkUid?: string | null;
   onClose: () => void;
   onImported: (result: YoutubeImportResult, openImmediately: boolean) => void;
+  onTorrentImported?: (result: ImportTorrentResult) => void;
 }
 
-type ImportTab = "youtube" | "local";
+type ImportTab = "youtube" | "local" | "torrent";
 
 export function VideoImportModal({
   services,
@@ -37,6 +41,7 @@ export function VideoImportModal({
   defaultWorkUid = null,
   onClose,
   onImported,
+  onTorrentImported,
 }: VideoImportModalProps) {
   const [tab, setTab] = useState<ImportTab>("youtube");
 
@@ -197,6 +202,23 @@ export function VideoImportModal({
             <Film className="h-3.5 w-3.5" />
             Local Video File
           </button>
+          {services.torrentsSupported && (
+            <button
+              type="button"
+              onClick={() => {
+                setTab("torrent");
+                setError(null);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                tab === "torrent"
+                  ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                  : "text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)]"
+              }`}
+            >
+              <Magnet className="h-3.5 w-3.5" />
+              Torrent
+            </button>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto p-6 text-xs">
@@ -207,7 +229,15 @@ export function VideoImportModal({
             </div>
           )}
 
-          {tab === "youtube" ? (
+          {tab === "torrent" ? (
+            <TorrentImportPanel
+              services={services}
+              existingShows={existingShows}
+              defaultWorkUid={defaultWorkUid}
+              onCancel={onClose}
+              onImported={(res) => onTorrentImported?.(res)}
+            />
+          ) : tab === "youtube" ? (
             <form onSubmit={(e) => void handleImportYoutube(e)} className="space-y-4">
               {/* yt-dlp Status */}
               {ytdlpStatus && (

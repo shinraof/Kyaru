@@ -1696,3 +1696,77 @@ pub async fn resolve_unit_video_stream_cmd(
 
 
 
+
+// ---------------------------------------------------------------------------
+// BitTorrent downloads (desktop only, device-local jobs; seeding disabled)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn search_nyaa_cmd(
+    input: crate::torrent::nyaa::NyaaSearchInput,
+) -> Result<Vec<crate::torrent::nyaa::NyaaSearchResult>, DbError> {
+    crate::torrent::nyaa::search_nyaa(input).await
+}
+
+#[tauri::command]
+pub async fn inspect_torrent_cmd(
+    torrents: State<'_, crate::torrent::TorrentController>,
+    input: crate::torrent::InspectTorrentInput,
+) -> Result<crate::torrent::TorrentInspectResult, DbError> {
+    torrents.inspect(input).await
+}
+
+#[tauri::command]
+pub async fn import_torrent_cmd(
+    torrents: State<'_, crate::torrent::TorrentController>,
+    input: crate::torrent::ImportTorrentInput,
+) -> Result<crate::torrent::ImportTorrentResult, DbError> {
+    torrents.import(input).await
+}
+
+#[tauri::command]
+pub async fn list_torrents_cmd(
+    torrents: State<'_, crate::torrent::TorrentController>,
+) -> Result<Vec<crate::torrent::TorrentJobSnapshot>, DbError> {
+    Ok(torrents.list().await)
+}
+
+#[tauri::command]
+pub async fn pause_torrent_cmd(
+    torrents: State<'_, crate::torrent::TorrentController>,
+    info_hash: String,
+) -> Result<(), DbError> {
+    torrents.pause(&info_hash).await
+}
+
+#[tauri::command]
+pub async fn resume_torrent_cmd(
+    torrents: State<'_, crate::torrent::TorrentController>,
+    info_hash: String,
+) -> Result<(), DbError> {
+    torrents.resume(&info_hash).await
+}
+
+#[tauri::command]
+pub async fn remove_torrent_cmd(
+    torrents: State<'_, crate::torrent::TorrentController>,
+    info_hash: String,
+    delete_files: bool,
+) -> Result<(), DbError> {
+    torrents.remove(&info_hash, delete_files).await
+}
+
+#[tauri::command]
+pub async fn get_torrent_settings_cmd(
+    torrents: State<'_, crate::torrent::TorrentController>,
+) -> Result<crate::torrent::TorrentSettings, DbError> {
+    Ok(torrents.settings())
+}
+
+#[tauri::command]
+pub async fn update_torrent_settings_cmd(
+    torrents: State<'_, crate::torrent::TorrentController>,
+    settings: crate::torrent::TorrentSettings,
+) -> Result<crate::torrent::TorrentSettings, DbError> {
+    torrents.update_settings(settings).await
+}

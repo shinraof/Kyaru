@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  Download,
   Film,
   FolderSync,
   Loader2,
@@ -15,11 +16,14 @@ import { CoverImage } from "../library/CoverImage";
 import { formatTimestampSeconds } from "../reader/progress";
 import type {
   AppServices,
+  ImportTorrentResult,
+  TorrentJobSnapshot,
   WatchShelfUnit,
   WatchShelfWork,
   YoutubeImportResult,
 } from "../services/types";
 import { VideoImportModal } from "./VideoImportModal";
+import { TorrentDownloadsDrawer } from "./TorrentDownloadsDrawer";
 
 export interface WatchViewProps {
   services: AppServices;
@@ -45,6 +49,8 @@ export function WatchView({
   const [showImportModal, setShowImportModal] = useState(false);
   const [relinking, setRelinking] = useState(false);
   const [attachingUnitUid, setAttachingUnitUid] = useState<string | null>(null);
+  const [torrentJobs, setTorrentJobs] = useState<TorrentJobSnapshot[]>([]);
+  const [showDownloads, setShowDownloads] = useState(false);
   const subInputRef = useRef<HTMLInputElement | null>(null);
   const pendingSubUnitRef = useRef<string | null>(null);
 
@@ -64,6 +70,66 @@ export function WatchView({
   useEffect(() => {
     void loadShelf();
   }, [loadShelf, refreshNonce]);
+
+  const completedTorrentFilesRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!services.torrentsSupported) return;
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
+    const countCompleted = (jobs: TorrentJobSnapshot[]) =>
+      jobs.reduce(
+        (sum, j) => sum + j.files.filter((f) => f.complete).length,
+        0,
+      );
+    void services
+      .listTorrents()
+      .then((jobs) => {
+        if (!active) return;
+        completedTorrentFilesRef.current = countCompleted(jobs);
+        setTorrentJobs(jobs);
+      })
+      .catch(() => {});
+    void services
+      .subscribeTorrents((jobs) => {
+        if (!active) return;
+        const done = countCompleted(jobs);
+        const prev = completedTorrentFilesRef.current;
+        completedTorrentFilesRef.current = done;
+        setTorrentJobs(jobs);
+        if (prev !== null && done > prev) {
+          void loadShelf();
+        }
+      })
+      .then((unsub) => {
+        if (active) unsubscribe = unsub;
+        else unsub();
+      });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [services, loadShelf]);
+
+  /** Per-unit download progress (0..1) for videos still downloading. */
+  const unitDownloadProgress = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const job of torrentJobs) {
+      for (const f of job.files) {
+        if (f.kind !== "video" || !f.unitUid || f.complete) continue;
+        map.set(f.unitUid, f.size > 0 ? f.downloaded / f.size : 0);
+      }
+    }
+    return map;
+  }, [torrentJobs]);
+
+  const activeDownloadCount = useMemo(
+    () =>
+      torrentJobs.filter(
+        (j) => j.state === "downloading" || j.state === "initializing",
+      ).length,
+    [torrentJobs],
+  );
 
   const selectedShow = useMemo(
     () => shows.find((s) => s.uid === selectedWorkUid) ?? null,
@@ -118,6 +184,18 @@ export function WatchView({
     void loadShelf();
     if (openImmediately) {
       onOpenPlayer(result.workUid, result.unitUid);
+    }
+  };
+
+  const handleTorrentImported = (result: ImportTorrentResult) => {
+    setShowImportModal(false);
+    setToast(
+      `Added ${result.unitUids.length} episode${result.unitUids.length === 1 ? "" : "s"} to Downloads.`,
+    );
+    onShelfMutated?.();
+    void loadShelf();
+    if (result.mode === "stream" && result.firstUnitUid) {
+      onOpenPlayer(result.workUid, result.firstUnitUid);
     }
   };
 
@@ -236,6 +314,22 @@ export function WatchView({
             Import Video
           </button>
 
+          {services.torrentsSupported && (
+            <button
+              type="button"
+              onClick={() => setShowDownloads(true)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 py-2 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Downloads
+              {activeDownloadCount > 0 && (
+                <span className="rounded-full bg-[var(--m3-primary)] px-1.5 text-[10px] font-bold text-[var(--m3-on-primary)]">
+                  {activeDownloadCount}
+                </span>
+              )}
+            </button>
+          )}
+
           {selectedShow && (
             <button
               type="button"
@@ -308,6 +402,12 @@ export function WatchView({
                         YouTube Stream
                       </span>
                     )}
+                    {unitDownloadProgress.has(unit.uid) && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[var(--m3-primary-container)] px-2 py-0.5 text-[10px] font-semibold text-[var(--m3-on-primary-container)]">
+                        <Download className="h-3 w-3" />
+                        {Math.floor((unitDownloadProgress.get(unit.uid) ?? 0) * 100)}%
+                      </span>
+                    )}
                     {unit.hasSubtitles ? (
                       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
                         <Subtitles className="h-3 w-3" />
@@ -370,9 +470,8 @@ export function WatchView({
             No videos bound yet
           </h2>
           <p className="mt-1 max-w-md text-xs text-[var(--m3-on-surface-variant)]">
-            Import a YouTube URL with Japanese subtitles via yt-dlp (Stream or
-            Download) or bind local episode videos to start watching with
-            interactive subtitles.
+            Import a YouTube URL, a torrent, or local episode videos to start
+            watching with interactive subtitles.
           </p>
           <button
             type="button"
@@ -494,6 +593,20 @@ export function WatchView({
           defaultWorkUid={selectedWorkUid}
           onClose={() => setShowImportModal(false)}
           onImported={handleImported}
+          onTorrentImported={handleTorrentImported}
+        />
+      )}
+
+      {showDownloads && (
+        <TorrentDownloadsDrawer
+          services={services}
+          jobs={torrentJobs}
+          onClose={() => setShowDownloads(false)}
+          onError={(msg) => setError(msg)}
+          onRemoved={() => {
+            onShelfMutated?.();
+            void loadShelf();
+          }}
         />
       )}
     </div>

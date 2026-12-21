@@ -1015,5 +1015,20 @@ export function createWebServices(baseUrl = ""): AppServices {
       }
       return res;
     },
+    torrentsSupported: false,
+    searchNyaa: () => Promise.reject(new Error(TORRENTS_DESKTOP_ONLY)),
+    inspectTorrent: () => Promise.reject(new Error(TORRENTS_DESKTOP_ONLY)),
+    importTorrent: () => Promise.reject(new Error(TORRENTS_DESKTOP_ONLY)),
+    listTorrents: () => Promise.resolve([]),
+    pauseTorrent: () => Promise.reject(new Error(TORRENTS_DESKTOP_ONLY)),
+    resumeTorrent: () => Promise.reject(new Error(TORRENTS_DESKTOP_ONLY)),
+    removeTorrent: () => Promise.reject(new Error(TORRENTS_DESKTOP_ONLY)),
+    getTorrentSettings: () => Promise.reject(new Error(TORRENTS_DESKTOP_ONLY)),
+    updateTorrentSettings: () =>
+      Promise.reject(new Error(TORRENTS_DESKTOP_ONLY)),
+    subscribeTorrents: () => Promise.resolve(() => {}),
   };
 }
+
+const TORRENTS_DESKTOP_ONLY =
+  "Torrent downloads are only available in the desktop app";

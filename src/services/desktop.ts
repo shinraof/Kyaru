@@ -41,6 +41,7 @@ import type {
   Tag,
   TelemetryConfig,
   TelemetryConfigResponse,
+  TorrentJobSnapshot,
   Unit,
   UpdateWorkInput,
   UpsertUnitInput,
@@ -725,6 +726,39 @@ export function createDesktopServices(): AppServices {
     },
     resolveUnitVideoStream(unitUid) {
       return invoke("resolve_unit_video_stream_cmd", { unitUid });
+    },
+    torrentsSupported: true,
+    searchNyaa(input) {
+      return invoke("search_nyaa_cmd", { input });
+    },
+    inspectTorrent(input) {
+      return invoke("inspect_torrent_cmd", { input });
+    },
+    importTorrent(input) {
+      return invoke("import_torrent_cmd", { input });
+    },
+    listTorrents() {
+      return invoke("list_torrents_cmd");
+    },
+    pauseTorrent(infoHash) {
+      return invoke("pause_torrent_cmd", { infoHash });
+    },
+    resumeTorrent(infoHash) {
+      return invoke("resume_torrent_cmd", { infoHash });
+    },
+    removeTorrent(infoHash, deleteFiles) {
+      return invoke("remove_torrent_cmd", { infoHash, deleteFiles });
+    },
+    getTorrentSettings() {
+      return invoke("get_torrent_settings_cmd");
+    },
+    updateTorrentSettings(settings) {
+      return invoke("update_torrent_settings_cmd", { settings });
+    },
+    async subscribeTorrents(cb) {
+      return listen<TorrentJobSnapshot[]>("kyaru://torrents", (event) => {
+        cb(event.payload);
+      });
     },
   };
 }

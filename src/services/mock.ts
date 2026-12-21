@@ -1931,6 +1931,103 @@ export function createMockServices(): AppServices {
       });
   };
 
+  // --- Mock BitTorrent state (desktop-only feature simulated for UI testing) ---
+  const mockTorrentJobs = new Map<string, import("./types").TorrentJobSnapshot>();
+  const mockTorrentInspected = new Map<string, import("./types").TorrentInspectResult>();
+  const mockTorrentListeners = new Set<
+    (jobs: import("./types").TorrentJobSnapshot[]) => void
+  >();
+  let mockTorrentTimer: ReturnType<typeof setInterval> | null = null;
+  let mockTorrentSettings: import("./types").TorrentSettings = {
+    downloadDir: null,
+    downloadLimitKbps: 0,
+    maxPeers: 128,
+    listenPort: 4240,
+    dhtEnabled: true,
+  };
+  const mockTorrentSnapshot = () =>
+    [...mockTorrentJobs.values()]
+      .sort((a, b) => b.addedAt - a.addedAt)
+      .map((j) => ({ ...j, files: j.files.map((f) => ({ ...f })) }));
+  const emitMockTorrents = () => {
+    const snap = mockTorrentSnapshot();
+    for (const cb of mockTorrentListeners) cb(snap);
+  };
+  const tickMockTorrents = () => {
+    let active = false;
+    for (const job of mockTorrentJobs.values()) {
+      if (job.state !== "downloading") continue;
+      active = true;
+      const speed = 6 * 1024 * 1024;
+      let remainingBudget = speed;
+      for (const f of job.files) {
+        if (f.complete || remainingBudget <= 0) continue;
+        const take = Math.min(f.size - f.downloaded, remainingBudget);
+        f.downloaded += take;
+        remainingBudget -= take;
+        f.complete = f.downloaded >= f.size;
+      }
+      job.downloadedBytes = job.files.reduce((n, f) => n + f.downloaded, 0);
+      job.progress = job.totalBytes > 0 ? job.downloadedBytes / job.totalBytes : 1;
+      job.downloadSpeedBps = speed;
+      job.etaSeconds = Math.ceil((job.totalBytes - job.downloadedBytes) / speed);
+      if (job.downloadedBytes >= job.totalBytes) {
+        job.state = "completed";
+        job.progress = 1;
+        job.downloadSpeedBps = 0;
+        job.etaSeconds = null;
+        job.completedAt = Date.now();
+      }
+    }
+    if (!active && mockTorrentTimer) {
+      clearInterval(mockTorrentTimer);
+      mockTorrentTimer = null;
+    }
+    emitMockTorrents();
+  };
+  const ensureMockTorrentTimer = () => {
+    if (!mockTorrentTimer) mockTorrentTimer = setInterval(tickMockTorrents, 1000);
+  };
+  const mockTorrentFilesFor = (
+    infoHash: string,
+    name: string,
+  ): import("./types").TorrentInspectFile[] => {
+    const files: import("./types").TorrentInspectFile[] = [];
+    const show = name.replace(/\[[^\]]*\]/g, "").trim() || "Show";
+    for (let ep = 1; ep <= 4; ep++) {
+      const epLabel = String(ep).padStart(2, "0");
+      const videoIndex = files.length;
+      files.push({
+        index: videoIndex,
+        path: `${name}/${show} - ${epLabel} (1080p).mkv`,
+        size: 380 * 1024 * 1024 + ep * 7 * 1024 * 1024,
+        kind: "video",
+        episode: ep,
+        pairedSubtitleIndex: ep <= 3 ? videoIndex + 1 : null,
+      });
+      if (ep <= 3) {
+        files.push({
+          index: files.length,
+          path: `${name}/${show} - ${epLabel} (1080p).ja.srt`,
+          size: 42 * 1024,
+          kind: "subtitle",
+          episode: ep,
+          pairedSubtitleIndex: null,
+        });
+      }
+    }
+    files.push({
+      index: files.length,
+      path: `${name}/NCOP.txt`,
+      size: 1024,
+      kind: "other",
+      episode: null,
+      pairedSubtitleIndex: null,
+    });
+    void infoHash;
+    return files;
+  };
+
   return {
     async getLibrarySnapshot(req?: LibrarySnapshotRequest): Promise<LibrarySnapshot> {
       const includeArchived = req?.includeArchived ?? false;
@@ -6095,6 +6192,219 @@ export function createMockServices(): AppServices {
         unitUid,
         streamUrl: u?.mediaAssetUri || "",
         isExternal: Boolean(u?.mediaAssetUri?.startsWith("http")),
+      };
+    },
+    torrentsSupported: true,
+    async searchNyaa(input) {
+      const q = input.query.trim();
+      if (!q) return [];
+      const groups = ["SubsPlease", "Erai-raws", "Ohys-Raws", "LoliHouse"];
+      return groups.map((group, i) => {
+        const infoHash = (
+          Array.from(`${q}${group}`)
+            .map((c) => c.charCodeAt(0).toString(16))
+            .join("") + "0".repeat(40)
+        ).slice(0, 40);
+        const title = `[${group}] ${q} (01-04) [1080p]`;
+        return {
+          title,
+          infoHash,
+          magnet: `magnet:?xt=urn:btih:${infoHash}&dn=${encodeURIComponent(title)}`,
+          torrentUrl: i % 2 === 0 ? `https://nyaa.si/download/${1900000 + i}.torrent` : null,
+          viewUrl: `https://nyaa.si/view/${1900000 + i}`,
+          size: `${(1.4 + i * 0.3).toFixed(1)} GiB`,
+          sizeBytes: Math.round((1.4 + i * 0.3) * 1024 ** 3),
+          seeders: 420 - i * 90,
+          leechers: 12 + i,
+          downloads: 8000 - i * 1200,
+          category: "Anime - Raw",
+          publishedAt: Date.now() - i * 86_400_000,
+          trusted: i < 2,
+          remake: false,
+        };
+      });
+    },
+    async inspectTorrent(input) {
+      const source = input.magnet || input.torrentUrl || input.torrentBase64 || "";
+      if (!source.trim()) throw new Error("Provide a magnet link or .torrent file");
+      const hashMatch = source.match(/btih:([0-9a-fA-F]{40})/);
+      const infoHash = (hashMatch?.[1] ?? "c0ffee".padEnd(40, "0")).toLowerCase();
+      const dn = source.match(/[?&]dn=([^&]+)/);
+      const name = dn
+        ? decodeURIComponent(dn[1].replace(/\+/g, " ")).replace(/\s*\(\d+-\d+\).*$/, "")
+        : "[Kyaru] Sousou no Frieren";
+      const files = mockTorrentFilesFor(infoHash, name);
+      const result = {
+        infoHash,
+        name,
+        suggestedTitle: name.replace(/\[[^\]]*\]/g, "").trim() || name,
+        totalBytes: files.reduce((n, f) => n + f.size, 0),
+        files,
+      };
+      mockTorrentInspected.set(infoHash, result);
+      return result;
+    },
+    async importTorrent(input) {
+      const info = mockTorrentInspected.get(input.infoHash);
+      if (!info) throw new Error("Inspect the torrent before importing it");
+      const selected = info.files.filter(
+        (f) => f.kind === "video" && input.selectedFileIndices.includes(f.index),
+      );
+      if (selected.length === 0) throw new Error("Select at least one video file");
+      let workUid = input.workUid ?? "";
+      if (!workUid || !works.has(workUid)) {
+        const created = await this.createWork({
+          title: input.workTitle?.trim() || info.suggestedTitle,
+          variant: "",
+          category: "Watching",
+          subcategory: "Anime",
+          status: "Active",
+          trackingStatus: "Ongoing",
+          language: "ja",
+          description: "",
+          characterCountTarget: 0,
+          unitCountTarget: 0,
+          extraData: {},
+          tagUids: [],
+        });
+        workUid = created.work.uid;
+      }
+      const work = works.get(workUid);
+      const jobFiles: import("./types").TorrentFileSnapshot[] = [];
+      const unitUids: string[] = [];
+      let sortIndex = [...units.values()].filter((u) => u.workUid === workUid).length;
+      for (const f of selected.sort((a, b) => (a.episode ?? 0) - (b.episode ?? 0))) {
+        const unit = await this.upsertUnit({
+          workUid,
+          unitKind: "episode",
+          sortIndex: sortIndex++,
+          numberLabel: f.episode != null ? `Ep. ${f.episode}` : `#${sortIndex}`,
+          title: f.path.split("/").pop() ?? f.path,
+          characterCount: 0,
+          pageCount: 0,
+          durationSeconds: 1440,
+          trackingStatus: "Ongoing",
+        });
+        const u = units.get(unit.uid);
+        if (u) {
+          u.mediaAssetUri = `/mock/torrents/${info.infoHash}/${f.path}`;
+          const prog = parseUnitReaderProgress(u.readerProgressJson);
+          prog.activeSurface = "video";
+          u.readerProgressJson = JSON.stringify(prog);
+        }
+        unitUids.push(unit.uid);
+        jobFiles.push({
+          fileIndex: f.index,
+          relPath: f.path,
+          kind: "video",
+          unitUid: unit.uid,
+          size: f.size,
+          downloaded: 0,
+          complete: false,
+        });
+        if (f.pairedSubtitleIndex != null) {
+          const sub = info.files[f.pairedSubtitleIndex];
+          jobFiles.push({
+            fileIndex: sub.index,
+            relPath: sub.path,
+            kind: "subtitle",
+            unitUid: unit.uid,
+            size: sub.size,
+            downloaded: 0,
+            complete: false,
+          });
+          mockSubtitlesByUnit.set(unit.uid, {
+            unitUid: unit.uid,
+            subtitleAssetUri: `managed://mock-torrent-${unit.uid}.srt`,
+            fileName: sub.path.split("/").pop() ?? "episode.ja.srt",
+            format: "srt",
+            cues: DEFAULT_MOCK_VIDEO_CUES,
+          });
+        }
+      }
+      const existing = mockTorrentJobs.get(info.infoHash);
+      const totalBytes = jobFiles.reduce((n, f) => n + f.size, 0);
+      const job: import("./types").TorrentJobSnapshot = {
+        infoHash: info.infoHash,
+        name: info.name,
+        workUid,
+        workTitle: work?.title ?? info.suggestedTitle,
+        mode: input.mode,
+        state: "downloading",
+        progress: 0,
+        downloadedBytes: 0,
+        totalBytes: (existing?.totalBytes ?? 0) + totalBytes,
+        downloadSpeedBps: 0,
+        etaSeconds: null,
+        error: null,
+        addedAt: existing?.addedAt ?? Date.now(),
+        completedAt: null,
+        files: [...(existing?.files ?? []), ...jobFiles],
+      };
+      mockTorrentJobs.set(info.infoHash, job);
+      ensureMockTorrentTimer();
+      emitMockTorrents();
+      return {
+        infoHash: info.infoHash,
+        workUid,
+        unitUids,
+        firstUnitUid: unitUids[0] ?? null,
+        mode: input.mode,
+      };
+    },
+    async listTorrents() {
+      return mockTorrentSnapshot();
+    },
+    async pauseTorrent(infoHash) {
+      const job = mockTorrentJobs.get(infoHash);
+      if (!job) throw new Error("Unknown torrent");
+      if (job.state !== "completed") {
+        job.state = "paused";
+        job.downloadSpeedBps = 0;
+        job.etaSeconds = null;
+      }
+      emitMockTorrents();
+    },
+    async resumeTorrent(infoHash) {
+      const job = mockTorrentJobs.get(infoHash);
+      if (!job) throw new Error("Unknown torrent");
+      if (job.state !== "completed") {
+        job.state = "downloading";
+        ensureMockTorrentTimer();
+      }
+      emitMockTorrents();
+    },
+    async removeTorrent(infoHash, deleteFiles) {
+      const job = mockTorrentJobs.get(infoHash);
+      if (!job) return;
+      mockTorrentJobs.delete(infoHash);
+      if (deleteFiles) {
+        for (const f of job.files) {
+          const u = f.unitUid ? units.get(f.unitUid) : undefined;
+          if (u && f.kind === "video") u.mediaAssetUri = null;
+        }
+      }
+      emitMockTorrents();
+    },
+    async getTorrentSettings() {
+      return { ...mockTorrentSettings };
+    },
+    async updateTorrentSettings(settings) {
+      if (settings.listenPort < 0 || settings.listenPort > 65535) {
+        throw new Error("Listen port must be between 0 and 65535");
+      }
+      mockTorrentSettings = {
+        ...settings,
+        downloadDir: settings.downloadDir?.trim() || null,
+        downloadLimitKbps: Math.max(0, Math.round(settings.downloadLimitKbps)),
+        maxPeers: Math.max(0, Math.round(settings.maxPeers)),
+      };
+      return { ...mockTorrentSettings };
+    },
+    async subscribeTorrents(cb) {
+      mockTorrentListeners.add(cb);
+      return () => {
+        mockTorrentListeners.delete(cb);
       };
     },
   };
