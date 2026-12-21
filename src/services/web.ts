@@ -966,5 +966,54 @@ export function createWebServices(baseUrl = ""): AppServices {
         body: JSON.stringify(input),
       });
     },
+    listWatchShelf() {
+      return requestJson(api("/watch/shelf"));
+    },
+    getUnitSubtitles(unitUid) {
+      return requestJson(
+        api(`/units/${encodeURIComponent(unitUid)}/subtitles`),
+      );
+    },
+    attachUnitSubtitleBytes(unitUid, fileName, bytes) {
+      return requestJson(
+        api(`/units/${encodeURIComponent(unitUid)}/subtitles`),
+        {
+          method: "POST",
+          body: JSON.stringify({ fileName, bytes }),
+        },
+      );
+    },
+    importLocalVideo(req) {
+      return requestJson(api("/video/import/local"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    checkYtdlpStatus() {
+      return requestJson(api("/video/ytdlp/status"));
+    },
+    inspectYoutubeUrl(url) {
+      return requestJson(api("/video/youtube/inspect"), {
+        method: "POST",
+        body: JSON.stringify({ url }),
+      });
+    },
+    importYoutubeVideo(req) {
+      return requestJson(api("/video/youtube/import"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    async resolveUnitVideoStream(unitUid) {
+      const res = await requestJson<{
+        unitUid: string;
+        streamUrl: string;
+        isExternal: boolean;
+      }>(api(`/units/${encodeURIComponent(unitUid)}/video-stream`));
+      if (baseUrl && res.streamUrl.startsWith("/api/v1/")) {
+        return { ...res, streamUrl: `${baseUrl}${res.streamUrl}` };
+      }
+      return res;
+    },
   };
 }

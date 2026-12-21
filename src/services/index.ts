@@ -384,6 +384,46 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.mineDictionaryEntry(input);
       }),
+    listWatchShelf: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.listWatchShelf();
+      }),
+    getUnitSubtitles: (unitUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getUnitSubtitles(unitUid);
+      }),
+    attachUnitSubtitleBytes: (unitUid, fileName, bytes) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.attachUnitSubtitleBytes(unitUid, fileName, bytes);
+      }),
+    importLocalVideo: (req) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.importLocalVideo(req);
+      }),
+    checkYtdlpStatus: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.checkYtdlpStatus();
+      }),
+    inspectYoutubeUrl: (url) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.inspectYoutubeUrl(url);
+      }),
+    importYoutubeVideo: (req) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.importYoutubeVideo(req);
+      }),
+    resolveUnitVideoStream: (unitUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.resolveUnitVideoStream(unitUid);
+      }),
   };
 }
 

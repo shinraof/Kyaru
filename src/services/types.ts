@@ -632,6 +632,18 @@ export interface AppServices {
   mineDictionaryEntry(
     input: DictionaryMineInput,
   ): Promise<DictionaryMineResult>;
+  listWatchShelf(): Promise<WatchShelfWork[]>;
+  getUnitSubtitles(unitUid: string): Promise<VideoSubtitleTrack>;
+  attachUnitSubtitleBytes(
+    unitUid: string,
+    fileName: string,
+    bytes: number[],
+  ): Promise<VideoSubtitleTrack>;
+  importLocalVideo(req: LocalVideoImportRequest): Promise<YoutubeImportResult>;
+  checkYtdlpStatus(): Promise<YtdlpStatus>;
+  inspectYoutubeUrl(url: string): Promise<YoutubeInspectResult>;
+  importYoutubeVideo(req: YoutubeImportRequest): Promise<YoutubeImportResult>;
+  resolveUnitVideoStream(unitUid: string): Promise<ResolvedVideoStream>;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -913,6 +925,7 @@ export interface MediaPlaybackProgress {
   subtitleTrack?: string | null;
   audioTrack?: string | null;
   subtitleOffsetSeconds?: number | null;
+  subtitleAssetUri?: string | null;
 }
 
 export interface UnitReaderProgress {
@@ -1978,5 +1991,104 @@ export interface DictionaryMineResult {
   headword: string;
   hasScreenshot: boolean;
 }
+
+export interface SubtitleCue {
+  index: number;
+  startSeconds: number;
+  endSeconds: number;
+  text: string;
+}
+
+export interface VideoSubtitleTrack {
+  unitUid: string;
+  subtitleAssetUri: string | null;
+  fileName: string | null;
+  format: string | null;
+  cues: SubtitleCue[];
+}
+
+export interface WatchShelfUnit {
+  uid: string;
+  workUid: string;
+  numberLabel: string;
+  title: string;
+  sortIndex: number;
+  durationSeconds: number;
+  positionSeconds: number;
+  percentComplete: number;
+  lastOpenedAt: number | null;
+  hasSubtitles: boolean;
+  subtitleFileName: string | null;
+  mediaAssetUri: string | null;
+  sourceKind: MediaAssetSourceKind;
+  isYoutubeStream: boolean;
+}
+
+export interface WatchShelfWork {
+  uid: string;
+  title: string;
+  variant: string;
+  subcategory: string;
+  description: string;
+  coverBlobSha256: string | null;
+  updatedAt: number;
+  episodeCount: number;
+  subtitledCount: number;
+  resumeUnitUid: string | null;
+  units: WatchShelfUnit[];
+}
+
+export interface YtdlpStatus {
+  available: boolean;
+  version: string | null;
+  error: string | null;
+}
+
+export interface YoutubeInspectResult {
+  videoId: string;
+  title: string;
+  channel: string;
+  durationSeconds: number;
+  thumbnailUrl: string | null;
+  webpageUrl: string;
+  manualJaSubs: boolean;
+  autoJaSubs: boolean;
+  availableJaLangs: string[];
+}
+
+export interface YoutubeImportRequest {
+  url: string;
+  mode: "stream" | "download";
+  workUid?: string | null;
+  workTitle?: string | null;
+  subcategory?: string | null;
+}
+
+export interface YoutubeImportResult {
+  workUid: string;
+  unitUid: string;
+  title: string;
+  mode: string;
+  subtitleCount: number;
+  mediaAssetUri: string;
+  subtitleAssetUri: string | null;
+}
+
+export interface LocalVideoImportRequest {
+  videoPath: string;
+  subtitlePath?: string | null;
+  workUid?: string | null;
+  workTitle?: string | null;
+  numberLabel?: string | null;
+  unitTitle?: string | null;
+  subcategory?: string | null;
+}
+
+export interface ResolvedVideoStream {
+  unitUid: string;
+  streamUrl: string;
+  isExternal: boolean;
+}
+
 
 

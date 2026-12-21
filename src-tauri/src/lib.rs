@@ -17,6 +17,7 @@ pub mod remote_fetch;
 pub mod sync;
 pub mod telemetry;
 pub mod theme;
+pub mod video;
 pub mod web_api;
 
 use tauri::http::{header, Method, Request, Response, StatusCode};
@@ -687,6 +688,14 @@ pub fn run() {
             commands::test_dictionary_connection_cmd,
             commands::lookup_dictionary_terms_cmd,
             commands::mine_dictionary_entry_cmd,
+            commands::list_watch_shelf_cmd,
+            commands::get_unit_subtitles_cmd,
+            commands::attach_unit_subtitle_bytes_cmd,
+            commands::import_local_video_cmd,
+            commands::check_ytdlp_status_cmd,
+            commands::inspect_youtube_url_cmd,
+            commands::import_youtube_video_cmd,
+            commands::resolve_unit_video_stream_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kyaru");

@@ -698,5 +698,33 @@ export function createDesktopServices(): AppServices {
     mineDictionaryEntry(input) {
       return invoke("mine_dictionary_entry_cmd", { input });
     },
+    listWatchShelf() {
+      return invoke("list_watch_shelf_cmd");
+    },
+    getUnitSubtitles(unitUid) {
+      return invoke("get_unit_subtitles_cmd", { unitUid });
+    },
+    attachUnitSubtitleBytes(unitUid, fileName, bytes) {
+      return invoke("attach_unit_subtitle_bytes_cmd", {
+        unitUid,
+        fileName,
+        bytes,
+      });
+    },
+    importLocalVideo(req) {
+      return invoke("import_local_video_cmd", { req });
+    },
+    checkYtdlpStatus() {
+      return invoke("check_ytdlp_status_cmd");
+    },
+    inspectYoutubeUrl(url) {
+      return invoke("inspect_youtube_url_cmd", { url });
+    },
+    importYoutubeVideo(req) {
+      return invoke("import_youtube_video_cmd", { req });
+    },
+    resolveUnitVideoStream(unitUid) {
+      return invoke("resolve_unit_video_stream_cmd", { unitUid });
+    },
   };
 }

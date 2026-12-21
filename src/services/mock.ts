@@ -4,6 +4,8 @@ import {
   shiftIsoDate,
   todayIsoDate,
 } from "../dashboard/formatters";
+import { parseSubtitleText } from "../watch/subtitleParser";
+import { parseUnitReaderProgress } from "../reader/progress";
 import type {
   AnkiSyncConfig,
   AnkiSyncResult,
@@ -5831,8 +5833,304 @@ export function createMockServices(): AppServices {
         hasScreenshot: Boolean(input.screenshotDataUrl),
       };
     },
+    async listWatchShelf() {
+      const out: import("./types").WatchShelfWork[] = [];
+      for (const work of works.values()) {
+        if (work.status !== "Active" || work.category !== "Watching") continue;
+        const boundUnits = [...units.values()]
+          .filter(
+            (u) =>
+              u.workUid === work.uid &&
+              Boolean(u.mediaAssetUri && u.mediaAssetUri.trim().length > 0),
+          )
+          .sort((a, b) => a.sortIndex - b.sortIndex);
+        if (boundUnits.length === 0) continue;
+        const shelfUnits: import("./types").WatchShelfUnit[] = boundUnits.map((u) => {
+          const prog = parseUnitReaderProgress(u.readerProgressJson);
+          const pb = prog.playback;
+          const uri = u.mediaAssetUri ?? "";
+          const sourceKind: import("./types").MediaAssetSourceKind = uri.startsWith(
+            "managed://",
+          )
+            ? "managed"
+            : /^https?:\/\//i.test(uri)
+              ? "remote_stream"
+              : "local_path";
+          const isYoutubeStream =
+            sourceKind === "remote_stream" &&
+            /(youtube\.com|youtu\.be)/i.test(uri);
+          const mockTrack = mockSubtitlesByUnit.get(u.uid);
+          const hasSubtitles = Boolean(
+            pb?.subtitleAssetUri || (mockTrack && mockTrack.cues.length > 0),
+          );
+          return {
+            uid: u.uid,
+            workUid: work.uid,
+            numberLabel: u.numberLabel,
+            title: u.title,
+            sortIndex: u.sortIndex,
+            durationSeconds: pb?.durationSeconds || u.durationSeconds || 1440,
+            positionSeconds: pb?.positionSeconds || 0,
+            percentComplete: prog.percentComplete,
+            lastOpenedAt: prog.lastOpenedAt ?? null,
+            hasSubtitles,
+            subtitleFileName:
+              pb?.subtitleTrack ?? mockTrack?.fileName ?? null,
+            mediaAssetUri: u.mediaAssetUri,
+            sourceKind,
+            isYoutubeStream,
+          };
+        });
+        const resumeUnit =
+          [...shelfUnits].sort(
+            (a, b) =>
+              (b.lastOpenedAt ?? 0) - (a.lastOpenedAt ?? 0) ||
+              b.positionSeconds - a.positionSeconds,
+          )[0] ?? null;
+        out.push({
+          uid: work.uid,
+          title: work.title,
+          variant: work.variant,
+          subcategory: work.subcategory,
+          description: work.description,
+          coverBlobSha256: work.coverBlobSha256,
+          updatedAt: work.updatedAt,
+          episodeCount: shelfUnits.length,
+          subtitledCount: shelfUnits.filter((u) => u.hasSubtitles).length,
+          resumeUnitUid: resumeUnit?.uid ?? null,
+          units: shelfUnits,
+        });
+      }
+      return out;
+    },
+    async getUnitSubtitles(unitUid) {
+      const existing = mockSubtitlesByUnit.get(unitUid);
+      if (existing) return existing;
+      return {
+        unitUid,
+        subtitleAssetUri: "managed://mock-subtitles.ja.srt",
+        fileName: "episode.ja.srt",
+        format: "srt",
+        cues: DEFAULT_MOCK_VIDEO_CUES,
+      };
+    },
+    async attachUnitSubtitleBytes(unitUid, fileName, bytes) {
+      const rawText = new TextDecoder("utf-8").decode(new Uint8Array(bytes));
+      const ext = fileName.split(".").pop()?.toLowerCase() ?? "srt";
+      const cues = parseSubtitleText(rawText, ext);
+      const track: import("./types").VideoSubtitleTrack = {
+        unitUid,
+        subtitleAssetUri: `managed://mock-${Date.now()}.${ext}`,
+        fileName,
+        format: ext,
+        cues,
+      };
+      mockSubtitlesByUnit.set(unitUid, track);
+      const u = units.get(unitUid);
+      if (u) {
+        const prog = parseUnitReaderProgress(u.readerProgressJson);
+        prog.playback = {
+          positionSeconds: prog.playback?.positionSeconds ?? 0,
+          durationSeconds: prog.playback?.durationSeconds ?? u.durationSeconds ?? 1440,
+          playbackRate: prog.playback?.playbackRate ?? 1.0,
+          subtitleTrack: fileName,
+          subtitleAssetUri: track.subtitleAssetUri,
+        };
+        u.readerProgressJson = JSON.stringify(prog);
+      }
+      return track;
+    },
+    async importLocalVideo(req) {
+      const fileName = req.videoPath.split(/[/\\]/).pop() ?? "episode.mp4";
+      const stem = fileName.replace(/\.[^.]+$/, "");
+      const title = req.workTitle?.trim() || stem;
+      let workUid = req.workUid ?? "";
+      if (!workUid || !works.has(workUid)) {
+        const created = await this.createWork({
+          title,
+          variant: "",
+          category: "Watching",
+          subcategory: req.subcategory || "Anime",
+          status: "Active",
+          trackingStatus: "Ongoing",
+          language: "ja",
+          description: "",
+          characterCountTarget: 0,
+          unitCountTarget: 0,
+          extraData: {},
+          tagUids: [],
+        });
+        workUid = created.work.uid;
+      }
+      const existingCount = [...units.values()].filter(
+        (u) => u.workUid === workUid,
+      ).length;
+      const unit = await this.upsertUnit({
+        workUid,
+        unitKind: "episode",
+        sortIndex: existingCount,
+        numberLabel: req.numberLabel || `Ep. ${existingCount + 1}`,
+        title: req.unitTitle || stem,
+        characterCount: 0,
+        pageCount: 0,
+        durationSeconds: 1440,
+        trackingStatus: "Ongoing",
+      });
+      await this.bindUnitLocalMedia(unit.uid, req.videoPath);
+      mockSubtitlesByUnit.set(unit.uid, {
+        unitUid: unit.uid,
+        subtitleAssetUri: "managed://mock-local.ja.srt",
+        fileName: `${stem}.ja.srt`,
+        format: "srt",
+        cues: DEFAULT_MOCK_VIDEO_CUES,
+      });
+      return {
+        workUid,
+        unitUid: unit.uid,
+        title: unit.title,
+        mode: "local",
+        subtitleCount: DEFAULT_MOCK_VIDEO_CUES.length,
+        mediaAssetUri: req.videoPath,
+        subtitleAssetUri: "managed://mock-local.ja.srt",
+      };
+    },
+    async checkYtdlpStatus() {
+      return {
+        available: true,
+        version: "2026.12.01 (mock)",
+        error: null,
+      };
+    },
+    async inspectYoutubeUrl(url) {
+      const trimmed = url.trim();
+      if (!/^https?:\/\//i.test(trimmed)) {
+        throw new Error("Video URL must use http:// or https://");
+      }
+      const idMatch = trimmed.match(/(?:v=|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+      const videoId = idMatch?.[1] ?? "kyaruDemo01";
+      return {
+        videoId,
+        title: "【日本語】フリーレンの名シーンで学ぶ日常表現",
+        channel: "Kyaru Immersion Channel",
+        durationSeconds: 742,
+        thumbnailUrl: null,
+        webpageUrl: trimmed,
+        manualJaSubs: true,
+        autoJaSubs: true,
+        availableJaLangs: ["ja (manual)", "ja (auto)"],
+      };
+    },
+    async importYoutubeVideo(req) {
+      const info = await this.inspectYoutubeUrl(req.url);
+      let workUid = req.workUid ?? "";
+      if (!workUid || !works.has(workUid)) {
+        const created = await this.createWork({
+          title: req.workTitle?.trim() || info.channel,
+          variant: "",
+          category: "Watching",
+          subcategory: req.subcategory || "YouTube",
+          status: "Active",
+          trackingStatus: "Ongoing",
+          language: "ja",
+          description: "",
+          characterCountTarget: 0,
+          unitCountTarget: 0,
+          extraData: {},
+          tagUids: [],
+        });
+        workUid = created.work.uid;
+      }
+      const existingCount = [...units.values()].filter(
+        (u) => u.workUid === workUid,
+      ).length;
+      const unit = await this.upsertUnit({
+        workUid,
+        unitKind: "episode",
+        sortIndex: existingCount,
+        numberLabel: `#${existingCount + 1}`,
+        title: info.title,
+        characterCount: 0,
+        pageCount: 0,
+        durationSeconds: Math.round(info.durationSeconds),
+        trackingStatus: "Ongoing",
+      });
+      const mediaAssetUri =
+        req.mode === "download"
+          ? `managed://mock-yt-${info.videoId}.mp4`
+          : info.webpageUrl;
+      const u = units.get(unit.uid);
+      if (u) {
+        u.mediaAssetUri = mediaAssetUri;
+        const prog = parseUnitReaderProgress(u.readerProgressJson);
+        prog.activeSurface = "video";
+        prog.playback = {
+          positionSeconds: 0,
+          durationSeconds: info.durationSeconds,
+          playbackRate: 1.0,
+          subtitleTrack: `${info.videoId}.ja.vtt`,
+          subtitleAssetUri: `managed://mock-yt-${info.videoId}.vtt`,
+        };
+        u.readerProgressJson = JSON.stringify(prog);
+      }
+      mockSubtitlesByUnit.set(unit.uid, {
+        unitUid: unit.uid,
+        subtitleAssetUri: `managed://mock-yt-${info.videoId}.vtt`,
+        fileName: `${info.videoId}.ja.vtt`,
+        format: "vtt",
+        cues: DEFAULT_MOCK_VIDEO_CUES,
+      });
+      return {
+        workUid,
+        unitUid: unit.uid,
+        title: info.title,
+        mode: req.mode,
+        subtitleCount: DEFAULT_MOCK_VIDEO_CUES.length,
+        mediaAssetUri,
+        subtitleAssetUri: `managed://mock-yt-${info.videoId}.vtt`,
+      };
+    },
+    async resolveUnitVideoStream(unitUid) {
+      const u = units.get(unitUid);
+      return {
+        unitUid,
+        streamUrl: u?.mediaAssetUri || "",
+        isExternal: Boolean(u?.mediaAssetUri?.startsWith("http")),
+      };
+    },
   };
 }
+
+const DEFAULT_MOCK_VIDEO_CUES: import("./types").SubtitleCue[] = [
+  {
+    index: 0,
+    startSeconds: 0,
+    endSeconds: 5,
+    text: "十年という歳月は、人間にとってあまりにも長い。",
+  },
+  {
+    index: 1,
+    startSeconds: 5,
+    endSeconds: 10,
+    text: "それでも、この冒険は確かに価値があった。",
+  },
+  {
+    index: 2,
+    startSeconds: 10,
+    endSeconds: 16,
+    text: "手加減なしで稽古をつけるから、覚悟しておけ。",
+  },
+  {
+    index: 3,
+    startSeconds: 16,
+    endSeconds: 22,
+    text: "夏の森に響く蝉時雨が、少しだけ懐かしかった。",
+  },
+];
+
+const mockSubtitlesByUnit = new Map<
+  string,
+  import("./types").VideoSubtitleTrack
+>();
 
 let mockDictionaryConfig: import("./types").DictionaryConfig = {
   enabled: true,

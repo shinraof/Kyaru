@@ -29,6 +29,7 @@ import type {
 } from "../services/types";
 import { HoshiEpubReader } from "./epub/HoshiEpubReader";
 import { MangaReader } from "./manga/MangaReader";
+import { VideoPlayer } from "../watch/VideoPlayer";
 import { MediaAssetBindModal } from "./MediaAssetBindModal";
 import {
   computePercentComplete,
@@ -623,6 +624,42 @@ export function ReaderShell({
             }}
           />
         )}
+      </div>
+    );
+  }
+
+  if (!loading && detail && unit && surface === "video" && unit.mediaAssetUri) {
+    return (
+      <div className="relative h-full w-full overflow-hidden">
+        <VideoPlayer
+          services={services}
+          workUid={workUid}
+          workTitle={detail.work.title}
+          workCategory={detail.work.category}
+          workSubcategory={detail.work.subcategory}
+          unit={unit}
+          initialPlayback={progress.playback}
+          prevUnit={prevUnit}
+          nextUnit={nextUnit}
+          onSelectUnit={(nextUid) => {
+            void flushProgress(unitUid, { autoSetOngoing: true });
+            onSelectUnit(nextUid);
+          }}
+          onSavePlayback={(playback, pctValue) =>
+            scheduleProgressUpdate(
+              (prev) => ({
+                ...prev,
+                activeSurface: "video",
+                playback,
+              }),
+              pctValue,
+            )
+          }
+          onLiveStats={setLiveStats}
+          onClose={() => {
+            void flushProgress(unitUid, { autoSetOngoing: true }).finally(onClose);
+          }}
+        />
       </div>
     );
   }

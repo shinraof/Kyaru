@@ -163,6 +163,8 @@ pub struct MediaPlaybackProgress {
     pub audio_track: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_offset_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_asset_uri: Option<String>,
 }
 
 /// Canonical envelope serialized into `units.reader_progress_json`.
@@ -534,6 +536,16 @@ pub fn referenced_managed_asset_uris(conn: &Connection) -> Result<HashSet<String
                 out.insert(trimmed.to_string());
             }
         }
+        if let Some(uri) = progress
+            .playback
+            .as_ref()
+            .and_then(|p| p.subtitle_asset_uri.as_deref())
+        {
+            let trimmed = uri.trim();
+            if trimmed.starts_with(MANAGED_URI_PREFIX) {
+                out.insert(trimmed.to_string());
+            }
+        }
     }
     Ok(out)
 }
@@ -660,13 +672,25 @@ pub fn sanitize_unit_for_lan(unit: &mut Unit) {
             *uri = redact_local_path(uri);
         }
     }
-    if unit.reader_progress_json.contains("mokuroAssetUri") {
+    if unit.reader_progress_json.contains("mokuroAssetUri")
+        || unit.reader_progress_json.contains("subtitleAssetUri")
+    {
         let mut progress = parse_unit_progress(&unit.reader_progress_json);
         let mut changed = false;
         if let Some(uri) = progress
             .manga
             .as_mut()
             .and_then(|m| m.mokuro_asset_uri.as_mut())
+        {
+            if is_local_filesystem_uri(uri) {
+                *uri = redact_local_path(uri);
+                changed = true;
+            }
+        }
+        if let Some(uri) = progress
+            .playback
+            .as_mut()
+            .and_then(|p| p.subtitle_asset_uri.as_mut())
         {
             if is_local_filesystem_uri(uri) {
                 *uri = redact_local_path(uri);
@@ -1732,6 +1756,10 @@ fn validate_unit_reader_progress(
         playback.position_seconds = playback.position_seconds.max(0.0);
         playback.duration_seconds = playback.duration_seconds.max(0.0);
         playback.playback_rate = playback.playback_rate.clamp(0.25, 4.0);
+        // Security invariant: only dedicated subtitle attach/import endpoints may modify subtitleAssetUri.
+        playback.subtitle_asset_uri = existing
+            .and_then(|e| e.playback.as_ref())
+            .and_then(|p| p.subtitle_asset_uri.clone());
     }
 
     if progress.percent_complete <= 0.0 {

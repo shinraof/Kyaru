@@ -523,6 +523,31 @@ pub fn build_router_with_services(
             .route(
                 "/api/v1/dictionary/mine",
                 post(mine_dictionary_entry_handler),
+            )
+            .route("/api/v1/watch/shelf", get(list_watch_shelf_handler))
+            .route(
+                "/api/v1/units/{uid}/subtitles",
+                get(get_unit_subtitles_handler).post(attach_unit_subtitle_handler),
+            )
+            .route(
+                "/api/v1/units/{uid}/video-stream",
+                get(resolve_unit_video_stream_handler),
+            )
+            .route(
+                "/api/v1/video/import/local",
+                post(import_local_video_handler),
+            )
+            .route(
+                "/api/v1/video/ytdlp/status",
+                get(check_ytdlp_status_handler),
+            )
+            .route(
+                "/api/v1/video/youtube/inspect",
+                post(inspect_youtube_url_handler),
+            )
+            .route(
+                "/api/v1/video/youtube/import",
+                post(import_youtube_video_handler),
             );
     }
 
@@ -2949,6 +2974,143 @@ async fn mine_dictionary_entry_handler(
     Json(input): Json<crate::dictionary::DictionaryMineInput>,
 ) -> Result<Json<crate::dictionary::DictionaryMineResult>, ApiError> {
     let res = crate::dictionary::mine_dictionary_entry(&state.db, &state.telemetry, input).await?;
+    Ok(Json(res))
+}
+
+async fn list_watch_shelf_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::video::WatchShelfWork>>, ApiError> {
+    let redact_lan = state.allow_lan;
+    let items = state
+        .db
+        .read(move |conn| crate::video::list_watch_shelf(conn, redact_lan))
+        .await?;
+    Ok(Json(items))
+}
+
+async fn get_unit_subtitles_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<Json<crate::video::VideoSubtitleTrack>, ApiError> {
+    let store = state.media_assets.clone();
+    let redact_lan = state.allow_lan;
+    let track = state
+        .db
+        .read(move |conn| crate::video::get_unit_subtitles(conn, &store, &uid, redact_lan))
+        .await?;
+    Ok(Json(track))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachSubtitlePayload {
+    file_name: String,
+    bytes: Vec<u8>,
+}
+
+async fn attach_unit_subtitle_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Json(payload): Json<AttachSubtitlePayload>,
+) -> Result<Json<crate::video::VideoSubtitleTrack>, ApiError> {
+    let store = state.media_assets.clone();
+    let device_id = state.db.device_id().to_string();
+    let track = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            crate::video::attach_unit_subtitle_bytes(
+                conn,
+                &store,
+                &device_id,
+                &uid,
+                &payload.file_name,
+                &payload.bytes,
+            )
+        })
+        .await?;
+    Ok(Json(track))
+}
+
+async fn resolve_unit_video_stream_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+) -> Result<Json<crate::video::ResolvedVideoStream>, ApiError> {
+    let unit = state
+        .db
+        .read({
+            let u = uid.clone();
+            move |conn| crate::db::library::get_unit_by_uid(conn, &u)
+        })
+        .await?;
+    let uri = unit.media_asset_uri.unwrap_or_default();
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError(DbError::Validation(
+            "Unit has no bound video asset".into(),
+        )));
+    }
+    if crate::video::is_youtube_url(trimmed) {
+        let resolved = crate::video::resolve_youtube_stream_url(trimmed).await?;
+        return Ok(Json(crate::video::ResolvedVideoStream {
+            unit_uid: uid,
+            stream_url: resolved,
+            is_external: true,
+        }));
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(Json(crate::video::ResolvedVideoStream {
+            unit_uid: uid,
+            stream_url: trimmed.to_string(),
+            is_external: true,
+        }));
+    }
+    Ok(Json(crate::video::ResolvedVideoStream {
+        unit_uid: uid.clone(),
+        stream_url: format!("/api/v1/units/{uid}/media"),
+        is_external: false,
+    }))
+}
+
+async fn import_local_video_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::video::LocalVideoImportRequest>,
+) -> Result<Response, ApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local filesystem video import is disabled when allow_lan = true"
+                    .to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let res = crate::video::import_local_video(&state.db, &state.media_assets, req).await?;
+    Ok(Json(res).into_response())
+}
+
+async fn check_ytdlp_status_handler() -> Json<crate::video::YtdlpStatus> {
+    Json(crate::video::check_ytdlp_status().await)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YoutubeInspectPayload {
+    url: String,
+}
+
+async fn inspect_youtube_url_handler(
+    Json(payload): Json<YoutubeInspectPayload>,
+) -> Result<Json<crate::video::YoutubeInspectResult>, ApiError> {
+    let res = crate::video::inspect_youtube_url(&payload.url).await?;
+    Ok(Json(res))
+}
+
+async fn import_youtube_video_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::video::YoutubeImportRequest>,
+) -> Result<Json<crate::video::YoutubeImportResult>, ApiError> {
+    let res = crate::video::import_youtube_video(&state.db, &state.media_assets, req).await?;
     Ok(Json(res))
 }
 

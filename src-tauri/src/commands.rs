@@ -1585,5 +1585,114 @@ pub async fn mine_dictionary_entry_cmd(
     crate::dictionary::mine_dictionary_entry(db.inner(), telemetry.inner(), input).await
 }
 
+#[tauri::command]
+pub async fn list_watch_shelf_cmd(
+    db: State<'_, DbHandle>,
+) -> Result<Vec<crate::video::WatchShelfWork>, DbError> {
+    db.read(|conn| crate::video::list_watch_shelf(conn, false)).await
+}
+
+#[tauri::command]
+pub async fn get_unit_subtitles_cmd(
+    db: State<'_, DbHandle>,
+    media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    unit_uid: String,
+) -> Result<crate::video::VideoSubtitleTrack, DbError> {
+    let store = media_store.inner().clone();
+    db.read(move |conn| crate::video::get_unit_subtitles(conn, &store, &unit_uid, false))
+        .await
+}
+
+#[tauri::command]
+pub async fn attach_unit_subtitle_bytes_cmd(
+    db: State<'_, DbHandle>,
+    media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    unit_uid: String,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<crate::video::VideoSubtitleTrack, DbError> {
+    let store = media_store.inner().clone();
+    let device_id = db.device_id().to_string();
+    db.write(DbPriority::High, move |conn| {
+        crate::video::attach_unit_subtitle_bytes(
+            conn,
+            &store,
+            &device_id,
+            &unit_uid,
+            &file_name,
+            &bytes,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn import_local_video_cmd(
+    db: State<'_, DbHandle>,
+    media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    req: crate::video::LocalVideoImportRequest,
+) -> Result<crate::video::YoutubeImportResult, DbError> {
+    crate::video::import_local_video(db.inner(), media_store.inner(), req).await
+}
+
+#[tauri::command]
+pub async fn check_ytdlp_status_cmd() -> crate::video::YtdlpStatus {
+    crate::video::check_ytdlp_status().await
+}
+
+#[tauri::command]
+pub async fn inspect_youtube_url_cmd(
+    url: String,
+) -> Result<crate::video::YoutubeInspectResult, DbError> {
+    crate::video::inspect_youtube_url(&url).await
+}
+
+#[tauri::command]
+pub async fn import_youtube_video_cmd(
+    db: State<'_, DbHandle>,
+    media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    req: crate::video::YoutubeImportRequest,
+) -> Result<crate::video::YoutubeImportResult, DbError> {
+    crate::video::import_youtube_video(db.inner(), media_store.inner(), req).await
+}
+
+#[tauri::command]
+pub async fn resolve_unit_video_stream_cmd(
+    db: State<'_, DbHandle>,
+    unit_uid: String,
+) -> Result<crate::video::ResolvedVideoStream, DbError> {
+    let unit = db
+        .read({
+            let uid = unit_uid.clone();
+            move |conn| crate::db::library::get_unit_by_uid(conn, &uid)
+        })
+        .await?;
+    let uri = unit.media_asset_uri.unwrap_or_default();
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::Validation("Unit has no bound video asset".into()));
+    }
+    if crate::video::is_youtube_url(trimmed) {
+        let resolved = crate::video::resolve_youtube_stream_url(trimmed).await?;
+        return Ok(crate::video::ResolvedVideoStream {
+            unit_uid,
+            stream_url: resolved,
+            is_external: true,
+        });
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(crate::video::ResolvedVideoStream {
+            unit_uid,
+            stream_url: trimmed.to_string(),
+            is_external: true,
+        });
+    }
+    Ok(crate::video::ResolvedVideoStream {
+        unit_uid: unit_uid.clone(),
+        stream_url: format!("kyaru-media://localhost/unit/{unit_uid}"),
+        is_external: false,
+    })
+}
+
 
 

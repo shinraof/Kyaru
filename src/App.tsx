@@ -3,6 +3,7 @@ import {
   BarChart3,
   BookOpen,
   Moon,
+  Play,
   Radio,
   Settings,
   Sun,
@@ -17,8 +18,9 @@ import type { AppServices, LiveStatsSnapshot } from "./services/types";
 import { ReaderShell } from "./reader/ReaderShell";
 import { TelemetrySettingsModal } from "./settings/TelemetrySettingsModal";
 import { ThemeProvider, useTheme } from "./theme/ThemeContext";
+import { WatchView } from "./watch/WatchView";
 
-type AppTab = "collection" | "dashboard";
+type AppTab = "collection" | "watch" | "dashboard";
 
 const TABS: Array<{
   id: AppTab;
@@ -28,6 +30,7 @@ const TABS: Array<{
   icon: typeof BookOpen;
 }> = [
   { id: "collection", label: "Bookshelf", shortLabel: "Library", windowLabel: "Bookshelf", icon: BookOpen },
+  { id: "watch", label: "Watch", shortLabel: "Watch", windowLabel: "Watch", icon: Play },
   { id: "dashboard", label: "Stats", shortLabel: "Stats", windowLabel: "Stats", icon: BarChart3 },
 ];
 
@@ -52,6 +55,7 @@ function AppShell({ services }: { services: AppServices }) {
   const [activeReaderTarget, setActiveReaderTarget] = useState<{
     workUid: string;
     unitUid: string;
+    returnTab: "collection" | "watch";
   } | null>(null);
 
   const handleWindowTitle = useCallback(
@@ -127,13 +131,15 @@ function AppShell({ services }: { services: AppServices }) {
             setActiveReaderTarget({
               workUid: activeReaderTarget.workUid,
               unitUid: nextUnitUid,
+              returnTab: activeReaderTarget.returnTab,
             })
           }
           onClose={() => {
+            const backTab = activeReaderTarget.returnTab;
             setActiveReaderTarget(null);
-            setActiveTab("collection");
+            setActiveTab(backTab);
             setRefreshNonce((n) => n + 1);
-            handleWindowTitle("Bookshelf");
+            handleWindowTitle(backTab === "watch" ? "Watch" : "Bookshelf");
           }}
         />
       </div>
@@ -246,7 +252,18 @@ function AppShell({ services }: { services: AppServices }) {
               refreshNonce={refreshNonce}
               onTitleChange={handleWindowTitle}
               onOpenReader={(workUid, unitUid) =>
-                setActiveReaderTarget({ workUid, unitUid })
+                setActiveReaderTarget({ workUid, unitUid, returnTab: "collection" })
+              }
+              onShelfMutated={() => setRefreshNonce((n) => n + 1)}
+            />
+          )}
+          {activeTab === "watch" && (
+            <WatchView
+              services={services}
+              refreshNonce={refreshNonce}
+              onTitleChange={handleWindowTitle}
+              onOpenPlayer={(workUid, unitUid) =>
+                setActiveReaderTarget({ workUid, unitUid, returnTab: "watch" })
               }
               onShelfMutated={() => setRefreshNonce((n) => n + 1)}
             />

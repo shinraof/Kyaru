@@ -1,0 +1,501 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  Film,
+  FolderSync,
+  Loader2,
+  Play,
+  Plus,
+  Search,
+  Subtitles,
+  Tv,
+  Youtube,
+} from "lucide-react";
+import { CoverImage } from "../library/CoverImage";
+import { formatTimestampSeconds } from "../reader/progress";
+import type {
+  AppServices,
+  WatchShelfUnit,
+  WatchShelfWork,
+  YoutubeImportResult,
+} from "../services/types";
+import { VideoImportModal } from "./VideoImportModal";
+
+export interface WatchViewProps {
+  services: AppServices;
+  refreshNonce?: number;
+  onTitleChange?: (label: string) => void;
+  onOpenPlayer: (workUid: string, unitUid: string) => void;
+  onShelfMutated?: () => void;
+}
+
+export function WatchView({
+  services,
+  refreshNonce = 0,
+  onTitleChange,
+  onOpenPlayer,
+  onShelfMutated,
+}: WatchViewProps) {
+  const [shows, setShows] = useState<WatchShelfWork[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [selectedWorkUid, setSelectedWorkUid] = useState<string | null>(null);
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [relinking, setRelinking] = useState(false);
+  const [attachingUnitUid, setAttachingUnitUid] = useState<string | null>(null);
+  const subInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingSubUnitRef = useRef<string | null>(null);
+
+  const loadShelf = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const items = await services.listWatchShelf();
+      setShows(items);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [services]);
+
+  useEffect(() => {
+    void loadShelf();
+  }, [loadShelf, refreshNonce]);
+
+  const selectedShow = useMemo(
+    () => shows.find((s) => s.uid === selectedWorkUid) ?? null,
+    [shows, selectedWorkUid],
+  );
+
+  useEffect(() => {
+    if (selectedShow) {
+      onTitleChange?.(selectedShow.title);
+    } else {
+      onTitleChange?.("Watch");
+    }
+  }, [selectedShow, onTitleChange]);
+
+  const filteredShows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return shows;
+    return shows.filter(
+      (s) =>
+        s.title.toLowerCase().includes(q) ||
+        s.subcategory.toLowerCase().includes(q),
+    );
+  }, [shows, search]);
+
+  const continueWatching = useMemo(() => {
+    const items: Array<{ show: WatchShelfWork; unit: WatchShelfUnit }> = [];
+    for (const show of shows) {
+      for (const unit of show.units) {
+        if (unit.positionSeconds > 0 || unit.lastOpenedAt) {
+          items.push({ show, unit });
+        }
+      }
+    }
+    return items
+      .sort(
+        (a, b) =>
+          (b.unit.lastOpenedAt ?? 0) - (a.unit.lastOpenedAt ?? 0) ||
+          b.unit.positionSeconds - a.unit.positionSeconds,
+      )
+      .slice(0, 6);
+  }, [shows]);
+
+  const handleImported = (
+    result: YoutubeImportResult,
+    openImmediately: boolean,
+  ) => {
+    setShowImportModal(false);
+    setToast(
+      `Imported "${result.title}" (${result.subtitleCount} subtitle cue${result.subtitleCount === 1 ? "" : "s"}).`,
+    );
+    onShelfMutated?.();
+    void loadShelf();
+    if (openImmediately) {
+      onOpenPlayer(result.workUid, result.unitUid);
+    }
+  };
+
+  const handleRelinkShowFolder = async (workUid: string) => {
+    const folder = window.prompt(
+      "Enter folder path containing episode video files to relink:",
+    );
+    if (!folder?.trim()) return;
+    setRelinking(true);
+    setError(null);
+    try {
+      const report = await services.relinkWorkMediaFolder(
+        workUid,
+        folder.trim(),
+      );
+      setToast(
+        `Relinked ${report.matchedCount} episode${report.matchedCount === 1 ? "" : "s"} (${report.skippedCount} skipped).`,
+      );
+      onShelfMutated?.();
+      void loadShelf();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRelinking(false);
+    }
+  };
+
+  const handleSubtitleFileSelected = async (
+    file: File | null,
+    unitUid: string | null,
+  ) => {
+    if (!file || !unitUid) return;
+    setAttachingUnitUid(unitUid);
+    setError(null);
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const track = await services.attachUnitSubtitleBytes(
+        unitUid,
+        file.name,
+        Array.from(buf),
+      );
+      setToast(
+        `Paired "${track.fileName ?? file.name}" (${track.cues.length} cues).`,
+      );
+      onShelfMutated?.();
+      void loadShelf();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAttachingUnitUid(null);
+      pendingSubUnitRef.current = null;
+    }
+  };
+
+  return (
+    <div className="mx-auto w-full max-w-7xl space-y-6 px-5 py-6 sm:px-8">
+      {/* Hidden subtitle file picker for per-episode Attach Subtitles */}
+      <input
+        ref={subInputRef}
+        type="file"
+        accept=".srt,.vtt,.ass,.ssa"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0] ?? null;
+          e.target.value = "";
+          void handleSubtitleFileSelected(f, pendingSubUnitRef.current);
+        }}
+      />
+
+      {/* Header */}
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {selectedShow && (
+            <button
+              type="button"
+              onClick={() => setSelectedWorkUid(null)}
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3 py-1.5 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              All Shows
+            </button>
+          )}
+          <div className="min-w-0">
+            <h1 className="truncate text-2xl font-bold tracking-tight text-[var(--m3-on-surface)]">
+              {selectedShow ? selectedShow.title : "Watch"}
+            </h1>
+            {selectedShow && (
+              <p className="text-xs text-[var(--m3-on-surface-variant)]">
+                {selectedShow.subcategory || "Anime"} · {selectedShow.episodeCount}{" "}
+                episode{selectedShow.episodeCount === 1 ? "" : "s"}
+              </p>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {!selectedShow && (
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--m3-on-surface-variant)]" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter shows..."
+                className="w-44 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] py-1.5 pr-3 pl-8 text-xs text-[var(--m3-on-surface)] sm:w-56"
+              />
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowImportModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-2 text-xs font-semibold text-[var(--m3-on-primary)] shadow-sm transition hover:opacity-95 cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Import Video
+          </button>
+
+          {selectedShow && (
+            <button
+              type="button"
+              disabled={relinking}
+              onClick={() => void handleRelinkShowFolder(selectedShow.uid)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 py-2 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
+            >
+              {relinking ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FolderSync className="h-3.5 w-3.5" />
+              )}
+              Relink Folder
+            </button>
+          )}
+        </div>
+      </header>
+
+      {error && (
+        <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+          {error}
+        </div>
+      )}
+
+      {toast && (
+        <div className="flex items-center justify-between rounded-2xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300">
+          <span>{toast}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="text-[11px] underline cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {loading ? (
+        <div className="flex items-center justify-center gap-2 py-16 text-xs text-[var(--m3-on-surface-variant)]">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          Loading Watch shelf...
+        </div>
+      ) : selectedShow ? (
+        /* Series -> Episodes Drilldown */
+        <section className="space-y-2.5">
+          {selectedShow.units.map((unit) => {
+            const pct =
+              unit.durationSeconds > 0
+                ? Math.min(
+                    100,
+                    Math.round((unit.positionSeconds / unit.durationSeconds) * 100),
+                  )
+                : Math.round(unit.percentComplete);
+            return (
+              <div
+                key={unit.uid}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-4 transition hover:bg-[var(--m3-surface-high)]/60"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-full bg-[var(--m3-surface-high)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--m3-on-surface)]">
+                      {unit.numberLabel || "Ep."}
+                    </span>
+                    <span className="truncate text-sm font-semibold text-[var(--m3-on-surface)]">
+                      {unit.title}
+                    </span>
+                    {unit.isYoutubeStream && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-300">
+                        <Youtube className="h-3 w-3" />
+                        YouTube Stream
+                      </span>
+                    )}
+                    {unit.hasSubtitles ? (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        <Subtitles className="h-3 w-3" />
+                        {unit.subtitleFileName || "Subtitles paired"}
+                      </span>
+                    ) : (
+                      <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[10px] text-[var(--m3-on-surface-variant)]">
+                        No subtitles paired
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3 text-[11px] font-mono text-[var(--m3-on-surface-variant)]">
+                    <span>
+                      {unit.positionSeconds > 0
+                        ? `Resume at ${formatTimestampSeconds(unit.positionSeconds)} (${pct}%)`
+                        : "Not started"}
+                    </span>
+                    {unit.durationSeconds > 0 && (
+                      <span>· {formatTimestampSeconds(unit.durationSeconds)}</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={attachingUnitUid === unit.uid}
+                    onClick={() => {
+                      pendingSubUnitRef.current = unit.uid;
+                      subInputRef.current?.click();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1.5 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
+                  >
+                    {attachingUnitUid === unit.uid ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Subtitles className="h-3.5 w-3.5" />
+                    )}
+                    {unit.hasSubtitles ? "Replace Subtitles" : "Attach Subtitles"}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onOpenPlayer(selectedShow.uid, unit.uid)}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] cursor-pointer"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    {unit.positionSeconds > 0 ? "Resume" : "Watch"}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </section>
+      ) : shows.length === 0 ? (
+        /* Empty Watch Shelf */
+        <div className="flex flex-col items-center justify-center rounded-3xl border border-dashed border-[var(--border-subtle)] bg-[var(--m3-surface-low)]/60 px-6 py-16 text-center">
+          <Tv className="mb-3 h-10 w-10 text-[var(--m3-primary)] opacity-80" />
+          <h2 className="text-base font-bold text-[var(--m3-on-surface)]">
+            No videos bound yet
+          </h2>
+          <p className="mt-1 max-w-md text-xs text-[var(--m3-on-surface-variant)]">
+            Import a YouTube URL with Japanese subtitles via yt-dlp (Stream or
+            Download) or bind local episode videos to start watching with
+            interactive subtitles.
+          </p>
+          <button
+            type="button"
+            onClick={() => setShowImportModal(true)}
+            className="mt-5 inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-5 py-2.5 text-xs font-semibold text-[var(--m3-on-primary)] cursor-pointer"
+          >
+            <Plus className="h-4 w-4" />
+            Import Video
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-7">
+          {/* Continue Watching Strip */}
+          {continueWatching.length > 0 && (
+            <section className="space-y-3">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--m3-on-surface-variant)]">
+                Continue Watching
+              </h2>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {continueWatching.map(({ show, unit }) => {
+                  const pct =
+                    unit.durationSeconds > 0
+                      ? Math.min(
+                          100,
+                          Math.round(
+                            (unit.positionSeconds / unit.durationSeconds) * 100,
+                          ),
+                        )
+                      : Math.round(unit.percentComplete);
+                  return (
+                    <button
+                      key={unit.uid}
+                      type="button"
+                      onClick={() => onOpenPlayer(show.uid, unit.uid)}
+                      className="flex flex-col gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3.5 text-left transition hover:border-[var(--m3-primary)] hover:bg-[var(--m3-surface-high)]/60 cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 font-semibold text-[var(--m3-on-surface)]">
+                          {unit.numberLabel || "Ep."}
+                        </span>
+                        <span className="font-mono text-[var(--m3-on-surface-variant)]">
+                          {formatTimestampSeconds(unit.positionSeconds)}
+                          {unit.durationSeconds > 0
+                            ? ` / ${formatTimestampSeconds(unit.durationSeconds)}`
+                            : ""}
+                        </span>
+                      </div>
+                      <div className="truncate text-sm font-semibold text-[var(--m3-on-surface)]">
+                        {show.title}
+                      </div>
+                      <div className="truncate text-xs text-[var(--m3-on-surface-variant)]">
+                        {unit.title}
+                      </div>
+                      <div className="h-1.5 overflow-hidden rounded-full bg-[var(--m3-surface-highest)]">
+                        <div
+                          className="h-full bg-[var(--m3-primary)]"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Bound Shows Grid */}
+          <section className="space-y-3">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--m3-on-surface-variant)]">
+              Shows
+            </h2>
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+              {filteredShows.map((show) => (
+                <button
+                  key={show.uid}
+                  type="button"
+                  onClick={() => setSelectedWorkUid(show.uid)}
+                  className="group flex flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] text-left transition hover:border-[var(--m3-primary)] hover:shadow-md cursor-pointer"
+                >
+                  <div className="relative aspect-[16/10] w-full overflow-hidden bg-[var(--m3-surface-high)]">
+                    {show.coverBlobSha256 ? (
+                      <CoverImage
+                        services={services}
+                        sha256={show.coverBlobSha256}
+                        title={show.title}
+                        className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-[var(--m3-on-surface-variant)]/40">
+                        <Film className="h-10 w-10" />
+                      </div>
+                    )}
+                    <span className="absolute top-2 left-2 rounded-full bg-black/65 px-2.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-sm">
+                      {show.subcategory || "Anime"}
+                    </span>
+                    <span className="absolute right-2 bottom-2 rounded-full bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
+                      {show.episodeCount} ep{show.episodeCount === 1 ? "" : "s"}
+                    </span>
+                  </div>
+                  <div className="space-y-1 p-3">
+                    <div className="truncate text-sm font-semibold text-[var(--m3-on-surface)]">
+                      {show.title}
+                    </div>
+                    <div className="text-[11px] text-[var(--m3-on-surface-variant)]">
+                      {show.subtitledCount}/{show.episodeCount} subtitles paired
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {showImportModal && (
+        <VideoImportModal
+          services={services}
+          existingShows={shows}
+          defaultWorkUid={selectedWorkUid}
+          onClose={() => setShowImportModal(false)}
+          onImported={handleImported}
+        />
+      )}
+    </div>
+  );
+}
