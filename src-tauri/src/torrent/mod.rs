@@ -1192,7 +1192,34 @@ impl TorrentController {
             .map_err(DbError::Io)?;
         Ok(buf)
     }
+
+    /// Opens a persistent `librqbit` file stream for `mpv_stream_cb`, unpausing
+    /// the torrent if needed and returning `(stream, total_size_bytes)`.
+    pub async fn open_file_stream(
+        &self,
+        info_hash: &str,
+        file_index: usize,
+    ) -> Result<(Box<dyn AsyncReadSeek>, u64), DbError> {
+        let session = self.ensure_session().await?;
+        let handle = Self::find_handle(&session, info_hash)
+            .ok_or_else(|| DbError::NotFound("Torrent is not active".into()))?;
+        if handle.is_paused() {
+            let _ = session.unpause(&handle).await;
+            let _ = self.set_user_paused(info_hash, false);
+            self.broadcast().await;
+        }
+        let size = handle
+            .with_metadata(|m| m.file_infos.get(file_index).map(|fi| fi.len))
+            .map_err(engine_err)?
+            .ok_or_else(|| DbError::NotFound("Torrent file index out of range".into()))?;
+        let stream = handle.stream(file_index).await.map_err(engine_err)?;
+        Ok((Box::new(stream), size))
+    }
 }
+
+/// Type-erased seekable async stream used by `mpv_stream_cb`.
+pub trait AsyncReadSeek: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin + Send + 'static {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin + Send + 'static> AsyncReadSeek for T {}
 
 fn uri_matches_deleted_path(uri: &str, abs: &str, canonical_abs: Option<&str>) -> bool {
     uri == abs || canonical_abs.is_some_and(|c| c == uri)

@@ -6407,6 +6407,72 @@ export function createMockServices(): AppServices {
         mockTorrentListeners.delete(cb);
       };
     },
+    async getVideoBackendCapabilities() {
+      return {
+        activeBackend: "html5",
+        libmpvAvailable: false,
+        libmpvVersion: null,
+        loadedPath: null,
+        surfaceBackend: "html5-mock",
+        fallbackReason: "Simulated browser environment (no libmpv)",
+      };
+    },
+    async nativeVideoMount() {
+      return {
+        unitUid: null,
+        sourceUri: null,
+        isTorrentStream: false,
+        mounted: true,
+        loaded: false,
+        timePos: 0,
+        duration: 0,
+        paused: true,
+        eofReached: false,
+        pausedForCache: false,
+        bufferingPercent: 0,
+        speed: 1,
+        volume: 100,
+        muted: false,
+        audioTrackId: null,
+        subtitleTrackId: null,
+        liveSubText: null,
+        tracks: [],
+        error: null,
+      };
+    },
+    async nativeVideoSetRect() {
+      // No-op in mock mode.
+    },
+    async nativeVideoLoad(unitUid) {
+      return {
+        unitUid,
+        sourceUri: units.get(unitUid)?.mediaAssetUri ?? "",
+        isTorrentStream: false,
+        state: await this.nativeVideoMount({ x: 0, y: 0, width: 640, height: 360, dpr: 1 }),
+      };
+    },
+    async nativeVideoCommand() {
+      return this.nativeVideoMount({ x: 0, y: 0, width: 640, height: 360, dpr: 1 });
+    },
+    async nativeVideoUnmount() {
+      // No-op in mock mode.
+    },
+    async subscribeNativeVideoState() {
+      return () => {};
+    },
+    async extractEmbeddedUnitSubtitle(unitUid, trackIndex) {
+      return {
+        unitUid,
+        subtitleAssetUri: null,
+        fileName: `Track ${trackIndex + 1}.ass`,
+        format: "ass",
+        source: "embedded",
+        cues: DEFAULT_MOCK_VIDEO_CUES,
+      };
+    },
+    async captureNativeVideoFrame() {
+      return "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+    },
   };
 }
 

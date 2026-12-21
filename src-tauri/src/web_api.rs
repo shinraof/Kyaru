@@ -530,6 +530,14 @@ pub fn build_router_with_services(
                 get(get_unit_subtitles_handler).post(attach_unit_subtitle_handler),
             )
             .route(
+                "/api/v1/units/{uid}/subtitles/embedded",
+                post(extract_embedded_unit_subtitle_handler),
+            )
+            .route(
+                "/api/v1/video/capabilities",
+                get(get_video_backend_capabilities_handler),
+            )
+            .route(
                 "/api/v1/units/{uid}/video-stream",
                 get(resolve_unit_video_stream_handler),
             )
@@ -3068,6 +3076,69 @@ async fn resolve_unit_video_stream_handler(
         unit_uid: uid.clone(),
         stream_url: format!("/api/v1/units/{uid}/media"),
         is_external: false,
+    }))
+}
+
+async fn get_video_backend_capabilities_handler() -> Json<crate::mpv::VideoBackendCapabilities> {
+    Json(crate::mpv::VideoBackendCapabilities {
+        active_backend: "html5".into(),
+        libmpv_available: false,
+        libmpv_version: None,
+        loaded_path: None,
+        surface_backend: "html5".into(),
+        fallback_reason: Some("Native libmpv underlay is only available in the desktop app".into()),
+    })
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtractEmbeddedSubtitlePayload {
+    track_index: usize,
+}
+
+async fn extract_embedded_unit_subtitle_handler(
+    State(state): State<AppState>,
+    Path(uid): Path<String>,
+    Json(payload): Json<ExtractEmbeddedSubtitlePayload>,
+) -> Result<Json<crate::video::VideoSubtitleTrack>, ApiError> {
+    let unit = state
+        .db
+        .read({
+            let u = uid.clone();
+            move |conn| crate::db::library::get_unit_by_uid(conn, &u)
+        })
+        .await?;
+    let path = crate::media_assets::resolve_unit_backing_file(&unit, &state.media_assets)?
+        .ok_or_else(|| {
+            ApiError(DbError::NotFound(
+                "No local video file bound for this unit".into(),
+            ))
+        })?;
+    let track_index = payload.track_index;
+    let extracted = tokio::task::spawn_blocking(move || {
+        crate::mpv::mkv::extract_mkv_subtitle_path(&path, track_index)
+    })
+    .await
+    .map_err(|e| {
+        ApiError(DbError::Validation(format!(
+            "Subtitle extraction task failed: {e}"
+        )))
+    })??;
+
+    let label = extracted
+        .info
+        .title
+        .clone()
+        .or_else(|| extracted.info.language.clone())
+        .unwrap_or_else(|| format!("Track {}", extracted.info.track_index + 1));
+
+    Ok(Json(crate::video::VideoSubtitleTrack {
+        unit_uid: uid,
+        subtitle_asset_uri: None,
+        file_name: Some(format!("{label}.{}", extracted.format)),
+        format: Some(extracted.format),
+        source: Some("embedded".into()),
+        cues: extracted.cues,
     }))
 }
 

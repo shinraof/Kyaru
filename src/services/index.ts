@@ -476,6 +476,51 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.subscribeTorrents(cb);
       }),
+    getVideoBackendCapabilities: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getVideoBackendCapabilities();
+      }),
+    nativeVideoMount: (rect) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.nativeVideoMount(rect);
+      }),
+    nativeVideoSetRect: (rect) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.nativeVideoSetRect(rect);
+      }),
+    nativeVideoLoad: (unitUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.nativeVideoLoad(unitUid);
+      }),
+    nativeVideoCommand: (command) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.nativeVideoCommand(command);
+      }),
+    nativeVideoUnmount: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.nativeVideoUnmount();
+      }),
+    subscribeNativeVideoState: (cb) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.subscribeNativeVideoState(cb);
+      }),
+    extractEmbeddedUnitSubtitle: (unitUid, trackIndex) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.extractEmbeddedUnitSubtitle(unitUid, trackIndex);
+      }),
+    captureNativeVideoFrame: (maxWidth) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.captureNativeVideoFrame(maxWidth);
+      }),
   };
 }
 

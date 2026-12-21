@@ -62,6 +62,8 @@ pub struct VideoSubtitleTrack {
     pub subtitle_asset_uri: Option<String>,
     pub file_name: Option<String>,
     pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub cues: Vec<SubtitleCue>,
 }
 
@@ -787,6 +789,7 @@ pub fn get_unit_subtitles(
             subtitle_asset_uri: None,
             file_name: None,
             format: None,
+            source: None,
             cues: Vec::new(),
         });
     };
@@ -797,6 +800,7 @@ pub fn get_unit_subtitles(
             subtitle_asset_uri: None,
             file_name: Some(file_name),
             format: Some(format),
+            source: None,
             cues: Vec::new(),
         });
     }
@@ -823,6 +827,7 @@ pub fn get_unit_subtitles(
         subtitle_asset_uri: exposed_uri,
         file_name: Some(file_name),
         format: Some(format),
+        source: None,
         cues,
     })
 }
@@ -857,6 +862,7 @@ pub fn attach_unit_subtitle_bytes(
         subtitle_asset_uri: Some(managed_uri),
         file_name: Some(display_name),
         format: Some(ext.to_string()),
+        source: None,
         cues,
     })
 }

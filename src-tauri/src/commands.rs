@@ -1770,3 +1770,134 @@ pub async fn update_torrent_settings_cmd(
 ) -> Result<crate::torrent::TorrentSettings, DbError> {
     torrents.update_settings(settings).await
 }
+
+// ---------------------------------------------------------------------------
+// Single-window native libmpv GPU underlay & MKV subtitle extraction
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_video_backend_capabilities_cmd(
+    native_video: State<'_, crate::mpv::NativeVideoController>,
+) -> crate::mpv::VideoBackendCapabilities {
+    native_video.capabilities()
+}
+
+#[tauri::command]
+pub fn native_video_mount_cmd(
+    window: tauri::WebviewWindow,
+    native_video: State<'_, crate::mpv::NativeVideoController>,
+    rect: crate::mpv::surface::SurfaceRect,
+) -> Result<crate::mpv::NativeVideoState, DbError> {
+    native_video.mount(&window, rect)
+}
+
+#[tauri::command]
+pub fn native_video_set_rect_cmd(
+    window: tauri::WebviewWindow,
+    native_video: State<'_, crate::mpv::NativeVideoController>,
+    rect: crate::mpv::surface::SurfaceRect,
+) -> Result<(), DbError> {
+    native_video.set_rect(&window, rect)
+}
+
+#[tauri::command]
+pub async fn native_video_load_cmd(
+    db: State<'_, DbHandle>,
+    media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    torrents: State<'_, crate::torrent::TorrentController>,
+    native_video: State<'_, crate::mpv::NativeVideoController>,
+    unit_uid: String,
+) -> Result<crate::mpv::NativeVideoLoadResult, DbError> {
+    let uid_lookup = unit_uid.clone();
+    let unit = db
+        .read(move |conn| crate::db::library::get_unit_by_uid(conn, &uid_lookup))
+        .await?;
+    let uri = unit.media_asset_uri.clone().unwrap_or_default();
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::Validation("Unit has no bound video asset".into()));
+    }
+    if crate::video::is_youtube_url(trimmed) {
+        let resolved = crate::video::resolve_youtube_stream_url(trimmed).await?;
+        return native_video.load_source(&unit_uid, &resolved, false);
+    }
+    if let Ok(Some(path)) =
+        crate::media_assets::resolve_unit_backing_file(&unit, media_store.inner())
+    {
+        if let Some((info_hash, file_index, _size)) = torrents.incomplete_stream_target(&path) {
+            let torrent_uri = format!("kyaru-torrent://{info_hash}/{file_index}");
+            return native_video.load_source(&unit_uid, &torrent_uri, true);
+        }
+        return native_video.load_source(&unit_uid, &path.to_string_lossy(), false);
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return native_video.load_source(&unit_uid, trimmed, false);
+    }
+    Err(DbError::Validation("Video file is not available locally".into()))
+}
+
+#[tauri::command]
+pub fn native_video_command_cmd(
+    native_video: State<'_, crate::mpv::NativeVideoController>,
+    command: crate::mpv::NativeVideoCommand,
+) -> Result<crate::mpv::NativeVideoState, DbError> {
+    native_video.command(command)
+}
+
+#[tauri::command]
+pub fn native_video_unmount_cmd(
+    window: tauri::WebviewWindow,
+    native_video: State<'_, crate::mpv::NativeVideoController>,
+) -> Result<(), DbError> {
+    native_video.unmount(&window)
+}
+
+#[tauri::command]
+pub async fn extract_embedded_unit_subtitle_cmd(
+    db: State<'_, DbHandle>,
+    media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    torrents: State<'_, crate::torrent::TorrentController>,
+    unit_uid: String,
+    track_index: usize,
+) -> Result<crate::video::VideoSubtitleTrack, DbError> {
+    let uid_lookup = unit_uid.clone();
+    let unit = db
+        .read(move |conn| crate::db::library::get_unit_by_uid(conn, &uid_lookup))
+        .await?;
+    let path = crate::media_assets::resolve_unit_backing_file(&unit, media_store.inner())?
+        .ok_or_else(|| DbError::NotFound("No local video file bound for this unit".into()))?;
+    if torrents.incomplete_stream_target(&path).is_some() {
+        return Err(DbError::Validation(
+            "Embedded subtitle extraction is deferred while the torrent is still downloading; live subtitle text is active until complete".into(),
+        ));
+    }
+    let extracted = tokio::task::spawn_blocking(move || {
+        crate::mpv::mkv::extract_mkv_subtitle_path(&path, track_index)
+    })
+    .await
+    .map_err(|e| DbError::Validation(format!("Subtitle extraction task failed: {e}")))??;
+
+    let label = extracted
+        .info
+        .title
+        .clone()
+        .or_else(|| extracted.info.language.clone())
+        .unwrap_or_else(|| format!("Track {}", extracted.info.track_index + 1));
+
+    Ok(crate::video::VideoSubtitleTrack {
+        unit_uid,
+        subtitle_asset_uri: None,
+        file_name: Some(format!("{label}.{}", extracted.format)),
+        format: Some(extracted.format),
+        source: Some("embedded".into()),
+        cues: extracted.cues,
+    })
+}
+
+#[tauri::command]
+pub fn capture_native_video_frame_cmd(
+    native_video: State<'_, crate::mpv::NativeVideoController>,
+    max_width: Option<u32>,
+) -> Result<String, DbError> {
+    native_video.capture_frame_webp(max_width)
+}

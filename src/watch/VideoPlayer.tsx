@@ -12,6 +12,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Loader2,
+  Music,
   PanelRight,
   Pause,
   Play,
@@ -39,6 +40,7 @@ import type {
   Unit,
   VideoSubtitleTrack,
 } from "../services/types";
+import { useVideoEngine } from "./useVideoEngine";
 
 export interface VideoPlayerProps {
   services: AppServices;
@@ -54,24 +56,6 @@ export interface VideoPlayerProps {
   onSavePlayback: (playback: MediaPlaybackProgress, percentComplete: number) => void;
   onLiveStats?: (snap: LiveStatsSnapshot) => void;
   onClose: () => void;
-}
-
-function captureVideoFrameDataUrl(video: HTMLVideoElement | null): string | null {
-  if (!video || video.videoWidth <= 0 || video.videoHeight <= 0) return null;
-  try {
-    const maxW = 960;
-    const scale = Math.min(1, maxW / video.videoWidth);
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return null;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL("image/webp", 0.85);
-  } catch {
-    // Cross-origin video without CORS headers cannot be read from canvas
-    return null;
-  }
 }
 
 export function VideoPlayer({
@@ -90,33 +74,18 @@ export function VideoPlayer({
   onClose,
 }: VideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const subFileInputRef = useRef<HTMLInputElement | null>(null);
   const subOverlayRef = useRef<HTMLDivElement | null>(null);
   const lastHoverScanRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
-  const seenCuesRef = useRef<Set<number>>(new Set());
+  const seenCuesRef = useRef<Set<string>>(new Set());
   const pausedByLookupRef = useRef(false);
-  const initialSeekDoneRef = useRef(false);
-
-  const [streamUrl, setStreamUrl] = useState<string | null>(null);
-  const [loadingStream, setLoadingStream] = useState(true);
-  const [streamError, setStreamError] = useState<string | null>(null);
 
   const [subTrack, setSubTrack] = useState<VideoSubtitleTrack | null>(null);
+  const [subError, setSubError] = useState<string | null>(null);
   const [uploadingSub, setUploadingSub] = useState(false);
-
+  const [extractingTrackId, setExtractingTrackId] = useState<number | null>(null);
   const [dictConfig, setDictConfig] = useState<DictionaryConfig | null>(null);
-
-  // Playback state
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(
-    initialPlayback?.positionSeconds ?? 0,
-  );
-  const [duration, setDuration] = useState(
-    initialPlayback?.durationSeconds || unit.durationSeconds || 0,
-  );
-  const [playbackRate, setPlaybackRate] = useState(
-    initialPlayback?.playbackRate ?? 1.0,
-  );
 
   // Subtitle & UI preferences
   const [subOffsetMs, setSubOffsetMs] = useState(
@@ -142,37 +111,96 @@ export function VideoPlayer({
     screenshotDataUrl: string | null;
   } | null>(null);
 
-  // Resolve playable stream URL + load subtitles + DictionaryConfig
+  const persistProgress = useCallback(
+    (
+      pos: number,
+      dur: number,
+      rate: number,
+      offsetMs: number,
+      audioTrack?: string | null,
+    ) => {
+      const pct = dur > 0 ? Math.min(100, (pos / dur) * 100) : 0;
+      onSavePlayback(
+        {
+          positionSeconds: pos,
+          durationSeconds: dur,
+          playbackRate: rate,
+          subtitleTrack: subTrack?.fileName ?? initialPlayback?.subtitleTrack ?? null,
+          audioTrack: audioTrack ?? initialPlayback?.audioTrack ?? null,
+          subtitleOffsetSeconds: offsetMs / 1000,
+          subtitleAssetUri:
+            subTrack?.subtitleAssetUri ?? initialPlayback?.subtitleAssetUri ?? null,
+        },
+        pct,
+      );
+    },
+    [
+      initialPlayback?.audioTrack,
+      initialPlayback?.subtitleAssetUri,
+      initialPlayback?.subtitleTrack,
+      onSavePlayback,
+      subTrack?.fileName,
+      subTrack?.subtitleAssetUri,
+    ],
+  );
+
+  const engine = useVideoEngine({
+    services,
+    unitUid: unit.uid,
+    initialPlayback,
+    fallbackDurationSeconds: unit.durationSeconds || 0,
+    stageRef,
+    videoRef,
+    onPersistProgress: (pos, dur, rate, audioTrack) =>
+      persistProgress(pos, dur, rate, subOffsetMs, audioTrack),
+    onAbLoopTick: (t) => (abLoop && t >= abLoop.end ? abLoop.start : null),
+  });
+
+  const {
+    backend,
+    loading: loadingStream,
+    error: streamError,
+    streamUrl,
+    isTorrentStream,
+    isPlaying,
+    currentTime,
+    duration,
+    playbackRate,
+    bufferingPercent,
+    pausedForCache,
+    audioTracks,
+    embeddedSubtitleTracks,
+    selectedAudioTrackId,
+    selectedSubtitleTrackId,
+    liveSubText,
+    togglePlayPause: engineTogglePlayPause,
+    play: enginePlay,
+    pause: enginePause,
+    seekTo,
+    setSpeed,
+    setAudioTrack,
+    setNativeSubtitleTrack,
+    captureFrame,
+    html5Handlers,
+  } = engine;
+
+  // Load external subtitles + DictionaryConfig per unit
   useEffect(() => {
     let active = true;
-    setLoadingStream(true);
-    setStreamError(null);
-    setStreamUrl(null);
     setLookupContext(null);
     setAbLoop(null);
+    setSubError(null);
     setSelectedCueIndices([]);
     seenCuesRef.current = new Set();
-    initialSeekDoneRef.current = false;
 
     void Promise.all([
-      services.resolveUnitVideoStream(unit.uid),
       services.getUnitSubtitles(unit.uid).catch(() => null),
       services.getDictionaryConfig().catch(() => null),
-    ])
-      .then(([resolved, subs, dCfg]) => {
-        if (!active) return;
-        setStreamUrl(resolved.streamUrl || null);
-        if (subs) setSubTrack(subs);
-        if (dCfg) setDictConfig(dCfg);
-      })
-      .catch((err) => {
-        if (active) {
-          setStreamError(err instanceof Error ? err.message : String(err));
-        }
-      })
-      .finally(() => {
-        if (active) setLoadingStream(false);
-      });
+    ]).then(([subs, dCfg]) => {
+      if (!active) return;
+      setSubTrack(subs);
+      if (dCfg) setDictConfig(dCfg);
+    });
 
     return () => {
       active = false;
@@ -187,11 +215,20 @@ export function VideoPlayer({
     return cues.find((c) => t >= c.startSeconds && t < c.endSeconds) ?? null;
   }, [cues, currentTime, subOffsetMs]);
 
+  // Prefer structured external/extracted cue text; fall back to live mpv
+  // `sub-text` while streaming an incomplete MKV torrent.
+  const displayedSubText = activeCue?.text ?? liveSubText ?? null;
+  const displayedSubKey = activeCue
+    ? `${unit.uid}:cue:${activeCue.index}`
+    : liveSubText
+      ? `${unit.uid}:live:${liveSubText}`
+      : null;
+
   // Emit unique subtitle cue reading events (deduplicated against replays / A-B loops)
   useEffect(() => {
-    if (!activeCue || !isPlaying) return;
-    if (seenCuesRef.current.has(activeCue.index)) return;
-    seenCuesRef.current.add(activeCue.index);
+    if (!displayedSubText || !displayedSubKey || !isPlaying) return;
+    if (seenCuesRef.current.has(displayedSubKey)) return;
+    seenCuesRef.current.add(displayedSubKey);
     void services
       .ingestReadingEvents([
         {
@@ -199,15 +236,16 @@ export function VideoPlayer({
           unitUid: unit.uid,
           category: workCategory,
           subcategory: workSubcategory,
-          rawText: activeCue.text,
+          rawText: displayedSubText,
           source: "kyaru:video",
-          externalLineId: `${unit.uid}:cue:${activeCue.index}`,
+          externalLineId: displayedSubKey,
         },
       ])
       .then((snap) => onLiveStats?.(snap))
       .catch(() => {});
   }, [
-    activeCue,
+    displayedSubKey,
+    displayedSubText,
     isPlaying,
     onLiveStats,
     services,
@@ -244,90 +282,50 @@ export function VideoPlayer({
     services,
     unit.uid,
     workCategory,
-    workSubcategory,
     workUid,
   ]);
 
-  const persistProgress = useCallback(
-    (pos: number, dur: number, rate: number, offsetMs: number) => {
-      const pct = dur > 0 ? Math.min(100, (pos / dur) * 100) : 0;
-      onSavePlayback(
-        {
-          positionSeconds: pos,
-          durationSeconds: dur,
-          playbackRate: rate,
-          subtitleTrack: subTrack?.fileName ?? initialPlayback?.subtitleTrack ?? null,
-          audioTrack: initialPlayback?.audioTrack ?? null,
-          subtitleOffsetSeconds: offsetMs / 1000,
-          subtitleAssetUri:
-            subTrack?.subtitleAssetUri ?? initialPlayback?.subtitleAssetUri ?? null,
-        },
-        pct,
-      );
-    },
-    [
-      initialPlayback?.audioTrack,
-      initialPlayback?.subtitleAssetUri,
-      initialPlayback?.subtitleTrack,
-      onSavePlayback,
-      subTrack?.fileName,
-      subTrack?.subtitleAssetUri,
-    ],
-  );
-
-  const seekTo = useCallback(
-    (seconds: number) => {
-      const clamped = Math.max(0, duration > 0 ? Math.min(duration, seconds) : seconds);
-      setCurrentTime(clamped);
-      if (videoRef.current) {
-        videoRef.current.currentTime = clamped;
-      }
-      persistProgress(clamped, duration, playbackRate, subOffsetMs);
-    },
-    [duration, persistProgress, playbackRate, subOffsetMs],
-  );
-
   const togglePlayPause = useCallback(() => {
-    const v = videoRef.current;
-    if (!v) return;
     pausedByLookupRef.current = false;
-    if (v.paused) {
-      void v.play().catch(() => {});
-    } else {
-      v.pause();
-    }
-  }, []);
+    engineTogglePlayPause();
+  }, [engineTogglePlayPause]);
 
   const openLookup = useCallback(
     (query: string, sentence: string) => {
       const trimmed = query.trim();
       if (!trimmed) return;
-      const v = videoRef.current;
-      if (autoPauseOnLookup && v && !v.paused) {
-        v.pause();
+      if (autoPauseOnLookup && isPlaying) {
+        enginePause();
         pausedByLookupRef.current = true;
       }
-      const screenshot = captureVideoFrameDataUrl(v);
       setLookupContext({
         query: trimmed,
         sentence,
-        screenshotDataUrl: screenshot,
+        screenshotDataUrl: null,
+      });
+      void captureFrame().then((screenshot) => {
+        if (!screenshot) return;
+        setLookupContext((prev) =>
+          prev && prev.query === trimmed && prev.sentence === sentence
+            ? { ...prev, screenshotDataUrl: screenshot }
+            : prev,
+        );
       });
     },
-    [autoPauseOnLookup],
+    [autoPauseOnLookup, captureFrame, enginePause, isPlaying],
   );
 
   const closeLookup = useCallback(() => {
     setLookupContext(null);
-    if (pausedByLookupRef.current && videoRef.current) {
+    if (pausedByLookupRef.current) {
       pausedByLookupRef.current = false;
-      void videoRef.current.play().catch(() => {});
+      enginePlay();
     }
-  }, []);
+  }, [enginePlay]);
 
   const handleSubtitleMouseMove = useCallback(
     (e: ReactMouseEvent<HTMLDivElement>) => {
-      if (!activeCue) return;
+      if (!displayedSubText) return;
       const enabled = dictConfig ? dictConfig.enabled : true;
       if (!enabled) return;
       const triggerMode = dictConfig?.triggerMode ?? "shift_hover";
@@ -342,31 +340,31 @@ export function VideoPlayer({
         scanLength,
         subOverlayRef.current,
       );
-      const query = scanned?.text || activeCue.text.slice(0, scanLength);
+      const query = scanned?.text || displayedSubText.slice(0, scanLength);
       if (!query || lastHoverScanRef.current.key === query) return;
       lastHoverScanRef.current = { key: query, at: now };
-      openLookup(query, activeCue.text);
+      openLookup(query, displayedSubText);
     },
-    [activeCue, dictConfig, openLookup],
+    [dictConfig, displayedSubText, openLookup],
   );
 
   const handleSubtitleMouseUp = useCallback(() => {
-    if (!activeCue) return;
+    if (!displayedSubText) return;
     const sel = window.getSelection()?.toString().trim();
     if (sel) {
-      openLookup(sel, activeCue.text);
+      openLookup(sel, displayedSubText);
     }
-  }, [activeCue, openLookup]);
+  }, [displayedSubText, openLookup]);
 
   const handleSubtitleClick = useCallback(() => {
-    if (!activeCue) return;
+    if (!displayedSubText) return;
     const sel = window.getSelection()?.toString().trim();
-    if (sel) return; // handled by mouseup
+    if (sel) return;
     const enabled = dictConfig ? dictConfig.enabled : true;
     if (!enabled) return;
     const scanLength = dictConfig?.scanLength ?? 16;
-    openLookup(activeCue.text.slice(0, scanLength), activeCue.text);
-  }, [activeCue, dictConfig, openLookup]);
+    openLookup(displayedSubText.slice(0, scanLength), displayedSubText);
+  }, [dictConfig, displayedSubText, openLookup]);
 
   const handleJumpPrevCue = useCallback(() => {
     if (cues.length === 0) {
@@ -448,6 +446,7 @@ export function VideoPlayer({
   const handleUploadSubtitleFile = async (file: File | null) => {
     if (!file) return;
     setUploadingSub(true);
+    setSubError(null);
     try {
       const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
       const track = await services.attachUnitSubtitleBytes(
@@ -456,10 +455,53 @@ export function VideoPlayer({
         bytes,
       );
       setSubTrack(track);
+      setNativeSubtitleTrack(null);
     } catch (err) {
-      setStreamError(err instanceof Error ? err.message : String(err));
+      setSubError(err instanceof Error ? err.message : String(err));
     } finally {
       setUploadingSub(false);
+    }
+  };
+
+  const handleSelectSubtitleOption = async (value: string) => {
+    setSubError(null);
+    if (value === "none") {
+      setNativeSubtitleTrack(null);
+      return;
+    }
+    if (value === "external") {
+      setNativeSubtitleTrack(null);
+      const ext = await services.getUnitSubtitles(unit.uid).catch(() => null);
+      if (ext) setSubTrack(ext);
+      return;
+    }
+    if (value.startsWith("embedded:")) {
+      const trackId = Number(value.slice("embedded:".length));
+      if (!Number.isFinite(trackId)) return;
+      const trackInfo = embeddedSubtitleTracks.find((t) => t.id === trackId);
+      setNativeSubtitleTrack(trackId);
+      if (trackInfo?.isBitmap) {
+        setSubError(
+          "Selected embedded track is bitmap (PGS/VobSub) — text lookup unavailable.",
+        );
+        return;
+      }
+      if (isTorrentStream) {
+        // Streaming torrent: defer full MKV demux, use live mpv `sub-text`.
+        return;
+      }
+      setExtractingTrackId(trackId);
+      try {
+        const extracted = await services.extractEmbeddedUnitSubtitle(
+          unit.uid,
+          Math.max(0, trackId - 1),
+        );
+        setSubTrack(extracted);
+      } catch (err) {
+        setSubError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setExtractingTrackId(null);
+      }
     }
   };
 
@@ -506,8 +548,19 @@ export function VideoPlayer({
     openLookup(combined.slice(0, scanLen), combined);
   };
 
+  const activeError = streamError ?? subError;
+  const subSelectValue =
+    selectedSubtitleTrackId != null
+      ? `embedded:${selectedSubtitleTrackId}`
+      : subTrack?.fileName
+        ? "external"
+        : "none";
+
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--m3-surface)] text-[var(--m3-on-surface)]">
+    <div
+      data-native-video-cutout="true"
+      className="flex h-full w-full flex-col overflow-hidden bg-[var(--m3-surface)] text-[var(--m3-on-surface)]"
+    >
       {/* Hidden subtitle picker */}
       <input
         ref={subFileInputRef}
@@ -521,7 +574,7 @@ export function VideoPlayer({
         }}
       />
 
-      {/* Top Player Bar */}
+      {/* Top Player Bar (opaque theme chrome) */}
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-4 py-2.5 text-xs">
         <div className="flex min-w-0 items-center gap-2.5">
           <button
@@ -544,9 +597,22 @@ export function VideoPlayer({
             <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--m3-on-surface-variant)]">
               <span>
                 {subTrack?.fileName
-                  ? `Subtitles: ${subTrack.fileName} (${cues.length} cues)`
-                  : "No subtitles paired"}
+                  ? `${subTrack.source === "embedded" ? "Embedded: " : ""}${subTrack.fileName} (${cues.length} cues)`
+                  : liveSubText
+                    ? "Live subtitle stream"
+                    : "No subtitles paired"}
               </span>
+              <span
+                data-testid="video-backend-badge"
+                className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-0.5 font-mono text-[10px]"
+              >
+                {backend === "libmpv" ? "libmpv" : "HTML5"}
+              </span>
+              {pausedForCache && (
+                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                  Buffering {Math.round(bufferingPercent)}%
+                </span>
+              )}
               {abLoop && (
                 <span className="rounded-full bg-[var(--m3-primary-container)] px-2 py-0.5 text-[10px] font-semibold text-[var(--m3-on-primary-container)]">
                   A-B Loop {formatTimestampSeconds(abLoop.start)}–
@@ -577,6 +643,67 @@ export function VideoPlayer({
             >
               <ChevronRight className="h-4 w-4" />
             </button>
+          )}
+
+          {/* Compact Audio Track Selector (♪) */}
+          {audioTracks.length > 0 && (
+            <label
+              title="Audio track"
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1"
+            >
+              <Music className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
+              <select
+                aria-label="Audio track"
+                value={selectedAudioTrackId ?? audioTracks[0].id}
+                onChange={(e) => setAudioTrack(Number(e.target.value))}
+                className="max-w-[120px] bg-transparent text-xs text-[var(--m3-on-surface)] outline-none"
+              >
+                {audioTracks.map((t) => (
+                  <option key={t.id} value={t.id} className="bg-[var(--m3-surface)]">
+                    {t.title || t.lang || `Audio ${t.id}`}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          {/* Compact Subtitle Track Selector (CC) */}
+          {(subTrack?.fileName || embeddedSubtitleTracks.length > 0) && (
+            <label
+              title="Subtitle track"
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1"
+            >
+              {extractingTrackId != null ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--m3-primary)]" />
+              ) : (
+                <Subtitles className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
+              )}
+              <select
+                aria-label="Subtitle track"
+                value={subSelectValue}
+                onChange={(e) => void handleSelectSubtitleOption(e.target.value)}
+                className="max-w-[140px] bg-transparent text-xs text-[var(--m3-on-surface)] outline-none"
+              >
+                <option value="none" className="bg-[var(--m3-surface)]">
+                  CC: Off
+                </option>
+                {subTrack?.fileName && subTrack.source !== "embedded" && (
+                  <option value="external" className="bg-[var(--m3-surface)]">
+                    {subTrack.fileName}
+                  </option>
+                )}
+                {embeddedSubtitleTracks.map((t) => (
+                  <option
+                    key={t.id}
+                    value={`embedded:${t.id}`}
+                    className="bg-[var(--m3-surface)]"
+                  >
+                    {t.title || t.lang || `Track ${t.id}`}
+                    {t.isBitmap ? " (bitmap)" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
           )}
 
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1.5">
@@ -667,63 +794,43 @@ export function VideoPlayer({
       )}
 
       {/* Main Split: Video Stage + Transcript Sidebar */}
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <div
+        data-native-video-cutout="true"
+        className="flex min-h-0 flex-1 flex-col lg:flex-row"
+      >
         {/* Video Column */}
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col justify-between gap-3 p-4">
-          <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-black">
+        <div
+          data-native-video-cutout="true"
+          className="flex min-h-0 min-w-0 flex-1 flex-col justify-between gap-3 p-4"
+        >
+          <div
+            ref={stageRef}
+            data-native-video-cutout="true"
+            onClick={backend === "libmpv" ? togglePlayPause : undefined}
+            className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-2xl border border-[var(--border-subtle)] ${
+              backend === "libmpv" ? "bg-transparent cursor-pointer" : "bg-black"
+            }`}
+          >
             {loadingStream ? (
               <div className="flex items-center gap-2 text-xs text-white/80">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 Resolving video stream...
               </div>
-            ) : streamError ? (
-              <div className="flex max-w-md items-start gap-2 rounded-2xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-200">
+            ) : activeError ? (
+              <div className="flex max-w-md items-start gap-2 rounded-2xl border border-rose-500/40 bg-rose-500/15 p-4 text-xs text-rose-200 backdrop-blur-sm">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{streamError}</span>
+                <span>{activeError}</span>
               </div>
-            ) : streamUrl ? (
+            ) : backend === "libmpv" ? null : streamUrl ? (
               <video
                 ref={videoRef}
                 src={streamUrl}
                 crossOrigin="anonymous"
                 playsInline
-                onLoadedMetadata={(e) => {
-                  const v = e.currentTarget;
-                  if (Number.isFinite(v.duration) && v.duration > 0) {
-                    setDuration(v.duration);
-                  }
-                  v.playbackRate = playbackRate;
-                  if (
-                    !initialSeekDoneRef.current &&
-                    initialPlayback &&
-                    initialPlayback.positionSeconds > 1
-                  ) {
-                    v.currentTime = initialPlayback.positionSeconds;
-                    initialSeekDoneRef.current = true;
-                  }
-                }}
-                onPlay={() => setIsPlaying(true)}
-                onPause={() => {
-                  setIsPlaying(false);
-                  if (videoRef.current) {
-                    persistProgress(
-                      videoRef.current.currentTime,
-                      videoRef.current.duration || duration,
-                      playbackRate,
-                      subOffsetMs,
-                    );
-                  }
-                }}
-                onTimeUpdate={(e) => {
-                  const v = e.currentTarget;
-                  const t = v.currentTime;
-                  if (abLoop && t >= abLoop.end) {
-                    v.currentTime = abLoop.start;
-                    setCurrentTime(abLoop.start);
-                    return;
-                  }
-                  setCurrentTime(t);
-                }}
+                onLoadedMetadata={(e) => html5Handlers.onLoadedMetadata(e.currentTarget)}
+                onPlay={() => html5Handlers.onPlay()}
+                onPause={(e) => html5Handlers.onPause(e.currentTarget)}
+                onTimeUpdate={(e) => html5Handlers.onTimeUpdate(e.currentTarget)}
                 onClick={togglePlayPause}
                 className="h-full w-full object-contain"
               />
@@ -733,8 +840,8 @@ export function VideoPlayer({
               </div>
             )}
 
-            {/* Interactive Subtitle Overlay */}
-            {activeCue && (
+            {/* Interactive Subtitle Overlay (React always owns subtitles) */}
+            {displayedSubText && (
               <div className="pointer-events-none absolute inset-x-4 bottom-4 flex justify-center">
                 <div
                   ref={subOverlayRef}
@@ -747,13 +854,13 @@ export function VideoPlayer({
                   style={{ fontSize: `${subFontSize}px` }}
                   className="pointer-events-auto max-w-4xl cursor-text select-text rounded-xl bg-black/78 px-4 py-2 text-center font-semibold leading-relaxed text-white shadow-xl backdrop-blur-sm"
                 >
-                  {activeCue.text}
+                  {displayedSubText}
                 </div>
               </div>
             )}
           </div>
 
-          {/* Inline Hachidori Lookup Card */}
+          {/* Inline Hachidori Lookup Card (opaque surface) */}
           {lookupContext && dictConfig?.enabled !== false && (
             <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3 shadow-lg">
               <div className="flex items-center justify-between gap-2 text-xs">
@@ -791,7 +898,7 @@ export function VideoPlayer({
             </div>
           )}
 
-          {/* Scrubber & Playback Controls */}
+          {/* Scrubber & Playback Controls (opaque surface) */}
           <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3 text-xs">
             <div className="flex items-center gap-3 font-mono">
               <span className="w-12 text-right tabular-nums">
@@ -871,8 +978,7 @@ export function VideoPlayer({
                   value={playbackRate}
                   onChange={(e) => {
                     const rate = Number(e.target.value) || 1;
-                    setPlaybackRate(rate);
-                    if (videoRef.current) videoRef.current.playbackRate = rate;
+                    setSpeed(rate);
                   }}
                   className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-1 text-xs text-[var(--m3-on-surface)]"
                 >
@@ -886,7 +992,7 @@ export function VideoPlayer({
           </div>
         </div>
 
-        {/* Interactive Transcript Sidebar */}
+        {/* Interactive Transcript Sidebar (opaque surface) */}
         {showSidebar && (
           <aside className="flex max-h-[45vh] w-full shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--m3-surface-low)] lg:max-h-none lg:w-[340px] lg:border-t-0 lg:border-l">
             <div className="space-y-2 border-b border-[var(--border-subtle)] p-3">

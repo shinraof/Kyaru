@@ -13,9 +13,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["macos-private-api"] }
 rusqlite = { version = "0.32", features = ["bundled", "functions", "backup"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal", "time", "fs", "io-util"] }
+tokio-util = "0.7"
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.6", features = ["cors"] }
 serde = { version = "1", features = ["derive"] }
@@ -39,6 +40,15 @@ futures-util = "0.3"
 base64 = "0.22"
 lindera = { version = "7", features = ["embed-ipadic"] }
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls", "disable-upload"] }
+libloading = "0.9"
+matroska-demuxer = "0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+glib = "0.22"
+gdk = "0.19"
+webkit2gtk = "3.1"
+libc = "0.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -1027,8 +1027,32 @@ export function createWebServices(baseUrl = ""): AppServices {
     updateTorrentSettings: () =>
       Promise.reject(new Error(TORRENTS_DESKTOP_ONLY)),
     subscribeTorrents: () => Promise.resolve(() => {}),
+    getVideoBackendCapabilities() {
+      return requestJson(api("/video/capabilities"));
+    },
+    nativeVideoMount: () => Promise.reject(new Error(NATIVE_VIDEO_DESKTOP_ONLY)),
+    nativeVideoSetRect: () => Promise.resolve(),
+    nativeVideoLoad: () => Promise.reject(new Error(NATIVE_VIDEO_DESKTOP_ONLY)),
+    nativeVideoCommand: () =>
+      Promise.reject(new Error(NATIVE_VIDEO_DESKTOP_ONLY)),
+    nativeVideoUnmount: () => Promise.resolve(),
+    subscribeNativeVideoState: () => Promise.resolve(() => {}),
+    extractEmbeddedUnitSubtitle(unitUid, trackIndex) {
+      return requestJson(
+        api(`/units/${encodeURIComponent(unitUid)}/subtitles/embedded`),
+        {
+          method: "POST",
+          body: JSON.stringify({ trackIndex }),
+        },
+      );
+    },
+    captureNativeVideoFrame: () =>
+      Promise.reject(new Error(NATIVE_VIDEO_DESKTOP_ONLY)),
   };
 }
 
 const TORRENTS_DESKTOP_ONLY =
   "Torrent downloads are only available in the desktop app";
+
+const NATIVE_VIDEO_DESKTOP_ONLY =
+  "Native libmpv underlay is only available in the desktop app";

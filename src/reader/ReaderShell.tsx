@@ -630,7 +630,10 @@ export function ReaderShell({
 
   if (!loading && detail && unit && surface === "video" && unit.mediaAssetUri) {
     return (
-      <div className="relative h-full w-full overflow-hidden">
+      <div
+        data-native-video-cutout="true"
+        className="relative h-full w-full overflow-hidden"
+      >
         <VideoPlayer
           services={services}
           workUid={workUid}

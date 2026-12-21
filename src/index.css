@@ -93,6 +93,15 @@ body,
   transition: background-color 320ms var(--spring-standard), color 220ms var(--spring-standard);
 }
 
+/* Transparent cutout active ONLY while native libmpv GPU underlay is mounted */
+html[data-native-video-active="true"],
+html[data-native-video-active="true"] body,
+html[data-native-video-active="true"] #root,
+html[data-native-video-active="true"] [data-native-video-cutout="true"] {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 /* M3 Expressive Nested Surface Radii */
 .m3-card-28 {
   background-color: var(--m3-surface-low);

@@ -656,6 +656,21 @@ export interface AppServices {
   getTorrentSettings(): Promise<TorrentSettings>;
   updateTorrentSettings(settings: TorrentSettings): Promise<TorrentSettings>;
   subscribeTorrents(cb: (jobs: TorrentJobSnapshot[]) => void): Promise<() => void>;
+  // Single-window native libmpv GPU underlay (desktop; HTML5 fallback on Web)
+  getVideoBackendCapabilities(): Promise<VideoBackendCapabilities>;
+  nativeVideoMount(rect: NativeSurfaceRect): Promise<NativeVideoState>;
+  nativeVideoSetRect(rect: NativeSurfaceRect): Promise<void>;
+  nativeVideoLoad(unitUid: string): Promise<NativeVideoLoadResult>;
+  nativeVideoCommand(command: NativeVideoCommand): Promise<NativeVideoState>;
+  nativeVideoUnmount(): Promise<void>;
+  subscribeNativeVideoState(
+    cb: (state: NativeVideoState) => void,
+  ): Promise<() => void>;
+  extractEmbeddedUnitSubtitle(
+    unitUid: string,
+    trackIndex: number,
+  ): Promise<VideoSubtitleTrack>;
+  captureNativeVideoFrame(maxWidth?: number): Promise<string>;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -2016,6 +2031,7 @@ export interface VideoSubtitleTrack {
   subtitleAssetUri: string | null;
   fileName: string | null;
   format: string | null;
+  source?: string | null;
   cues: SubtitleCue[];
 }
 
@@ -2221,6 +2237,79 @@ export interface TorrentSettings {
   maxPeers: number;
   listenPort: number;
   dhtEnabled: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Single-window native libmpv GPU underlay (mirrors src-tauri/src/mpv)
+// ---------------------------------------------------------------------------
+
+export interface VideoBackendCapabilities {
+  activeBackend: "libmpv" | "html5" | string;
+  libmpvAvailable: boolean;
+  libmpvVersion: string | null;
+  loadedPath: string | null;
+  surfaceBackend: string;
+  fallbackReason: string | null;
+}
+
+export interface NativeSurfaceRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  dpr: number;
+}
+
+export interface NativeMediaTrack {
+  id: number;
+  trackType: "audio" | "sub" | "video" | string;
+  title: string | null;
+  lang: string | null;
+  codec: string | null;
+  external: boolean;
+  selected: boolean;
+  isBitmap: boolean;
+}
+
+export interface NativeVideoState {
+  unitUid: string | null;
+  sourceUri: string | null;
+  isTorrentStream: boolean;
+  mounted: boolean;
+  loaded: boolean;
+  timePos: number;
+  duration: number;
+  paused: boolean;
+  eofReached: boolean;
+  pausedForCache: boolean;
+  bufferingPercent: number;
+  speed: number;
+  volume: number;
+  muted: boolean;
+  audioTrackId: number | null;
+  subtitleTrackId: number | null;
+  liveSubText: string | null;
+  tracks: NativeMediaTrack[];
+  error: string | null;
+}
+
+export type NativeVideoCommand =
+  | { type: "play" }
+  | { type: "pause" }
+  | { type: "togglePause" }
+  | { type: "seek"; seconds: number }
+  | { type: "setSpeed"; speed: number }
+  | { type: "setVolume"; volume: number }
+  | { type: "setMute"; muted: boolean }
+  | { type: "setAudioTrack"; trackId: number }
+  | { type: "setSubtitleTrack"; trackId: number | null }
+  | { type: "stop" };
+
+export interface NativeVideoLoadResult {
+  unitUid: string;
+  sourceUri: string;
+  isTorrentStream: boolean;
+  state: NativeVideoState;
 }
 
 

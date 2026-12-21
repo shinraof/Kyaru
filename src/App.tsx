@@ -122,7 +122,10 @@ function AppShell({ services }: { services: AppServices }) {
 
   if (activeReaderTarget) {
     return (
-      <div className="h-screen w-screen overflow-hidden bg-[var(--m3-surface)] text-[var(--m3-on-surface)]">
+      <div
+        data-native-video-cutout="true"
+        className="h-screen w-screen overflow-hidden bg-[var(--m3-surface)] text-[var(--m3-on-surface)]"
+      >
         <ReaderShell
           services={services}
           workUid={activeReaderTarget.workUid}

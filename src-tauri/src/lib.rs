@@ -17,6 +17,7 @@ pub mod remote_fetch;
 pub mod sync;
 pub mod telemetry;
 pub mod theme;
+pub mod mpv;
 pub mod torrent;
 pub mod video;
 pub mod web_api;
@@ -704,8 +705,33 @@ pub fn run() {
             app.manage(manga_cache);
             app.manage(telemetry);
             app.manage(sync);
+            let mut mpv_resource_dirs = Vec::new();
+            if let Ok(res_dir) = app.path().resource_dir() {
+                mpv_resource_dirs.push(res_dir);
+            }
+            mpv_resource_dirs.push(app_data_dir.join("mpv"));
+            let native_video = crate::mpv::NativeVideoController::new(
+                mpv_resource_dirs,
+                torrents.clone(),
+                tauri::async_runtime::handle().inner().clone(),
+            );
+            let nv_events = app.handle().clone();
+            let mut nv_rx = native_video.subscribe();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match nv_rx.recv().await {
+                        Ok(state) => {
+                            let _ = nv_events.emit("kyaru://native-video-state", &state);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+
             app.manage(http_server);
             app.manage(torrents);
+            app.manage(native_video);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -829,7 +855,23 @@ pub fn run() {
             commands::remove_torrent_cmd,
             commands::get_torrent_settings_cmd,
             commands::update_torrent_settings_cmd,
+            commands::get_video_backend_capabilities_cmd,
+            commands::native_video_mount_cmd,
+            commands::native_video_set_rect_cmd,
+            commands::native_video_load_cmd,
+            commands::native_video_command_cmd,
+            commands::native_video_unmount_cmd,
+            commands::extract_embedded_unit_subtitle_cmd,
+            commands::capture_native_video_frame_cmd,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Kyaru");
+        .build(tauri::generate_context!())
+        .expect("error while building Kyaru")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(nv) = app_handle.try_state::<crate::mpv::NativeVideoController>() {
+                    let win = app_handle.get_webview_window("main");
+                    nv.shutdown(win.as_ref());
+                }
+            }
+        });
 }

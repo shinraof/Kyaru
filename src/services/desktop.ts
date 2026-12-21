@@ -41,6 +41,7 @@ import type {
   Tag,
   TelemetryConfig,
   TelemetryConfigResponse,
+  NativeVideoState,
   TorrentJobSnapshot,
   Unit,
   UpdateWorkInput,
@@ -758,6 +759,40 @@ export function createDesktopServices(): AppServices {
     async subscribeTorrents(cb) {
       return listen<TorrentJobSnapshot[]>("kyaru://torrents", (event) => {
         cb(event.payload);
+      });
+    },
+    getVideoBackendCapabilities() {
+      return invoke("get_video_backend_capabilities_cmd");
+    },
+    nativeVideoMount(rect) {
+      return invoke("native_video_mount_cmd", { rect });
+    },
+    nativeVideoSetRect(rect) {
+      return invoke("native_video_set_rect_cmd", { rect });
+    },
+    nativeVideoLoad(unitUid) {
+      return invoke("native_video_load_cmd", { unitUid });
+    },
+    nativeVideoCommand(command) {
+      return invoke("native_video_command_cmd", { command });
+    },
+    nativeVideoUnmount() {
+      return invoke("native_video_unmount_cmd");
+    },
+    async subscribeNativeVideoState(cb) {
+      return listen<NativeVideoState>("kyaru://native-video-state", (event) => {
+        cb(event.payload);
+      });
+    },
+    extractEmbeddedUnitSubtitle(unitUid, trackIndex) {
+      return invoke("extract_embedded_unit_subtitle_cmd", {
+        unitUid,
+        trackIndex,
+      });
+    },
+    captureNativeVideoFrame(maxWidth) {
+      return invoke("capture_native_video_frame_cmd", {
+        maxWidth: maxWidth ?? null,
       });
     },
   };
