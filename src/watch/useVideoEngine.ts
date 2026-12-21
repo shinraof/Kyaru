@@ -128,6 +128,20 @@ export function useVideoEngine({
 
   const initialSeekDoneRef = useRef(false);
   const initialAudioAppliedRef = useRef(false);
+  const initialPlaybackRef = useRef<MediaPlaybackProgress | null>(initialPlayback);
+  const latestAudioTrackRef = useRef<string | null>(initialPlayback?.audioTrack ?? null);
+  const fallbackDurationRef = useRef(fallbackDurationSeconds);
+  const prevUnitUidRef = useRef(unitUid);
+
+  if (prevUnitUidRef.current !== unitUid) {
+    prevUnitUidRef.current = unitUid;
+    initialPlaybackRef.current = initialPlayback;
+  } else if (!initialPlaybackRef.current && initialPlayback) {
+    initialPlaybackRef.current = initialPlayback;
+  }
+  latestAudioTrackRef.current = initialPlayback?.audioTrack ?? null;
+  fallbackDurationRef.current = fallbackDurationSeconds;
+
   const onPersistRef = useRef(onPersistProgress);
   const onAbLoopTickRef = useRef(onAbLoopTick);
   onPersistRef.current = onPersistProgress;
@@ -135,12 +149,12 @@ export function useVideoEngine({
 
   const currentAudioLabel = useCallback(
     (audioId: number | null) => {
-      if (audioId == null) return initialPlayback?.audioTrack ?? null;
+      if (audioId == null) return latestAudioTrackRef.current;
       const t = tracks.find((tr) => tr.trackType === "audio" && tr.id === audioId);
       if (!t) return String(audioId);
       return t.title || t.lang || String(t.id);
     },
-    [initialPlayback?.audioTrack, tracks],
+    [tracks],
   );
 
   // 1. Detect backend & load unit source
@@ -149,11 +163,16 @@ export function useVideoEngine({
     let unsubNative: (() => void) | null = null;
     let mountedNative = false;
 
+    const unitInitialPlayback = initialPlaybackRef.current;
+
     setLoading(true);
     setError(null);
     setStreamUrl(null);
     setIsTorrentStream(false);
     setIsPlaying(false);
+    setCurrentTime(unitInitialPlayback?.positionSeconds ?? 0);
+    setDuration(unitInitialPlayback?.durationSeconds || fallbackDurationRef.current || 0);
+    setPlaybackRate(unitInitialPlayback?.playbackRate ?? 1.0);
     setTracks([]);
     setLiveSubText(null);
     setPausedForCache(false);
@@ -194,21 +213,22 @@ export function useVideoEngine({
       }
 
       // Restore initial playback position, speed & audio track once loaded
+      const initPlayback = initialPlaybackRef.current;
       if (st.loaded && !initialSeekDoneRef.current) {
         initialSeekDoneRef.current = true;
-        if (initialPlayback?.playbackRate && initialPlayback.playbackRate !== 1) {
+        if (initPlayback?.playbackRate && initPlayback.playbackRate !== 1) {
           void services
             .nativeVideoCommand({
               type: "setSpeed",
-              speed: initialPlayback.playbackRate,
+              speed: initPlayback.playbackRate,
             })
             .catch(() => {});
         }
-        if (initialPlayback && initialPlayback.positionSeconds > 1) {
+        if (initPlayback && initPlayback.positionSeconds > 1) {
           void services
             .nativeVideoCommand({
               type: "seek",
-              seconds: initialPlayback.positionSeconds,
+              seconds: initPlayback.positionSeconds,
             })
             .catch(() => {});
         }
@@ -216,10 +236,10 @@ export function useVideoEngine({
       if (
         st.loaded &&
         !initialAudioAppliedRef.current &&
-        initialPlayback?.audioTrack &&
+        initPlayback?.audioTrack &&
         st.tracks.length > 0
       ) {
-        const wanted = initialPlayback.audioTrack.toLowerCase();
+        const wanted = initPlayback.audioTrack.toLowerCase();
         const match = st.tracks.find(
           (t) =>
             t.trackType === "audio" &&
@@ -265,10 +285,17 @@ export function useVideoEngine({
             dpr: typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
           };
           unsubNative = await services.subscribeNativeVideoState(applyNativeState);
+          if (!active) {
+            unsubNative?.();
+            unsubNative = null;
+            return;
+          }
           await services.nativeVideoMount(rect);
           mountedNative = true;
           if (!active) {
+            document.documentElement.removeAttribute("data-native-video-active");
             await services.nativeVideoUnmount().catch(() => {});
+            mountedNative = false;
             return;
           }
           document.documentElement.setAttribute("data-native-video-active", "true");
@@ -315,7 +342,7 @@ export function useVideoEngine({
         void services.nativeVideoUnmount().catch(() => {});
       }
     };
-  }, [initialPlayback, services, stageRef, unitUid]);
+  }, [services, stageRef, unitUid]);
 
   // 2. Sync native underlay geometry on resize / fullscreen
   useEffect(() => {
@@ -428,6 +455,9 @@ export function useVideoEngine({
   const setNativeSubtitleTrack = useCallback(
     (trackId: number | null) => {
       setSelectedSubtitleTrackId(trackId);
+      if (trackId == null) {
+        setLiveSubText(null);
+      }
       if (backend === "libmpv") {
         sendNative({ type: "setSubtitleTrack", trackId });
       }
@@ -462,12 +492,13 @@ export function useVideoEngine({
           setDuration(v.duration);
         }
         v.playbackRate = playbackRate;
+        const initPlayback = initialPlaybackRef.current;
         if (
           !initialSeekDoneRef.current &&
-          initialPlayback &&
-          initialPlayback.positionSeconds > 1
+          initPlayback &&
+          initPlayback.positionSeconds > 1
         ) {
-          v.currentTime = initialPlayback.positionSeconds;
+          v.currentTime = initPlayback.positionSeconds;
           initialSeekDoneRef.current = true;
         }
       },
@@ -478,7 +509,7 @@ export function useVideoEngine({
           v.currentTime,
           v.duration || duration,
           playbackRate,
-          initialPlayback?.audioTrack ?? null,
+          latestAudioTrackRef.current,
         );
       },
       onTimeUpdate: (v: HTMLVideoElement) => {
@@ -492,7 +523,7 @@ export function useVideoEngine({
         setCurrentTime(t);
       },
     }),
-    [duration, initialPlayback, playbackRate],
+    [duration, playbackRate],
   );
 
   return {

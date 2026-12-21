@@ -2,9 +2,9 @@
 //! `mpv_stream_cb_add_ro`, backed directly by `librqbit::FileStream` and
 //! cancellable via `tokio_util::sync::CancellationToken`.
 
-use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::io::SeekFrom;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,13 +34,13 @@ pub fn parse_torrent_uri(uri: &str) -> Option<(String, usize)> {
 }
 
 /// Shared context passed as `user_data` to `mpv_stream_cb_add_ro`.
-/// Tracks active `CancellationToken`s so shutdown immediately unblocks reads.
+/// Tracks active shutdown `CancellationToken`s so unmount/shutdown immediately
+/// unblocks pending piece reads.
 pub struct TorrentStreamRegistry {
     runtime: TokioHandle,
     torrents: TorrentController,
-    active_tokens: Mutex<HashSet<usize>>,
     tokens_by_id: Mutex<Vec<(usize, CancellationToken)>>,
-    next_id: std::sync::atomic::AtomicUsize,
+    next_id: AtomicUsize,
 }
 
 impl TorrentStreamRegistry {
@@ -48,19 +48,13 @@ impl TorrentStreamRegistry {
         Arc::new(Self {
             runtime,
             torrents,
-            active_tokens: Mutex::new(HashSet::new()),
             tokens_by_id: Mutex::new(Vec::new()),
-            next_id: std::sync::atomic::AtomicUsize::new(1),
+            next_id: AtomicUsize::new(1),
         })
     }
 
     fn register_token(&self, token: CancellationToken) -> usize {
-        let id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut set) = self.active_tokens.lock() {
-            set.insert(id);
-        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut vec) = self.tokens_by_id.lock() {
             vec.push((id, token));
         }
@@ -68,16 +62,13 @@ impl TorrentStreamRegistry {
     }
 
     fn unregister_token(&self, id: usize) {
-        if let Ok(mut set) = self.active_tokens.lock() {
-            set.remove(&id);
-        }
         if let Ok(mut vec) = self.tokens_by_id.lock() {
             vec.retain(|(tid, _)| *tid != id);
         }
     }
 
-    /// Cancels every currently open `kyaru-torrent://` stream so pending piece
-    /// reads unblock immediately before `mpv_terminate_destroy`.
+    /// Permanently cancels every currently open `kyaru-torrent://` stream so
+    /// pending piece reads unblock immediately before `mpv_terminate_destroy`.
     pub fn cancel_all(&self) {
         if let Ok(vec) = self.tokens_by_id.lock() {
             for (_, tok) in vec.iter() {
@@ -88,11 +79,20 @@ impl TorrentStreamRegistry {
 }
 
 /// Boxed per-stream state implementing `read`, `seek`, `size`, `cancel`.
+///
+/// All runtime operations take `&self` using interior mutability (`stream` is
+/// guarded by a dedicated `Mutex` only ever locked by `read_into`/`seek_to`,
+/// never by `cancel`), avoiding `&mut`/`&` aliasing UB when `libmpv` calls
+/// `cancel_fn` asynchronously from another thread during a blocked read.
 pub struct StreamHandle<S> {
     runtime: TokioHandle,
-    stream: S,
+    stream: Mutex<S>,
     size: u64,
-    cancel: CancellationToken,
+    /// Permanent shutdown token (cancelled on unmount/shutdown/drop).
+    shutdown_cancel: CancellationToken,
+    /// Transient operation token (cancelled by `cancel_cb` to abort an
+    /// in-flight read during seek, and reset on the subsequent `seek_to`).
+    op_cancel: Mutex<CancellationToken>,
     registry: Option<Arc<TorrentStreamRegistry>>,
     token_id: usize,
 }
@@ -101,30 +101,63 @@ impl<S> StreamHandle<S>
 where
     S: AsyncRead + AsyncSeek + Unpin + Send + 'static,
 {
-    pub fn new(runtime: TokioHandle, stream: S, size: u64, cancel: CancellationToken) -> Self {
+    pub fn new(
+        runtime: TokioHandle,
+        stream: S,
+        size: u64,
+        shutdown_cancel: CancellationToken,
+    ) -> Self {
         Self {
             runtime,
-            stream,
+            stream: Mutex::new(stream),
             size,
-            cancel,
+            shutdown_cancel,
+            op_cancel: Mutex::new(CancellationToken::new()),
             registry: None,
             token_id: 0,
         }
     }
 
-    pub fn read_into(&mut self, buf: &mut [u8]) -> i64 {
-        if self.cancel.is_cancelled() {
+    fn current_op_token(&self) -> CancellationToken {
+        self.op_cancel
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| {
+                let t = CancellationToken::new();
+                t.cancel();
+                t
+            })
+    }
+
+    fn reset_op_token(&self) -> CancellationToken {
+        let fresh = CancellationToken::new();
+        if let Ok(mut g) = self.op_cancel.lock() {
+            *g = fresh.clone();
+        }
+        fresh
+    }
+
+    pub fn read_into(&self, buf: &mut [u8]) -> i64 {
+        let op_cancel = self.current_op_token();
+        if self.shutdown_cancel.is_cancelled() || op_cancel.is_cancelled() {
             return -1;
         }
-        let cancel = self.cancel.clone();
+        let Ok(mut stream) = self.stream.lock() else {
+            return -1;
+        };
+        let shutdown = self.shutdown_cancel.clone();
         let fut = async {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Err(std::io::Error::new(
+                _ = shutdown.cancelled() => Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
-                    "stream cancelled",
+                    "stream shut down",
                 )),
-                res = tokio::time::timeout(STREAM_READ_TIMEOUT, self.stream.read(buf)) => {
+                _ = op_cancel.cancelled() => Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "stream read cancelled",
+                )),
+                res = tokio::time::timeout(STREAM_READ_TIMEOUT, stream.read(buf)) => {
                     match res {
                         Ok(inner) => inner,
                         Err(_) => Err(std::io::Error::new(
@@ -141,23 +174,33 @@ where
         }
     }
 
-    pub fn seek_to(&mut self, offset: i64) -> i64 {
-        if self.cancel.is_cancelled() || offset < 0 {
+    pub fn seek_to(&self, offset: i64) -> i64 {
+        if self.shutdown_cancel.is_cancelled() || offset < 0 {
             return MPV_ERROR_GENERIC as i64;
         }
         let target = offset as u64;
         if target > self.size {
             return MPV_ERROR_GENERIC as i64;
         }
-        let cancel = self.cancel.clone();
+        // `libmpv` calls `cancel_fn` before `seek_fn` to interrupt an active read;
+        // reset the transient op token here so the new seek & subsequent reads succeed.
+        let op_cancel = self.reset_op_token();
+        let Ok(mut stream) = self.stream.lock() else {
+            return MPV_ERROR_GENERIC as i64;
+        };
+        let shutdown = self.shutdown_cancel.clone();
         let fut = async {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Err(std::io::Error::new(
+                _ = shutdown.cancelled() => Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
-                    "stream cancelled",
+                    "stream shut down",
                 )),
-                res = self.stream.seek(SeekFrom::Start(target)) => res,
+                _ = op_cancel.cancelled() => Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "stream seek cancelled",
+                )),
+                res = stream.seek(SeekFrom::Start(target)) => res,
             }
         };
         match self.runtime.block_on(fut) {
@@ -170,14 +213,18 @@ where
         self.size as i64
     }
 
+    /// Cancels the currently active read/seek operation (safe to call from any thread).
     pub fn cancel(&self) {
-        self.cancel.cancel();
+        if let Ok(tok) = self.op_cancel.lock() {
+            tok.cancel();
+        }
     }
 }
 
 impl<S> Drop for StreamHandle<S> {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.shutdown_cancel.cancel();
+        self.cancel();
         if let Some(reg) = self.registry.take() {
             reg.unregister_token(self.token_id);
         }
@@ -224,13 +271,13 @@ pub unsafe extern "C" fn open_ro_cb(
         return MPV_ERROR_GENERIC;
     };
 
-    let cancel = CancellationToken::new();
-    let token_id = reg_clone.register_token(cancel.clone());
+    let shutdown_cancel = CancellationToken::new();
+    let token_id = reg_clone.register_token(shutdown_cancel.clone());
     let mut handle = Box::new(StreamHandle::new(
         reg_clone.runtime.clone(),
         stream,
         size,
-        cancel,
+        shutdown_cancel,
     ));
     handle.registry = Some(reg_clone);
     handle.token_id = token_id;
@@ -249,7 +296,7 @@ unsafe extern "C" fn read_cb(cookie: *mut c_void, buf: *mut c_char, nbytes: u64)
     if cookie.is_null() || buf.is_null() {
         return -1;
     }
-    let handle = &mut *(cookie as *mut ConcreteStream);
+    let handle = &*(cookie as *const ConcreteStream);
     let slice = std::slice::from_raw_parts_mut(buf as *mut u8, nbytes as usize);
     handle.read_into(slice)
 }
@@ -258,7 +305,7 @@ unsafe extern "C" fn seek_cb(cookie: *mut c_void, offset: i64) -> i64 {
     if cookie.is_null() {
         return MPV_ERROR_GENERIC as i64;
     }
-    let handle = &mut *(cookie as *mut ConcreteStream);
+    let handle = &*(cookie as *const ConcreteStream);
     handle.seek_to(offset)
 }
 
@@ -302,14 +349,19 @@ mod tests {
     }
 
     #[test]
-    fn stream_handle_supports_read_seek_size_and_cancel() {
+    fn stream_handle_supports_read_seek_recover_and_permanent_shutdown() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let data = b"0123456789abcdef".to_vec();
-        let cancel = CancellationToken::new();
-        let mut h = StreamHandle::new(rt.handle().clone(), Cursor::new(data.clone()), data.len() as u64, cancel);
+        let shutdown = CancellationToken::new();
+        let h = StreamHandle::new(
+            rt.handle().clone(),
+            Cursor::new(data.clone()),
+            data.len() as u64,
+            shutdown.clone(),
+        );
 
         assert_eq!(h.size(), 16);
         let mut buf = [0u8; 4];
@@ -323,7 +375,16 @@ mod tests {
         assert!(h.seek_to(-1) < 0);
         assert!(h.seek_to(999) < 0);
 
+        // Transient cancel (e.g., libmpv interrupting read before seek) fails reads
+        // but recovers cleanly once libmpv calls seek_to.
         h.cancel();
+        assert_eq!(h.read_into(&mut buf), -1);
+        assert_eq!(h.seek_to(4), 4);
+        assert_eq!(h.read_into(&mut buf), 4);
+        assert_eq!(&buf, b"4567");
+
+        // Permanent shutdown cancels both reads and seeks forever.
+        shutdown.cancel();
         assert_eq!(h.read_into(&mut buf), -1);
         assert!(h.seek_to(0) < 0);
     }

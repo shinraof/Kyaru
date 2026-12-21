@@ -128,10 +128,54 @@ describe("VideoPlayer (libmpv native underlay & HTML5 fallback)", () => {
     expect(container.querySelector("video")).not.toBeNull();
   });
 
-  it("mounts libmpv underlay, switches audio/embedded MKV subs, captures frames, and cleans up", async () => {
+  it("mounts libmpv underlay, auto-extracts Japanese MKV subs, switches audio/subs, captures frames, and cleans up", async () => {
     let listener: ((s: NativeVideoState) => void) | null = null;
     const base = createMockServices();
-    const state = makeLibmpvState({ liveSubText: "十年という歳月は長い。" });
+    const state = makeLibmpvState({
+      tracks: [
+        {
+          id: 1,
+          trackType: "audio",
+          title: "Japanese",
+          lang: "jpn",
+          codec: "aac",
+          external: false,
+          selected: true,
+          isBitmap: false,
+        },
+        {
+          id: 2,
+          trackType: "audio",
+          title: "Commentary",
+          lang: "jpn",
+          codec: "aac",
+          external: false,
+          selected: false,
+          isBitmap: false,
+        },
+        {
+          id: 5,
+          trackType: "sub",
+          title: "Japanese ASS",
+          lang: "jpn",
+          codec: "ass",
+          external: false,
+          selected: false,
+          isBitmap: false,
+        },
+        {
+          id: 7,
+          trackType: "sub",
+          title: "PGS",
+          lang: "jpn",
+          codec: "hdmv_pgs_subtitle",
+          external: false,
+          selected: false,
+          isBitmap: true,
+        },
+      ],
+    });
+    const nativeVideoMount = vi.fn().mockResolvedValue(state);
     const nativeVideoCommand = vi.fn().mockResolvedValue(state);
     const nativeVideoUnmount = vi.fn().mockResolvedValue(undefined);
     const extractEmbeddedUnitSubtitle = vi.fn().mockResolvedValue({
@@ -140,7 +184,7 @@ describe("VideoPlayer (libmpv native underlay & HTML5 fallback)", () => {
       fileName: "Japanese ASS.ass",
       format: "ass",
       source: "embedded",
-      cues: [{ index: 0, startSeconds: 0, endSeconds: 10, text: "冒険の終わり" }],
+      cues: [{ index: 0, startSeconds: 0, endSeconds: 10, text: "旅の始まり" }],
     });
     const captureNativeVideoFrame = vi
       .fn()
@@ -164,7 +208,7 @@ describe("VideoPlayer (libmpv native underlay & HTML5 fallback)", () => {
         surfaceBackend: "gtk-glarea",
         fallbackReason: null,
       }),
-      nativeVideoMount: vi.fn().mockResolvedValue(state),
+      nativeVideoMount,
       nativeVideoSetRect: vi.fn().mockResolvedValue(undefined),
       nativeVideoLoad: vi.fn().mockResolvedValue({
         unitUid: SAMPLE_UNIT.uid,
@@ -184,7 +228,7 @@ describe("VideoPlayer (libmpv native underlay & HTML5 fallback)", () => {
       captureNativeVideoFrame,
     };
 
-    const { container, unmount } = render(
+    const { container, rerender, unmount } = render(
       <VideoPlayer
         services={services}
         workUid="work-frieren"
@@ -192,6 +236,15 @@ describe("VideoPlayer (libmpv native underlay & HTML5 fallback)", () => {
         workCategory="Watching"
         workSubcategory="Anime"
         unit={SAMPLE_UNIT}
+        initialPlayback={{
+          positionSeconds: 5,
+          durationSeconds: 1440,
+          playbackRate: 1,
+          subtitleTrack: null,
+          audioTrack: "Japanese",
+          subtitleOffsetSeconds: 0,
+          subtitleAssetUri: null,
+        }}
         onSavePlayback={onSavePlayback}
         onClose={vi.fn()}
       />,
@@ -202,8 +255,39 @@ describe("VideoPlayer (libmpv native underlay & HTML5 fallback)", () => {
     });
     expect(document.documentElement.getAttribute("data-native-video-active")).toBe("true");
     expect(container.querySelector("video")).toBeNull();
-    // Live mpv sub-text renders before any cue track is extracted.
-    expect(screen.getByText("十年という歳月は長い。")).toBeTruthy();
+
+    // Auto-extracts the Japanese embedded ASS track using its 0-based embedded index (0, not trackId-1=4)
+    await waitFor(() => {
+      expect(extractEmbeddedUnitSubtitle).toHaveBeenCalledWith(SAMPLE_UNIT.uid, 0);
+    });
+    await waitFor(() => {
+      expect(screen.getAllByText("旅の始まり").length).toBeGreaterThan(0);
+    });
+
+    // Updating initialPlayback reference (like ReaderShell saving progress) must NOT remount libmpv
+    rerender(
+      <VideoPlayer
+        services={services}
+        workUid="work-frieren"
+        workTitle="葬送のフリーレン"
+        workCategory="Watching"
+        workSubcategory="Anime"
+        unit={SAMPLE_UNIT}
+        initialPlayback={{
+          positionSeconds: 42,
+          durationSeconds: 1440,
+          playbackRate: 1,
+          subtitleTrack: "Japanese ASS.ass",
+          audioTrack: "Commentary",
+          subtitleOffsetSeconds: 0,
+          subtitleAssetUri: null,
+        }}
+        onSavePlayback={onSavePlayback}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(nativeVideoMount).toHaveBeenCalledTimes(1);
+    expect(nativeVideoUnmount).not.toHaveBeenCalled();
 
     // Switch audio track
     fireEvent.change(screen.getByLabelText("Audio track"), {
@@ -215,30 +299,34 @@ describe("VideoPlayer (libmpv native underlay & HTML5 fallback)", () => {
     });
     expect(onSavePlayback).toHaveBeenCalled();
 
-    // Select embedded ASS subtitle track -> extracts text cues
-    fireEvent.change(screen.getByLabelText("Subtitle track"), {
-      target: { value: "embedded:1" },
-    });
-    await waitFor(() => {
-      expect(extractEmbeddedUnitSubtitle).toHaveBeenCalledWith(SAMPLE_UNIT.uid, 0);
-    });
-    await waitFor(() => {
-      expect(screen.getAllByText("冒険の終わり").length).toBeGreaterThan(0);
-    });
-
     // Click subtitle overlay -> captures native WebP frame
-    fireEvent.click(screen.getAllByText("冒険の終わり")[0]);
+    fireEvent.click(screen.getAllByText("旅の始まり")[0]);
     await waitFor(() => {
       expect(captureNativeVideoFrame).toHaveBeenCalledWith(1280);
     });
+    fireEvent.click(screen.getByLabelText("Close lookup"));
 
-    // Selecting bitmap track surfaces clear non-text warning
+    // Selecting CC: Off clears extracted subtitles and disables native track
     fireEvent.change(screen.getByLabelText("Subtitle track"), {
-      target: { value: "embedded:2" },
+      target: { value: "none" },
+    });
+    expect(nativeVideoCommand).toHaveBeenCalledWith({
+      type: "setSubtitleTrack",
+      trackId: null,
     });
     await waitFor(() => {
-      expect(screen.getByText(/bitmap \(PGS\/VobSub\)/i)).toBeTruthy();
+      expect(screen.queryAllByText("旅の始まり")).toHaveLength(0);
     });
+
+    // Selecting bitmap track surfaces a dismissible warning banner without interrupting playback
+    fireEvent.change(screen.getByLabelText("Subtitle track"), {
+      target: { value: "embedded:7" },
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/bitmap \(PGS\/VobSub\)/i);
+    });
+    fireEvent.click(screen.getByLabelText("Dismiss subtitle warning"));
+    expect(screen.queryByRole("alert")).toBeNull();
 
     // Emit state update ensures subscription stays live
     expect(listener).not.toBeNull();
@@ -246,7 +334,65 @@ describe("VideoPlayer (libmpv native underlay & HTML5 fallback)", () => {
     // Unmounting clears cutout attribute and unmounts native underlay
     unmount();
     expect(document.documentElement.getAttribute("data-native-video-active")).toBeNull();
-    expect(nativeVideoUnmount).toHaveBeenCalled();
+    expect(nativeVideoUnmount).toHaveBeenCalledTimes(1);
+  });
+
+  it("defers full MKV extraction during torrent streaming and displays live mpv sub-text", async () => {
+    const base = createMockServices();
+    const state = makeLibmpvState({
+      isTorrentStream: true,
+      liveSubText: "十年という歳月は長い。",
+    });
+    const extractEmbeddedUnitSubtitle = vi.fn();
+
+    const services: AppServices = {
+      ...base,
+      getUnitSubtitles: vi.fn().mockResolvedValue({
+        unitUid: SAMPLE_UNIT.uid,
+        subtitleAssetUri: null,
+        fileName: null,
+        format: null,
+        cues: [],
+      }),
+      getVideoBackendCapabilities: vi.fn().mockResolvedValue({
+        activeBackend: "libmpv",
+        libmpvAvailable: true,
+        libmpvVersion: "2.3",
+        loadedPath: "/usr/lib/libmpv.so.2",
+        surfaceBackend: "gtk-glarea",
+        fallbackReason: null,
+      }),
+      nativeVideoMount: vi.fn().mockResolvedValue(state),
+      nativeVideoSetRect: vi.fn().mockResolvedValue(undefined),
+      nativeVideoLoad: vi.fn().mockResolvedValue({
+        unitUid: SAMPLE_UNIT.uid,
+        sourceUri: "kyaru-torrent://hash/0",
+        isTorrentStream: true,
+        state,
+      }),
+      nativeVideoCommand: vi.fn().mockResolvedValue(state),
+      nativeVideoUnmount: vi.fn().mockResolvedValue(undefined),
+      subscribeNativeVideoState: vi.fn().mockResolvedValue(() => {}),
+      extractEmbeddedUnitSubtitle,
+    };
+
+    render(
+      <VideoPlayer
+        services={services}
+        workUid="work-frieren"
+        workTitle="葬送のフリーレン"
+        workCategory="Watching"
+        workSubcategory="Anime"
+        unit={SAMPLE_UNIT}
+        onSavePlayback={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("十年という歳月は長い。")).toBeTruthy();
+    });
+    expect(extractEmbeddedUnitSubtitle).not.toHaveBeenCalled();
   });
 
   it("falls back to HTML5 at runtime when nativeVideoMount fails", async () => {

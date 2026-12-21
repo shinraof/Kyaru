@@ -80,6 +80,9 @@ pub trait NativeVideoSurface: Send + Sync {
     /// Whether the native surface is currently mounted and visible.
     fn is_mounted(&self) -> bool;
 
+    /// Whether this platform's native GPU underlay is implemented and usable.
+    fn is_supported(&self) -> bool;
+
     /// Returns a human-readable platform backend label (e.g. `"gtk-glarea"`).
     fn backend_name(&self) -> &'static str;
 }
@@ -149,6 +152,10 @@ impl NativeVideoSurface for UnsupportedSurface {
     }
 
     fn is_mounted(&self) -> bool {
+        false
+    }
+
+    fn is_supported(&self) -> bool {
         false
     }
 

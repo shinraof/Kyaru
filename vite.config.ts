@@ -14,6 +14,7 @@ export default defineConfig({
     host: env.TAURI_DEV_HOST || (isTauriDev ? "127.0.0.1" : "0.0.0.0"),
     port: Number(env.PORT) || 1420,
     strictPort: isTauriDev,
+    hmr: env.DISABLE_HMR === "true" ? false : undefined,
   },
   test: {
     environment: "jsdom",

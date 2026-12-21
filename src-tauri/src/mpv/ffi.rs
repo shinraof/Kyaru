@@ -336,7 +336,16 @@ impl LibMpv {
                 Ok(lib) => {
                     let lib = Arc::new(lib);
                     match unsafe { Self::bind(lib, label.clone()) } {
-                        Ok(mpv) => return Ok(Arc::new(mpv)),
+                        Ok(mpv) => {
+                            if mpv.api_major_version() < 2 {
+                                tried.push(format!(
+                                    "{label} (unsupported libmpv API v{}; require >= 2.0)",
+                                    mpv.api_version_string()
+                                ));
+                                continue;
+                            }
+                            return Ok(Arc::new(mpv));
+                        }
                         Err(e) => tried.push(format!("{label} (symbol error: {e})")),
                     }
                 }
@@ -345,7 +354,7 @@ impl LibMpv {
         }
         Err(LibMpvLoadError {
             message: format!(
-                "libmpv not found (tried {}); falling back to HTML5 <video>",
+                "libmpv v2 not found (tried {}); falling back to HTML5 <video>",
                 platform_library_names().join(", ")
             ),
             tried,
@@ -385,6 +394,11 @@ impl LibMpv {
             _lib: lib,
             loaded_path,
         })
+    }
+
+    pub fn api_major_version(&self) -> u64 {
+        let v = unsafe { (self.client_api_version)() };
+        (v >> 16) & 0xffff
     }
 
     pub fn api_version_string(&self) -> String {

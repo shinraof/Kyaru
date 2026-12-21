@@ -224,16 +224,41 @@ struct MpvInstance {
     handle: *mut mpv_handle,
     stream_registry: Arc<TorrentStreamRegistry>,
     stop_flag: Arc<AtomicBool>,
-    event_thread: Option<JoinHandle<()>>,
+    event_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 unsafe impl Send for MpvInstance {}
+unsafe impl Sync for MpvInstance {}
+
+impl MpvInstance {
+    fn stop_event_thread(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.stream_registry.cancel_all();
+        unsafe { (self.lib.wakeup)(self.handle) };
+        if let Ok(mut guard) = self.event_thread.lock() {
+            if let Some(jh) = guard.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+}
+
+impl Drop for MpvInstance {
+    fn drop(&mut self) {
+        self.stop_event_thread();
+        if !self.handle.is_null() {
+            unsafe { (self.lib.terminate_destroy)(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
 
 struct ControllerInner {
     resource_dirs: Vec<PathBuf>,
     load_probe: Mutex<Option<Result<Arc<LibMpv>, String>>>,
-    instance: Mutex<Option<MpvInstance>>,
+    instance: Mutex<Option<Arc<MpvInstance>>>,
     surface: Box<dyn NativeVideoSurface>,
+    mount_generation: std::sync::atomic::AtomicU64,
     state: Arc<Mutex<NativeVideoState>>,
     events: broadcast::Sender<NativeVideoState>,
     torrents: TorrentController,
@@ -258,6 +283,7 @@ impl NativeVideoController {
                 load_probe: Mutex::new(None),
                 instance: Mutex::new(None),
                 surface: create_platform_surface(),
+                mount_generation: std::sync::atomic::AtomicU64::new(0),
                 state: Arc::new(Mutex::new(NativeVideoState::default())),
                 events,
                 torrents,
@@ -278,6 +304,10 @@ impl NativeVideoController {
             .unwrap_or_default()
     }
 
+    pub fn current_mount_generation(&self) -> u64 {
+        self.inner.mount_generation.load(Ordering::Acquire)
+    }
+
     fn probe_libmpv(&self) -> Result<Arc<LibMpv>, String> {
         let mut guard = self
             .inner
@@ -293,6 +323,19 @@ impl NativeVideoController {
     }
 
     pub fn capabilities(&self) -> VideoBackendCapabilities {
+        if !self.inner.surface.is_supported() {
+            return VideoBackendCapabilities {
+                active_backend: "html5".into(),
+                libmpv_available: false,
+                libmpv_version: None,
+                loaded_path: None,
+                surface_backend: self.inner.surface.backend_name().into(),
+                fallback_reason: Some(format!(
+                    "Native GPU underlay ({}) is not yet enabled on this OS; using HTML5 <video>",
+                    self.inner.surface.backend_name()
+                )),
+            };
+        }
         match self.probe_libmpv() {
             Ok(lib) => VideoBackendCapabilities {
                 active_backend: "libmpv".into(),
@@ -319,14 +362,14 @@ impl NativeVideoController {
         }
     }
 
-    fn ensure_instance(&self) -> Result<(Arc<LibMpv>, *mut mpv_handle), DbError> {
+    fn ensure_instance(&self) -> Result<Arc<MpvInstance>, DbError> {
         let mut guard = self
             .inner
             .instance
             .lock()
             .map_err(|_| DbError::Validation("mpv controller lock poisoned".into()))?;
         if let Some(inst) = guard.as_ref() {
-            return Ok((Arc::clone(&inst.lib), inst.handle));
+            return Ok(Arc::clone(inst));
         }
 
         let lib = self.probe_libmpv().map_err(DbError::Validation)?;
@@ -349,7 +392,14 @@ impl NativeVideoController {
         for (k, v) in options {
             let kc = CString::new(k).unwrap();
             let vc = CString::new(v).unwrap();
-            unsafe { (lib.set_option_string)(handle, kc.as_ptr(), vc.as_ptr()) };
+            let rc = unsafe { (lib.set_option_string)(handle, kc.as_ptr(), vc.as_ptr()) };
+            if rc < 0 && matches!(k, "vo" | "sub-visibility") {
+                unsafe { (lib.terminate_destroy)(handle) };
+                return Err(DbError::Validation(format!(
+                    "mpv_set_option_string('{k}') failed: {}",
+                    lib.err_to_string(rc)
+                )));
+            }
         }
 
         let init_rc = unsafe { (lib.initialize)(handle) };
@@ -365,7 +415,15 @@ impl NativeVideoController {
             TorrentStreamRegistry::new(self.inner.runtime.clone(), self.inner.torrents.clone());
         let proto = c"kyaru-torrent";
         let reg_ptr = Arc::as_ptr(&stream_registry) as *mut c_void;
-        let _ = unsafe { (lib.stream_cb_add_ro)(handle, proto.as_ptr(), reg_ptr, Some(open_ro_cb)) };
+        let cb_rc =
+            unsafe { (lib.stream_cb_add_ro)(handle, proto.as_ptr(), reg_ptr, Some(open_ro_cb)) };
+        if cb_rc < 0 {
+            unsafe { (lib.terminate_destroy)(handle) };
+            return Err(DbError::Validation(format!(
+                "mpv_stream_cb_add_ro failed: {}",
+                lib.err_to_string(cb_rc)
+            )));
+        }
 
         // Observe all playback, cache, track, and live-subtitle properties.
         let observed: &[(&str, i32)] = &[
@@ -385,7 +443,14 @@ impl NativeVideoController {
         ];
         for (name, fmt) in observed {
             let cname = CString::new(*name).unwrap();
-            unsafe { (lib.observe_property)(handle, 0, cname.as_ptr(), *fmt) };
+            let rc = unsafe { (lib.observe_property)(handle, 0, cname.as_ptr(), *fmt) };
+            if rc < 0 {
+                unsafe { (lib.terminate_destroy)(handle) };
+                return Err(DbError::Validation(format!(
+                    "mpv_observe_property('{name}') failed: {}",
+                    lib.err_to_string(rc)
+                )));
+            }
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -395,11 +460,11 @@ impl NativeVideoController {
         let thread_stop = Arc::clone(&stop_flag);
         let handle_addr = handle as usize;
 
-        let event_thread = std::thread::Builder::new()
+        let event_thread = match std::thread::Builder::new()
             .name("kyaru-mpv-events".into())
             .spawn(move || {
                 let ctx = handle_addr as *mut mpv_handle;
-                let mut last_time_emit = Instant::now() - TIME_POS_THROTTLE;
+                let mut last_time_emit: Option<Instant> = None;
                 while !thread_stop.load(Ordering::Acquire) {
                     let ev_ptr = unsafe { (thread_lib.wait_event)(ctx, 0.25) };
                     if ev_ptr.is_null() {
@@ -449,8 +514,11 @@ impl NativeVideoController {
                                 continue;
                             }
                             if is_time_pos {
-                                if last_time_emit.elapsed() >= TIME_POS_THROTTLE {
-                                    last_time_emit = Instant::now();
+                                let should_emit = last_time_emit
+                                    .map(|prev| prev.elapsed() >= TIME_POS_THROTTLE)
+                                    .unwrap_or(true);
+                                if should_emit {
+                                    last_time_emit = Some(Instant::now());
                                     if let Ok(st) = thread_state.lock() {
                                         let _ = thread_events.send(st.clone());
                                     }
@@ -462,23 +530,39 @@ impl NativeVideoController {
                         _ => {}
                     }
                 }
-            })
-            .map_err(|e| DbError::Validation(format!("Failed to spawn mpv event thread: {e}")))?;
+            }) {
+            Ok(jh) => jh,
+            Err(e) => {
+                unsafe { (lib.terminate_destroy)(handle) };
+                return Err(DbError::Validation(format!(
+                    "Failed to spawn mpv event thread: {e}"
+                )));
+            }
+        };
 
-        let inst = MpvInstance {
-            lib: Arc::clone(&lib),
+        let inst = Arc::new(MpvInstance {
+            lib,
             handle,
             stream_registry,
             stop_flag,
-            event_thread: Some(event_thread),
-        };
-        *guard = Some(inst);
-        Ok((lib, handle))
+            event_thread: Mutex::new(Some(event_thread)),
+        });
+        *guard = Some(Arc::clone(&inst));
+        Ok(inst)
     }
 
     pub fn mount(&self, window: &WebviewWindow, rect: SurfaceRect) -> Result<NativeVideoState, DbError> {
-        let (lib, handle) = self.ensure_instance()?;
-        self.inner.surface.mount(window, lib, handle, rect)?;
+        if !self.inner.surface.is_supported() {
+            return Err(DbError::Validation(format!(
+                "Native GPU underlay ({}) is not supported on this OS",
+                self.inner.surface.backend_name()
+            )));
+        }
+        let inst = self.ensure_instance()?;
+        self.inner
+            .surface
+            .mount(window, Arc::clone(&inst.lib), inst.handle, rect)?;
+        self.inner.mount_generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut st) = self.inner.state.lock() {
             st.mounted = true;
             st.error = None;
@@ -499,8 +583,18 @@ impl NativeVideoController {
         unit_uid: &str,
         source_uri: &str,
         is_torrent_stream: bool,
+        expected_generation: Option<u64>,
     ) -> Result<NativeVideoLoadResult, DbError> {
-        let (lib, handle) = self.ensure_instance()?;
+        if let Some(expected) = expected_generation {
+            if !self.inner.surface.is_mounted()
+                || self.inner.mount_generation.load(Ordering::Acquire) != expected
+            {
+                return Err(DbError::Validation(
+                    "Native video surface unmounted before load completed".into(),
+                ));
+            }
+        }
+        let inst = self.ensure_instance()?;
         if let Ok(mut st) = self.inner.state.lock() {
             st.unit_uid = Some(unit_uid.to_string());
             st.source_uri = Some(source_uri.to_string());
@@ -513,7 +607,7 @@ impl NativeVideoController {
             st.tracks.clear();
             st.error = None;
         }
-        self.send_command(&lib, handle, &["loadfile", source_uri, "replace"])?;
+        self.send_command(&inst.lib, inst.handle, &["loadfile", source_uri, "replace"])?;
         self.emit_state();
         Ok(NativeVideoLoadResult {
             unit_uid: unit_uid.to_string(),
@@ -524,44 +618,46 @@ impl NativeVideoController {
     }
 
     pub fn command(&self, cmd: NativeVideoCommand) -> Result<NativeVideoState, DbError> {
-        let (lib, handle) = self.ensure_instance()?;
+        let inst = self.ensure_instance()?;
+        let lib = &inst.lib;
+        let handle = inst.handle;
         match cmd {
             NativeVideoCommand::Play => {
-                self.set_prop_string(&lib, handle, "pause", "no")?;
+                self.set_prop_string(lib, handle, "pause", "no")?;
             }
             NativeVideoCommand::Pause => {
-                self.set_prop_string(&lib, handle, "pause", "yes")?;
+                self.set_prop_string(lib, handle, "pause", "yes")?;
             }
             NativeVideoCommand::TogglePause => {
-                self.send_command(&lib, handle, &["cycle", "pause"])?;
+                self.send_command(lib, handle, &["cycle", "pause"])?;
             }
             NativeVideoCommand::Seek { seconds } => {
                 let s = format!("{:.3}", seconds.max(0.0));
-                self.send_command(&lib, handle, &["seek", &s, "absolute"])?;
+                self.send_command(lib, handle, &["seek", &s, "absolute"])?;
             }
             NativeVideoCommand::SetSpeed { speed } => {
                 let s = format!("{:.3}", speed.clamp(0.25, 4.0));
-                self.set_prop_string(&lib, handle, "speed", &s)?;
+                self.set_prop_string(lib, handle, "speed", &s)?;
             }
             NativeVideoCommand::SetVolume { volume } => {
                 let v = format!("{:.1}", volume.clamp(0.0, 150.0));
-                self.set_prop_string(&lib, handle, "volume", &v)?;
+                self.set_prop_string(lib, handle, "volume", &v)?;
             }
             NativeVideoCommand::SetMute { muted } => {
-                self.set_prop_string(&lib, handle, "mute", if muted { "yes" } else { "no" })?;
+                self.set_prop_string(lib, handle, "mute", if muted { "yes" } else { "no" })?;
             }
             NativeVideoCommand::SetAudioTrack { track_id } => {
                 let id = track_id.to_string();
-                self.set_prop_string(&lib, handle, "aid", &id)?;
+                self.set_prop_string(lib, handle, "aid", &id)?;
             }
             NativeVideoCommand::SetSubtitleTrack { track_id } => {
                 let val = track_id
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| "no".to_string());
-                self.set_prop_string(&lib, handle, "sid", &val)?;
+                self.set_prop_string(lib, handle, "sid", &val)?;
             }
             NativeVideoCommand::Stop => {
-                self.send_command(&lib, handle, &["stop"])?;
+                self.send_command(lib, handle, &["stop"])?;
                 if let Ok(mut st) = self.inner.state.lock() {
                     st.loaded = false;
                     st.paused = true;
@@ -576,13 +672,16 @@ impl NativeVideoController {
     /// Captures the current raw video frame from `mpv` (`["screenshot-raw", "video"]`),
     /// downscales to `max_width` (default 1280px), and returns a WebP data URL.
     pub fn capture_frame_webp(&self, max_width: Option<u32>) -> Result<String, DbError> {
-        let guard = self
-            .inner
-            .instance
-            .lock()
-            .map_err(|_| DbError::Validation("mpv controller lock poisoned".into()))?;
-        let Some(inst) = guard.as_ref() else {
-            return Err(DbError::Validation("Native video player is not active".into()));
+        let inst = {
+            let guard = self
+                .inner
+                .instance
+                .lock()
+                .map_err(|_| DbError::Validation("mpv controller lock poisoned".into()))?;
+            guard
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(|| DbError::Validation("Native video player is not active".into()))?
         };
 
         let c_cmd = CString::new("screenshot-raw").unwrap();
@@ -625,17 +724,23 @@ impl NativeVideoController {
     }
 
     /// Deadlock-free unmount & teardown:
-    /// 1. Unregister render callback & destroy `mpv_render_context` on GL thread.
+    /// 1. Advance mount generation so stale async loads are discarded.
     /// 2. Stop playback and cancel all active `kyaru-torrent://` streams.
-    /// 3. Reset visible state (keeps the mpv handle reusable until app shutdown).
+    /// 3. Unregister render callback & destroy `mpv_render_context` on GL thread.
+    /// 4. Reset visible state (keeps the mpv handle reusable until app shutdown).
     pub fn unmount(&self, window: &WebviewWindow) -> Result<(), DbError> {
-        let _ = self.inner.surface.unmount(window);
-        if let Ok(guard) = self.inner.instance.lock() {
-            if let Some(inst) = guard.as_ref() {
-                inst.stream_registry.cancel_all();
-                let _ = self.send_command(&inst.lib, inst.handle, &["stop"]);
-            }
+        self.inner.mount_generation.fetch_add(1, Ordering::AcqRel);
+        let inst = self
+            .inner
+            .instance
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone));
+        if let Some(inst) = inst {
+            inst.stream_registry.cancel_all();
+            let _ = self.send_command(&inst.lib, inst.handle, &["stop"]);
         }
+        let _ = self.inner.surface.unmount(window);
         if let Ok(mut st) = self.inner.state.lock() {
             *st = NativeVideoState::default();
         }
@@ -644,20 +749,17 @@ impl NativeVideoController {
     }
 
     /// Full process shutdown teardown:
-    /// render callback off -> destroy render context -> cancel streams -> wake/join observer -> terminate_destroy.
+    /// advance generation -> render callback off & destroy render context ->
+    /// cancel streams -> wake/join observer -> terminate_destroy on last Arc drop.
     pub fn shutdown(&self, window: Option<&WebviewWindow>) {
+        self.inner.mount_generation.fetch_add(1, Ordering::AcqRel);
         if let Some(w) = window {
             let _ = self.inner.surface.unmount(w);
         }
         let taken = self.inner.instance.lock().ok().and_then(|mut g| g.take());
-        if let Some(mut inst) = taken {
-            inst.stop_flag.store(true, Ordering::Release);
-            inst.stream_registry.cancel_all();
-            unsafe { (inst.lib.wakeup)(inst.handle) };
-            if let Some(jh) = inst.event_thread.take() {
-                let _ = jh.join();
-            }
-            unsafe { (inst.lib.terminate_destroy)(inst.handle) };
+        if let Some(inst) = taken {
+            inst.stop_event_thread();
+            drop(inst);
         }
     }
 
@@ -708,12 +810,15 @@ unsafe fn extract_screenshot_node(node: &mpv_node, max_width: Option<u32>) -> Re
         return Err(DbError::Validation("Unexpected screenshot-raw response format".into()));
     }
     let list = &*node.u.list;
+    if list.num <= 0 || list.keys.is_null() || list.values.is_null() {
+        return Err(DbError::Validation("Empty screenshot-raw map".into()));
+    }
     let mut w: u32 = 0;
     let mut h: u32 = 0;
     let mut stride: usize = 0;
     let mut data_slice: Option<&[u8]> = None;
 
-    for i in 0..list.num as usize {
+    for i in 0..list.num.max(0) as usize {
         let key_ptr = *list.keys.add(i);
         if key_ptr.is_null() {
             continue;

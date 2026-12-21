@@ -1808,6 +1808,7 @@ pub async fn native_video_load_cmd(
     native_video: State<'_, crate::mpv::NativeVideoController>,
     unit_uid: String,
 ) -> Result<crate::mpv::NativeVideoLoadResult, DbError> {
+    let mount_gen = native_video.current_mount_generation();
     let uid_lookup = unit_uid.clone();
     let unit = db
         .read(move |conn| crate::db::library::get_unit_by_uid(conn, &uid_lookup))
@@ -1819,19 +1820,24 @@ pub async fn native_video_load_cmd(
     }
     if crate::video::is_youtube_url(trimmed) {
         let resolved = crate::video::resolve_youtube_stream_url(trimmed).await?;
-        return native_video.load_source(&unit_uid, &resolved, false);
+        return native_video.load_source(&unit_uid, &resolved, false, Some(mount_gen));
     }
     if let Ok(Some(path)) =
         crate::media_assets::resolve_unit_backing_file(&unit, media_store.inner())
     {
         if let Some((info_hash, file_index, _size)) = torrents.incomplete_stream_target(&path) {
             let torrent_uri = format!("kyaru-torrent://{info_hash}/{file_index}");
-            return native_video.load_source(&unit_uid, &torrent_uri, true);
+            return native_video.load_source(&unit_uid, &torrent_uri, true, Some(mount_gen));
         }
-        return native_video.load_source(&unit_uid, &path.to_string_lossy(), false);
+        return native_video.load_source(
+            &unit_uid,
+            &path.to_string_lossy(),
+            false,
+            Some(mount_gen),
+        );
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return native_video.load_source(&unit_uid, trimmed, false);
+        return native_video.load_source(&unit_uid, trimmed, false, Some(mount_gen));
     }
     Err(DbError::Validation("Video file is not available locally".into()))
 }

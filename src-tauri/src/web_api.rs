@@ -3096,6 +3096,11 @@ struct ExtractEmbeddedSubtitlePayload {
     track_index: usize,
 }
 
+fn mkv_extract_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
 async fn extract_embedded_unit_subtitle_handler(
     State(state): State<AppState>,
     Path(uid): Path<String>,
@@ -3114,6 +3119,10 @@ async fn extract_embedded_unit_subtitle_handler(
                 "No local video file bound for this unit".into(),
             ))
         })?;
+    let _permit = mkv_extract_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| ApiError(DbError::Validation("Subtitle extractor unavailable".into())))?;
     let track_index = payload.track_index;
     let extracted = tokio::task::spawn_blocking(move || {
         crate::mpv::mkv::extract_mkv_subtitle_path(&path, track_index)

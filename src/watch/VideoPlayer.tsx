@@ -80,8 +80,11 @@ export function VideoPlayer({
   const lastHoverScanRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
   const seenCuesRef = useRef<Set<string>>(new Set());
   const pausedByLookupRef = useRef(false);
+  const autoExtractedUnitRef = useRef<string | null>(null);
+  const userChoseSubRef = useRef(false);
 
   const [subTrack, setSubTrack] = useState<VideoSubtitleTrack | null>(null);
+  const [subsHydrated, setSubsHydrated] = useState(false);
   const [subError, setSubError] = useState<string | null>(null);
   const [uploadingSub, setUploadingSub] = useState(false);
   const [extractingTrackId, setExtractingTrackId] = useState<number | null>(null);
@@ -190,8 +193,12 @@ export function VideoPlayer({
     setLookupContext(null);
     setAbLoop(null);
     setSubError(null);
+    setSubTrack(null);
+    setSubsHydrated(false);
     setSelectedCueIndices([]);
     seenCuesRef.current = new Set();
+    userChoseSubRef.current = false;
+    autoExtractedUnitRef.current = null;
 
     void Promise.all([
       services.getUnitSubtitles(unit.uid).catch(() => null),
@@ -199,6 +206,7 @@ export function VideoPlayer({
     ]).then(([subs, dCfg]) => {
       if (!active) return;
       setSubTrack(subs);
+      setSubsHydrated(true);
       if (dCfg) setDictConfig(dCfg);
     });
 
@@ -208,6 +216,58 @@ export function VideoPlayer({
   }, [services, unit.uid]);
 
   const cues: SubtitleCue[] = useMemo(() => subTrack?.cues ?? [], [subTrack]);
+
+  // Auto-extract the preferred Japanese (or first non-bitmap) embedded MKV
+  // subtitle track once per local unit when no external subtitles are paired.
+  useEffect(() => {
+    if (backend !== "libmpv" || !subsHydrated || isTorrentStream) return;
+    if (userChoseSubRef.current || autoExtractedUnitRef.current === unit.uid) return;
+    if (cues.length > 0 || embeddedSubtitleTracks.length === 0) return;
+
+    const textTracks = embeddedSubtitleTracks.filter((t) => !t.isBitmap);
+    if (textTracks.length === 0) return;
+
+    const preferred =
+      textTracks.find(
+        (t) =>
+          /^(ja|jpn)$/i.test(t.lang ?? "") ||
+          /jp|jap|日本語/i.test(t.title ?? ""),
+      ) ?? textTracks[0];
+    const embeddedIndex = embeddedSubtitleTracks.findIndex(
+      (t) => t.id === preferred.id,
+    );
+    if (embeddedIndex < 0) return;
+
+    autoExtractedUnitRef.current = unit.uid;
+    let active = true;
+    setNativeSubtitleTrack(preferred.id);
+    setExtractingTrackId(preferred.id);
+    void services
+      .extractEmbeddedUnitSubtitle(unit.uid, embeddedIndex)
+      .then((extracted) => {
+        if (!active || userChoseSubRef.current) return;
+        setSubTrack(extracted);
+      })
+      .catch(() => {
+        // Non-fatal during automatic discovery; user can still select manually.
+      })
+      .finally(() => {
+        if (active) setExtractingTrackId(null);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [
+    backend,
+    cues.length,
+    embeddedSubtitleTracks,
+    isTorrentStream,
+    services,
+    setNativeSubtitleTrack,
+    subsHydrated,
+    unit.uid,
+  ]);
 
   const activeCue = useMemo(() => {
     if (cues.length === 0) return null;
@@ -445,6 +505,7 @@ export function VideoPlayer({
 
   const handleUploadSubtitleFile = async (file: File | null) => {
     if (!file) return;
+    userChoseSubRef.current = true;
     setUploadingSub(true);
     setSubError(null);
     try {
@@ -464,9 +525,11 @@ export function VideoPlayer({
   };
 
   const handleSelectSubtitleOption = async (value: string) => {
+    userChoseSubRef.current = true;
     setSubError(null);
     if (value === "none") {
       setNativeSubtitleTrack(null);
+      setSubTrack(null);
       return;
     }
     if (value === "external") {
@@ -478,7 +541,11 @@ export function VideoPlayer({
     if (value.startsWith("embedded:")) {
       const trackId = Number(value.slice("embedded:".length));
       if (!Number.isFinite(trackId)) return;
-      const trackInfo = embeddedSubtitleTracks.find((t) => t.id === trackId);
+      const embeddedIndex = embeddedSubtitleTracks.findIndex(
+        (t) => t.id === trackId,
+      );
+      const trackInfo =
+        embeddedIndex >= 0 ? embeddedSubtitleTracks[embeddedIndex] : undefined;
       setNativeSubtitleTrack(trackId);
       if (trackInfo?.isBitmap) {
         setSubError(
@@ -494,7 +561,7 @@ export function VideoPlayer({
       try {
         const extracted = await services.extractEmbeddedUnitSubtitle(
           unit.uid,
-          Math.max(0, trackId - 1),
+          embeddedIndex >= 0 ? embeddedIndex : Math.max(0, trackId - 1),
         );
         setSubTrack(extracted);
       } catch (err) {
@@ -548,7 +615,6 @@ export function VideoPlayer({
     openLookup(combined.slice(0, scanLen), combined);
   };
 
-  const activeError = streamError ?? subError;
   const subSelectValue =
     selectedSubtitleTrackId != null
       ? `embedded:${selectedSubtitleTrackId}`
@@ -793,6 +859,27 @@ export function VideoPlayer({
         </div>
       )}
 
+      {/* Non-blocking Subtitle Warning Banner (opaque, dismissible) */}
+      {subError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 border-b border-rose-500/35 bg-[var(--m3-surface-lowest)] px-4 py-2 text-xs text-rose-300"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+            <span className="truncate">{subError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSubError(null)}
+            aria-label="Dismiss subtitle warning"
+            className="rounded-full p-1 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Main Split: Video Stage + Transcript Sidebar */}
       <div
         data-native-video-cutout="true"
@@ -801,14 +888,20 @@ export function VideoPlayer({
         {/* Video Column */}
         <div
           data-native-video-cutout="true"
-          className="flex min-h-0 min-w-0 flex-1 flex-col justify-between gap-3 p-4"
+          className={
+            backend === "libmpv"
+              ? "flex min-h-0 min-w-0 flex-1 flex-col justify-between gap-0 p-0"
+              : "flex min-h-0 min-w-0 flex-1 flex-col justify-between gap-3 p-4"
+          }
         >
           <div
             ref={stageRef}
             data-native-video-cutout="true"
             onClick={backend === "libmpv" ? togglePlayPause : undefined}
-            className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-2xl border border-[var(--border-subtle)] ${
-              backend === "libmpv" ? "bg-transparent cursor-pointer" : "bg-black"
+            className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden ${
+              backend === "libmpv"
+                ? "rounded-none border-0 bg-transparent cursor-pointer"
+                : "rounded-2xl border border-[var(--border-subtle)] bg-black"
             }`}
           >
             {loadingStream ? (
@@ -816,10 +909,10 @@ export function VideoPlayer({
                 <Loader2 className="h-4 w-4 animate-spin" />
                 Resolving video stream...
               </div>
-            ) : activeError ? (
+            ) : streamError ? (
               <div className="flex max-w-md items-start gap-2 rounded-2xl border border-rose-500/40 bg-rose-500/15 p-4 text-xs text-rose-200 backdrop-blur-sm">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{activeError}</span>
+                <span>{streamError}</span>
               </div>
             ) : backend === "libmpv" ? null : streamUrl ? (
               <video
@@ -860,134 +953,143 @@ export function VideoPlayer({
             )}
           </div>
 
-          {/* Inline Hachidori Lookup Card (opaque surface) */}
-          {lookupContext && dictConfig?.enabled !== false && (
-            <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3 shadow-lg">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <div className="truncate font-semibold text-[var(--m3-on-surface)]">
-                  Lookup: {lookupContext.query}
-                  {lookupContext.screenshotDataUrl && (
-                    <span className="ml-2 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-                      Frame captured
-                    </span>
-                  )}
+          {/* Opaque Bottom Dock: Lookup Card + Scrubber Controls */}
+          <div
+            className={
+              backend === "libmpv"
+                ? "flex flex-col gap-3 border-t border-[var(--border-subtle)] bg-[var(--m3-surface)] p-3"
+                : "flex flex-col gap-3"
+            }
+          >
+            {/* Inline Hachidori Lookup Card (opaque surface) */}
+            {lookupContext && dictConfig?.enabled !== false && (
+              <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3 shadow-lg">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="truncate font-semibold text-[var(--m3-on-surface)]">
+                    Lookup: {lookupContext.query}
+                    {lookupContext.screenshotDataUrl && (
+                      <span className="ml-2 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                        Frame captured
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={closeLookup}
+                    aria-label="Close lookup"
+                    className="rounded-full p-1 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={closeLookup}
-                  aria-label="Close lookup"
-                  className="rounded-full p-1 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <DictionaryPopup
-                services={services}
-                inline
-                recordTelemetry
-                context={{
-                  query: lookupContext.query,
-                  sentence: lookupContext.sentence,
-                  workUid,
-                  unitUid: unit.uid,
-                  sourceTitle: `${workTitle} ${unit.numberLabel}`.trim(),
-                  screenshotDataUrl: lookupContext.screenshotDataUrl ?? undefined,
-                }}
-                onClose={closeLookup}
-              />
-            </div>
-          )}
-
-          {/* Scrubber & Playback Controls (opaque surface) */}
-          <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3 text-xs">
-            <div className="flex items-center gap-3 font-mono">
-              <span className="w-12 text-right tabular-nums">
-                {formatTimestampSeconds(currentTime)}
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={Math.max(1, duration)}
-                step={0.1}
-                value={Math.min(currentTime, Math.max(1, duration))}
-                onChange={(e) => seekTo(Number(e.target.value))}
-                className="flex-1 cursor-pointer accent-[var(--m3-primary)]"
-              />
-              <span className="w-12 tabular-nums text-[var(--m3-on-surface-variant)]">
-                {formatTimestampSeconds(duration)}
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={togglePlayPause}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 font-semibold text-[var(--m3-on-primary)] cursor-pointer"
-                >
-                  {isPlaying ? (
-                    <Pause className="h-3.5 w-3.5" />
-                  ) : (
-                    <Play className="h-3.5 w-3.5" />
-                  )}
-                  {isPlaying ? "Pause" : "Play"}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleJumpPrevCue}
-                  className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 hover:bg-[var(--m3-surface-high)] cursor-pointer"
-                >
-                  Prev Cue
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleReplayCue}
-                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 hover:bg-[var(--m3-surface-high)] cursor-pointer"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  Replay
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleJumpNextCue}
-                  className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 hover:bg-[var(--m3-surface-high)] cursor-pointer"
-                >
-                  Next Cue
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleToggleAbLoop}
-                  className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 font-medium cursor-pointer ${
-                    abLoop
-                      ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
-                      : "border border-[var(--border-subtle)] bg-[var(--m3-surface)]"
-                  }`}
-                >
-                  <Repeat className="h-3 w-3" />
-                  {abLoop ? "A-B Loop: On" : "A-B Loop"}
-                </button>
-              </div>
-
-              <label className="flex items-center gap-1.5 text-[var(--m3-on-surface-variant)]">
-                <span>Speed</span>
-                <select
-                  value={playbackRate}
-                  onChange={(e) => {
-                    const rate = Number(e.target.value) || 1;
-                    setSpeed(rate);
+                <DictionaryPopup
+                  services={services}
+                  inline
+                  recordTelemetry
+                  context={{
+                    query: lookupContext.query,
+                    sentence: lookupContext.sentence,
+                    workUid,
+                    unitUid: unit.uid,
+                    sourceTitle: `${workTitle} ${unit.numberLabel}`.trim(),
+                    screenshotDataUrl: lookupContext.screenshotDataUrl ?? undefined,
                   }}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-1 text-xs text-[var(--m3-on-surface)]"
-                >
-                  <option value={0.75}>0.75×</option>
-                  <option value={1}>1.0×</option>
-                  <option value={1.25}>1.25×</option>
-                  <option value={1.5}>1.5×</option>
-                </select>
-              </label>
+                  onClose={closeLookup}
+                />
+              </div>
+            )}
+
+            {/* Scrubber & Playback Controls (opaque surface) */}
+            <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3 text-xs">
+              <div className="flex items-center gap-3 font-mono">
+                <span className="w-12 text-right tabular-nums">
+                  {formatTimestampSeconds(currentTime)}
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(1, duration)}
+                  step={0.1}
+                  value={Math.min(currentTime, Math.max(1, duration))}
+                  onChange={(e) => seekTo(Number(e.target.value))}
+                  className="flex-1 cursor-pointer accent-[var(--m3-primary)]"
+                />
+                <span className="w-12 tabular-nums text-[var(--m3-on-surface-variant)]">
+                  {formatTimestampSeconds(duration)}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={togglePlayPause}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 font-semibold text-[var(--m3-on-primary)] cursor-pointer"
+                  >
+                    {isPlaying ? (
+                      <Pause className="h-3.5 w-3.5" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5" />
+                    )}
+                    {isPlaying ? "Pause" : "Play"}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleJumpPrevCue}
+                    className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                  >
+                    Prev Cue
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleReplayCue}
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Replay
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleJumpNextCue}
+                    className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                  >
+                    Next Cue
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleToggleAbLoop}
+                    className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 font-medium cursor-pointer ${
+                      abLoop
+                        ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                        : "border border-[var(--border-subtle)] bg-[var(--m3-surface)]"
+                    }`}
+                  >
+                    <Repeat className="h-3 w-3" />
+                    {abLoop ? "A-B Loop: On" : "A-B Loop"}
+                  </button>
+                </div>
+
+                <label className="flex items-center gap-1.5 text-[var(--m3-on-surface-variant)]">
+                  <span>Speed</span>
+                  <select
+                    value={playbackRate}
+                    onChange={(e) => {
+                      const rate = Number(e.target.value) || 1;
+                      setSpeed(rate);
+                    }}
+                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-1 text-xs text-[var(--m3-on-surface)]"
+                  >
+                    <option value={0.75}>0.75×</option>
+                    <option value={1}>1.0×</option>
+                    <option value={1.25}>1.25×</option>
+                    <option value={1.5}>1.5×</option>
+                  </select>
+                </label>
+              </div>
             </div>
           </div>
         </div>

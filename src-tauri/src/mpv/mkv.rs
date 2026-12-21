@@ -5,15 +5,28 @@
 //! (`source: "embedded"`), and clearly flags bitmap codecs (`PGS`, `VobSub`,
 //! `DVBSUB`) as non-text.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use matroska_demuxer::{Frame, MatroskaFile, TrackType};
 use serde::{Deserialize, Serialize};
 
 use crate::db::error::DbError;
 use crate::video::{parse_subtitle_content, SubtitleCue};
+
+const MAX_EXTRACTED_CACHE_ENTRIES: usize = 16;
+
+type ExtractionCacheKey = (PathBuf, u64, u128, usize);
+
+fn extraction_cache() -> &'static Mutex<HashMap<ExtractionCacheKey, ExtractedMkvSubtitle>> {
+    static CACHE: OnceLock<Mutex<HashMap<ExtractionCacheKey, ExtractedMkvSubtitle>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,24 +96,56 @@ fn format_ass_timestamp(seconds: f64) -> String {
 }
 
 /// Converts a Matroska ASS/SSA block payload (`ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`)
-/// into a standard ASS `Dialogue:` event line.
+/// into a standard ASS `Dialogue:` event line, with a resilient fallback for shorter legacy SSA blocks.
 fn mkv_ass_block_to_dialogue(raw: &str, start_s: f64, end_s: f64) -> Option<String> {
-    // Strip leading ReadOrder, then split into Layer + 7 fields + Text.
-    let (_read_order, rest) = raw.split_once(',')?;
-    let mut parts = rest.splitn(8, ',');
-    let layer = parts.next()?.trim();
-    let style = parts.next()?.trim();
-    let name = parts.next()?.trim();
-    let margin_l = parts.next()?.trim();
-    let margin_r = parts.next()?.trim();
-    let margin_v = parts.next()?.trim();
-    let effect = parts.next()?.trim();
-    let text = parts.next()?;
-    Some(format!(
-        "Dialogue: {layer},{},{},{style},{name},{margin_l},{margin_r},{margin_v},{effect},{text}",
-        format_ass_timestamp(start_s),
-        format_ass_timestamp(end_s)
-    ))
+    let start_ts = format_ass_timestamp(start_s);
+    let end_ts = format_ass_timestamp(end_s);
+    if let Some((_read_order, rest)) = raw.split_once(',') {
+        let mut parts = rest.splitn(8, ',');
+        if let (
+            Some(layer),
+            Some(style),
+            Some(name),
+            Some(margin_l),
+            Some(margin_r),
+            Some(margin_v),
+            Some(effect),
+            Some(text),
+        ) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) {
+            return Some(format!(
+                "Dialogue: {},{start_ts},{end_ts},{},{},{},{},{},{},{text}",
+                layer.trim(),
+                style.trim(),
+                name.trim(),
+                margin_l.trim(),
+                margin_r.trim(),
+                margin_v.trim(),
+                effect.trim(),
+            ));
+        }
+        // Fallback for non-standard/legacy SSA blocks with fewer comma fields:
+        // preserve the final text payload instead of silently dropping the cue.
+        let fallback_text = rest.rsplit_once(',').map(|(_, t)| t).unwrap_or(rest).trim();
+        if !fallback_text.is_empty() {
+            return Some(format!(
+                "Dialogue: 0,{start_ts},{end_ts},Default,,0,0,0,,{fallback_text}"
+            ));
+        }
+    }
+    let plain = raw.trim();
+    if plain.is_empty() {
+        return None;
+    }
+    Some(format!("Dialogue: 0,{start_ts},{end_ts},Default,,0,0,0,,{plain}"))
 }
 
 /// Lists subtitle tracks in a Matroska file on disk.
@@ -154,15 +199,41 @@ pub struct ExtractedMkvSubtitle {
     pub cues: Vec<SubtitleCue>,
 }
 
-/// Extracts an embedded text subtitle track from a Matroska file on disk.
+/// Extracts an embedded text subtitle track from a Matroska file on disk,
+/// caching results by `(canonical_path, size, mtime, track_selector)` to avoid
+/// repeatedly scanning multi-GB files.
 /// `track_selector` accepts either the 0-based subtitle track index or the
 /// 1-based Matroska track number if no subtitle track matched by index.
 pub fn extract_mkv_subtitle_path(
     path: &Path,
     track_selector: usize,
 ) -> Result<ExtractedMkvSubtitle, DbError> {
+    let meta = std::fs::metadata(path)?;
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let cache_key: ExtractionCacheKey = (canonical, meta.len(), mtime_ms, track_selector);
+
+    if let Ok(cache) = extraction_cache().lock() {
+        if let Some(hit) = cache.get(&cache_key) {
+            return Ok(hit.clone());
+        }
+    }
+
     let file = File::open(path)?;
-    extract_mkv_subtitle(BufReader::new(file), track_selector)
+    let extracted = extract_mkv_subtitle(BufReader::new(file), track_selector)?;
+
+    if let Ok(mut cache) = extraction_cache().lock() {
+        if cache.len() >= MAX_EXTRACTED_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(cache_key, extracted.clone());
+    }
+    Ok(extracted)
 }
 
 pub fn extract_mkv_subtitle<R: Read + Seek>(
@@ -432,5 +503,14 @@ mod tests {
         assert!(!tracks[0].is_text);
         let err = extract_mkv_subtitle(Cursor::new(mkv), 0).unwrap_err();
         assert!(err.to_string().contains("bitmap"));
+    }
+
+    #[test]
+    fn extracts_legacy_short_ssa_block_without_dropping_cue() {
+        let payload = "1,0,Default,古い字幕テスト";
+        let mkv = build_synthetic_mkv("S_TEXT/SSA", payload.as_bytes(), b"[Script Info]\n");
+        let extracted = extract_mkv_subtitle(Cursor::new(mkv), 0).unwrap();
+        assert_eq!(extracted.cues.len(), 1);
+        assert_eq!(extracted.cues[0].text, "古い字幕テスト");
     }
 }
