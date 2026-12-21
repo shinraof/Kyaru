@@ -92,6 +92,8 @@ pub struct NativeVideoState {
     pub audio_track_id: Option<i64>,
     pub subtitle_track_id: Option<i64>,
     pub live_sub_text: Option<String>,
+    pub live_sub_start: Option<f64>,
+    pub live_sub_end: Option<f64>,
     pub tracks: Vec<NativeMediaTrack>,
     pub error: Option<String>,
 }
@@ -116,6 +118,8 @@ impl Default for NativeVideoState {
             audio_track_id: None,
             subtitle_track_id: None,
             live_sub_text: None,
+            live_sub_start: None,
+            live_sub_end: None,
             tracks: Vec::new(),
             error: None,
         }
@@ -440,6 +444,8 @@ impl NativeVideoController {
             ("aid", MPV_FORMAT_INT64),
             ("sid", MPV_FORMAT_INT64),
             ("sub-text", MPV_FORMAT_STRING),
+            ("sub-start", MPV_FORMAT_DOUBLE),
+            ("sub-end", MPV_FORMAT_DOUBLE),
         ];
         for (name, fmt) in observed {
             let cname = CString::new(*name).unwrap();
@@ -928,6 +934,16 @@ unsafe fn apply_property_change(
                 let s = CStr::from_ptr(ptr).to_string_lossy().trim().to_string();
                 (!s.is_empty()).then_some(s)
             };
+            return true;
+        }
+        ("sub-start", MPV_FORMAT_DOUBLE) => {
+            let v = *(data as *const c_double);
+            st.live_sub_start = (v.is_finite() && v >= 0.0).then_some(v);
+            return true;
+        }
+        ("sub-end", MPV_FORMAT_DOUBLE) => {
+            let v = *(data as *const c_double);
+            st.live_sub_end = (v.is_finite() && v >= 0.0).then_some(v);
             return true;
         }
         ("track-list", MPV_FORMAT_NODE) => {

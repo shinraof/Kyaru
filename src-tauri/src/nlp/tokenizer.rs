@@ -6,13 +6,24 @@ use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
 use lindera::analysis::tokenizer::Tokenizer;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::db::{DbError, DbHandle, DbPriority};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedToken {
+    pub headword: String,
+    pub reading: String,
+    pub pos: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpannedToken {
+    pub start_utf16: usize,
+    pub end_utf16: usize,
+    pub surface: String,
     pub headword: String,
     pub reading: String,
     pub pos: String,
@@ -102,6 +113,79 @@ impl JapaneseTokenizer {
         }
 
         Ok((out, kanji_chars))
+    }
+
+    /// Tokenizes `text` and returns tokens with exact UTF-16 character spans
+    /// relative to the original (untrimmed) `text`. Does not alter `tokenize_text`.
+    pub fn tokenize_with_spans(&self, text: &str) -> Result<Vec<SpannedToken>, DbError> {
+        if text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut tokens = self
+            .tokenizer
+            .tokenize(text)
+            .map_err(|e| DbError::Validation(format!("Lindera tokenization error: {e}")))?;
+
+        let mut out = Vec::with_capacity(tokens.len());
+        for tok in tokens.iter_mut() {
+            let raw_surface = tok.surface.as_ref();
+            let byte_start = tok.byte_start;
+            let byte_end = tok.byte_end.min(text.len());
+            if byte_start >= byte_end || byte_end > text.len() {
+                continue;
+            }
+            if !text.is_char_boundary(byte_start) || !text.is_char_boundary(byte_end) {
+                continue;
+            }
+            let leading_ws = raw_surface.len() - raw_surface.trim_start().len();
+            let trailing_ws = raw_surface.len() - raw_surface.trim_end().len();
+            let adj_start = byte_start.saturating_add(leading_ws);
+            let adj_end = byte_end.saturating_sub(trailing_ws);
+            if adj_start >= adj_end {
+                continue;
+            }
+            let surface = raw_surface.trim().to_string();
+            if surface.is_empty() {
+                continue;
+            }
+
+            let details = tok.details();
+            let pos = details.first().map(|s| s.trim()).unwrap_or("");
+            if matches!(pos, "記号" | "補助記号" | "フィラー" | "UNK") {
+                continue;
+            }
+            if surface.chars().all(|c| !is_japanese_or_alnum(c)) {
+                continue;
+            }
+
+            let raw_lemma = details
+                .get(6)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && *s != "*")
+                .unwrap_or(&surface);
+            let raw_reading = details
+                .get(7)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && *s != "*")
+                .unwrap_or(raw_lemma);
+            let reading = normalize_ipadic_lemma_reading(&surface, raw_lemma, raw_reading);
+            let headword = raw_lemma.to_string();
+
+            let start_utf16 = text[..adj_start].encode_utf16().count();
+            let end_utf16 = start_utf16 + text[adj_start..adj_end].encode_utf16().count();
+
+            out.push(SpannedToken {
+                start_utf16,
+                end_utf16,
+                surface,
+                headword,
+                reading,
+                pos: pos.to_string(),
+            });
+        }
+
+        Ok(out)
     }
 }
 
@@ -585,5 +669,22 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn tokenize_with_spans_aligns_utf16_including_surrogates() {
+        let tok = JapaneseTokenizer::global().unwrap();
+        let text = "  🎵 猫を見た。";
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let spans = tok.tokenize_with_spans(text).unwrap();
+        assert!(!spans.is_empty());
+        for sp in &spans {
+            let sliced = String::from_utf16(&utf16[sp.start_utf16..sp.end_utf16]).unwrap();
+            assert_eq!(sliced, sp.surface, "span mismatch for {sp:?}");
+        }
+        let saw = spans.iter().find(|s| s.surface == "見").unwrap();
+        assert_eq!(saw.headword, "見る");
+        assert_eq!(saw.reading, "みる");
+        assert_eq!(saw.pos, "動詞");
     }
 }

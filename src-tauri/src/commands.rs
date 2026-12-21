@@ -1907,3 +1907,133 @@ pub fn capture_native_video_frame_cmd(
 ) -> Result<String, DbError> {
     native_video.capture_frame_webp(max_width)
 }
+
+// ---------------------------------------------------------------------------
+// Watch subtitle annotations, cue media slicing & Update Last Card
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn annotate_subtitle_cues_cmd(
+    db: State<'_, DbHandle>,
+    req: crate::watch_mining::AnnotateSubtitleCuesRequest,
+) -> Result<crate::watch_mining::AnnotateSubtitleCuesResponse, DbError> {
+    crate::watch_mining::annotate_subtitle_cues(db.inner(), req).await
+}
+
+#[tauri::command]
+pub async fn get_watch_mining_settings_cmd(
+    db: State<'_, DbHandle>,
+) -> Result<crate::watch_mining::WatchMiningSettings, DbError> {
+    db.read(crate::watch_mining::WatchMiningSettings::load).await
+}
+
+#[tauri::command]
+pub async fn update_watch_mining_settings_cmd(
+    db: State<'_, DbHandle>,
+    settings: crate::watch_mining::WatchMiningSettings,
+) -> Result<crate::watch_mining::WatchMiningSettings, DbError> {
+    let device_id = db.device_id().to_string();
+    db.write(DbPriority::High, move |conn| settings.save(conn, &device_id))
+        .await
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractCueAudioRequest {
+    pub unit_uid: String,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    pub audio_stream_index: Option<usize>,
+    pub format: Option<crate::watch_mining::CueAudioFormat>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureCueAvifRequest {
+    pub unit_uid: String,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+}
+
+#[tauri::command]
+pub async fn extract_cue_audio_cmd(
+    db: State<'_, DbHandle>,
+    media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    torrents: State<'_, crate::torrent::TorrentController>,
+    req: ExtractCueAudioRequest,
+) -> Result<crate::watch_mining::ExtractedCueMedia, DbError> {
+    let uid_lookup = req.unit_uid.clone();
+    let (unit, cfg) = db
+        .read(move |conn| {
+            Ok((
+                crate::db::library::get_unit_by_uid(conn, &uid_lookup)?,
+                crate::watch_mining::WatchMiningSettings::load(conn)?,
+            ))
+        })
+        .await?;
+    let path = crate::media_assets::resolve_unit_backing_file(&unit, media_store.inner())?
+        .ok_or_else(|| DbError::NotFound("No local video file bound for this unit".into()))?;
+    if torrents.incomplete_stream_target(&path).is_some() {
+        return Err(DbError::Validation(
+            "Audio slicing is unavailable while the torrent is still downloading".into(),
+        ));
+    }
+    let fmt = req.format.unwrap_or(cfg.audio_format);
+    let idx = req.audio_stream_index.unwrap_or(0);
+    let start_seconds = req.start_seconds;
+    let end_seconds = req.end_seconds;
+    tokio::task::spawn_blocking(move || {
+        crate::watch_mining::extract_cue_audio_clip(&path, start_seconds, end_seconds, idx, fmt)
+    })
+    .await
+    .map_err(|e| DbError::Validation(format!("Audio clip task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn capture_cue_avif_cmd(
+    db: State<'_, DbHandle>,
+    media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    torrents: State<'_, crate::torrent::TorrentController>,
+    req: CaptureCueAvifRequest,
+) -> Result<crate::watch_mining::ExtractedCueMedia, DbError> {
+    let uid_lookup = req.unit_uid.clone();
+    let (unit, cfg) = db
+        .read(move |conn| {
+            Ok((
+                crate::db::library::get_unit_by_uid(conn, &uid_lookup)?,
+                crate::watch_mining::WatchMiningSettings::load(conn)?,
+            ))
+        })
+        .await?;
+    let path = crate::media_assets::resolve_unit_backing_file(&unit, media_store.inner())?
+        .ok_or_else(|| DbError::NotFound("No local video file bound for this unit".into()))?;
+    if torrents.incomplete_stream_target(&path).is_some() {
+        return Err(DbError::Validation(
+            "Animated AVIF capture is unavailable while the torrent is still downloading".into(),
+        ));
+    }
+    let start_seconds = req.start_seconds;
+    let end_seconds = req.end_seconds;
+    tokio::task::spawn_blocking(move || {
+        crate::watch_mining::extract_animated_avif_clip(&path, start_seconds, end_seconds, &cfg)
+    })
+    .await
+    .map_err(|e| DbError::Validation(format!("Animated AVIF task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn update_last_anki_card_cmd(
+    db: State<'_, DbHandle>,
+    telemetry: State<'_, TelemetryRuntime>,
+    input: crate::dictionary::UpdateLastAnkiCardInput,
+) -> Result<crate::dictionary::UpdateLastAnkiCardResult, DbError> {
+    crate::dictionary::update_last_anki_card(db.inner(), telemetry.inner(), input).await
+}
+
+#[tauri::command]
+pub async fn browse_anki_note_cmd(
+    db: State<'_, DbHandle>,
+    note_id: i64,
+) -> Result<(), DbError> {
+    crate::dictionary::browse_anki_note(db.inner(), note_id).await
+}

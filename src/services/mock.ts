@@ -5919,7 +5919,7 @@ export function createMockServices(): AppServices {
         ankiNoteId: noteId,
         headword: input.headword,
         reading: input.reading ?? undefined,
-        hasAudio: false,
+        hasAudio: Boolean(input.audioDataUrl),
         hasScreenshot: Boolean(input.screenshotDataUrl),
       });
       return {
@@ -5927,6 +5927,7 @@ export function createMockServices(): AppServices {
         deckName: input.deckName || mockDictionaryConfig.ankiDeck || "Japanese::Mining",
         modelName: input.modelName || mockDictionaryConfig.ankiModel || "Lapis",
         headword: input.headword,
+        hasAudio: Boolean(input.audioDataUrl),
         hasScreenshot: Boolean(input.screenshotDataUrl),
       };
     },
@@ -6473,8 +6474,149 @@ export function createMockServices(): AppServices {
     async captureNativeVideoFrame() {
       return "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
     },
+    async annotateSubtitleCues(req) {
+      const cues: import("./types").AnnotatedSubtitleCue[] = [];
+      for (const cue of req.cues) {
+        const tokens: import("./types").SubtitleTokenAnnotation[] = [];
+        const addIfFound = (
+          word: string,
+          reading: string,
+          kind: import("./types").SubtitleAnnotationKind,
+          stats: {
+            lookupCount: number;
+            occurrenceCount: number;
+            inAnki: boolean;
+            lapses: number;
+            intervalDays: number;
+            queue: number | null;
+          },
+        ) => {
+          const idx = cue.text.indexOf(word);
+          if (idx >= 0) {
+            tokens.push({
+              startUtf16: idx,
+              endUtf16: idx + word.length,
+              surface: word,
+              headword: word,
+              reading,
+              pos: "名詞",
+              kind,
+              ...stats,
+            });
+          }
+        };
+        addIfFound("歳月", "さいげつ", "lapsed_anki", {
+          lookupCount: 3,
+          occurrenceCount: 12,
+          inAnki: true,
+          lapses: 2,
+          intervalDays: 4,
+          queue: 3,
+        });
+        addIfFound("魔王", "まおう", "lookup_leech", {
+          lookupCount: 4,
+          occurrenceCount: 7,
+          inAnki: false,
+          lapses: 0,
+          intervalDays: 0,
+          queue: null,
+        });
+        addIfFound("人間", "にんげん", "i1_target", {
+          lookupCount: 1,
+          occurrenceCount: 2,
+          inAnki: false,
+          lapses: 0,
+          intervalDays: 0,
+          queue: null,
+        });
+        if (tokens.length > 0) {
+          tokens.sort((a, b) => a.startUtf16 - b.startUtf16);
+          cues.push({ index: cue.index, tokens });
+        }
+      }
+      return { cues };
+    },
+    async getWatchMiningSettings() {
+      return { ...mockWatchMiningSettings };
+    },
+    async updateWatchMiningSettings(settings) {
+      mockWatchMiningSettings = { ...settings };
+      return { ...mockWatchMiningSettings };
+    },
+    async extractCueAudio(req) {
+      const ext = req.format ?? mockWatchMiningSettings.audioFormat;
+      const mimeType = ext === "opus" ? "audio/ogg" : "audio/mpeg";
+      return {
+        dataUrl: `data:${mimeType};base64,`,
+        mimeType,
+        ext,
+        byteLen: 0,
+      };
+    },
+    async captureCueAvif() {
+      return {
+        dataUrl:
+          "data:image/avif;base64,AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZg==",
+        mimeType: "image/avif",
+        ext: "avif",
+        byteLen: 24,
+      };
+    },
+    async updateLastAnkiCard(input) {
+      const noteId = 1_700_000_000_001;
+      const updatedFields: string[] = [];
+      if (input.sentence) {
+        updatedFields.push(
+          input.sentenceField || mockWatchMiningSettings.sentenceField || "Sentence",
+        );
+      }
+      if (input.screenshotDataUrl) {
+        updatedFields.push(
+          input.pictureField || mockWatchMiningSettings.pictureField || "Picture",
+        );
+      }
+      if (input.audioDataUrl) {
+        updatedFields.push(
+          input.sentenceAudioField ||
+            mockWatchMiningSettings.sentenceAudioField ||
+            "SentenceAudio",
+        );
+      }
+      await this.ingestMiningEvent({
+        workUid: input.workUid ?? undefined,
+        unitUid: input.unitUid ?? undefined,
+        ankiNoteId: noteId,
+        headword: "Last Card",
+        hasAudio: Boolean(input.audioDataUrl),
+        hasScreenshot: Boolean(input.screenshotDataUrl),
+      });
+      return {
+        ankiNoteId: noteId,
+        headword: "Last Card",
+        updatedFields,
+        hasAudio: Boolean(input.audioDataUrl),
+        hasScreenshot: Boolean(input.screenshotDataUrl),
+      };
+    },
+    async browseAnkiNote() {
+      // No-op in browser mock
+    },
   };
 }
+
+let mockWatchMiningSettings: import("./types").WatchMiningSettings = {
+  audioPadStartMs: 150,
+  audioPadEndMs: 250,
+  audioFormat: "mp3",
+  screenshotMode: "webp",
+  animatedAvifFps: 10,
+  animatedAvifMaxWidth: 640,
+  animatedAvifMaxDurationSec: 6,
+  pictureField: null,
+  sentenceAudioField: null,
+  sentenceField: null,
+  updateLastCardOverwrite: false,
+};
 
 const DEFAULT_MOCK_VIDEO_CUES: import("./types").SubtitleCue[] = [
   {

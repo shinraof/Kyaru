@@ -45,6 +45,8 @@ export interface VideoEngineApi {
   selectedAudioTrackId: number | null;
   selectedSubtitleTrackId: number | null;
   liveSubText: string | null;
+  liveSubStart: number | null;
+  liveSubEnd: number | null;
   togglePlayPause: () => void;
   play: () => void;
   pause: () => void;
@@ -125,6 +127,8 @@ export function useVideoEngine({
     number | null
   >(null);
   const [liveSubText, setLiveSubText] = useState<string | null>(null);
+  const [liveSubStart, setLiveSubStart] = useState<number | null>(null);
+  const [liveSubEnd, setLiveSubEnd] = useState<number | null>(null);
 
   const initialSeekDoneRef = useRef(false);
   const initialAudioAppliedRef = useRef(false);
@@ -175,6 +179,8 @@ export function useVideoEngine({
     setPlaybackRate(unitInitialPlayback?.playbackRate ?? 1.0);
     setTracks([]);
     setLiveSubText(null);
+    setLiveSubStart(null);
+    setLiveSubEnd(null);
     setPausedForCache(false);
     setBufferingPercent(0);
     setSelectedAudioTrackId(null);
@@ -200,6 +206,8 @@ export function useVideoEngine({
       setSelectedAudioTrackId(st.audioTrackId);
       setSelectedSubtitleTrackId(st.subtitleTrackId);
       setLiveSubText(st.liveSubText);
+      setLiveSubStart(st.liveSubStart ?? null);
+      setLiveSubEnd(st.liveSubEnd ?? null);
 
       // Handle A-B loop inside native mode
       const loopTarget = onAbLoopTickRef.current?.(st.timePos);
@@ -544,6 +552,8 @@ export function useVideoEngine({
     selectedAudioTrackId,
     selectedSubtitleTrackId,
     liveSubText,
+    liveSubStart,
+    liveSubEnd,
     togglePlayPause,
     play,
     pause,

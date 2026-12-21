@@ -20,6 +20,7 @@ pub mod theme;
 pub mod mpv;
 pub mod torrent;
 pub mod video;
+pub mod watch_mining;
 pub mod web_api;
 
 use tauri::http::{header, Method, Request, Response, StatusCode};
@@ -863,6 +864,13 @@ pub fn run() {
             commands::native_video_unmount_cmd,
             commands::extract_embedded_unit_subtitle_cmd,
             commands::capture_native_video_frame_cmd,
+            commands::annotate_subtitle_cues_cmd,
+            commands::get_watch_mining_settings_cmd,
+            commands::update_watch_mining_settings_cmd,
+            commands::extract_cue_audio_cmd,
+            commands::capture_cue_avif_cmd,
+            commands::update_last_anki_card_cmd,
+            commands::browse_anki_note_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Kyaru")

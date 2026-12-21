@@ -27,6 +27,12 @@ export interface DictionaryPopupContext {
   unitUid?: string;
   sourceTitle?: string;
   screenshotDataUrl?: string;
+  screenshotFilename?: string;
+  audioDataUrl?: string;
+  audioFilename?: string;
+  pictureField?: string;
+  sentenceAudioField?: string;
+  sentenceField?: string;
   anchor?: DictionaryPopupAnchor;
 }
 
@@ -183,6 +189,12 @@ export function DictionaryPopup({
         unitUid: context.unitUid || null,
         sourceTitle: context.sourceTitle || null,
         screenshotDataUrl: context.screenshotDataUrl || null,
+        screenshotFilename: context.screenshotFilename || null,
+        audioDataUrl: context.audioDataUrl || null,
+        audioFilename: context.audioFilename || null,
+        pictureField: context.pictureField || null,
+        sentenceAudioField: context.sentenceAudioField || null,
+        sentenceField: context.sentenceField || null,
       });
       setMinedMap((prev) => ({ ...prev, [idx]: mined }));
     } catch (err) {

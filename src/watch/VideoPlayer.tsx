@@ -18,10 +18,11 @@ import {
   Play,
   Repeat,
   RotateCcw,
-  Search,
   SlidersHorizontal,
+  Sparkles,
   Subtitles,
   Upload,
+  Volume2,
   X,
 } from "lucide-react";
 import { DictionaryPopup } from "../dictionary/DictionaryPopup";
@@ -36,11 +37,16 @@ import type {
   LiveStatsSnapshot,
   MediaCategory,
   MediaPlaybackProgress,
+  ScreenshotMode,
   SubtitleCue,
+  SubtitleTokenAnnotation,
   Unit,
   VideoSubtitleTrack,
+  WatchMiningSettings,
 } from "../services/types";
+import { formatCueRangeLabel, resolveCueTiming } from "./cueTiming";
 import { useVideoEngine } from "./useVideoEngine";
+import { VirtualizedTranscriptSidebar } from "./VirtualizedTranscriptSidebar";
 
 export interface VideoPlayerProps {
   services: AppServices;
@@ -89,6 +95,23 @@ export function VideoPlayer({
   const [uploadingSub, setUploadingSub] = useState(false);
   const [extractingTrackId, setExtractingTrackId] = useState<number | null>(null);
   const [dictConfig, setDictConfig] = useState<DictionaryConfig | null>(null);
+  const [miningSettings, setMiningSettings] = useState<WatchMiningSettings>({
+    audioPadStartMs: 150,
+    audioPadEndMs: 250,
+    audioFormat: "mp3",
+    screenshotMode: "webp",
+    animatedAvifFps: 10,
+    animatedAvifMaxWidth: 640,
+    animatedAvifMaxDurationSec: 6,
+    pictureField: null,
+    sentenceAudioField: null,
+    sentenceField: null,
+    updateLastCardOverwrite: false,
+  });
+  const [savingMiningSettings, setSavingMiningSettings] = useState(false);
+  const [annotationsByCue, setAnnotationsByCue] = useState<
+    Map<number, SubtitleTokenAnnotation[]>
+  >(() => new Map());
 
   // Subtitle & UI preferences
   const [subOffsetMs, setSubOffsetMs] = useState(
@@ -104,14 +127,35 @@ export function VideoPlayer({
   const [abLoop, setAbLoop] = useState<{ start: number; end: number } | null>(
     null,
   );
-  const [selectedCueIndices, setSelectedCueIndices] = useState<number[]>([]);
+  const [selectedRange, setSelectedRange] = useState<{
+    startIdx: number;
+    endIdx: number;
+  } | null>(null);
   const lastClickedCueRef = useRef<number | null>(null);
 
   // Lookup card state
   const [lookupContext, setLookupContext] = useState<{
     query: string;
     sentence: string;
+    cueIndex: number | null;
+    startNudgeMs: number;
+    endNudgeMs: number;
+    screenshotMode: ScreenshotMode;
     screenshotDataUrl: string | null;
+    screenshotFilename: string | null;
+    audioDataUrl: string | null;
+    audioFilename: string | null;
+    capturingAudio: boolean;
+    capturingAvif: boolean;
+    mediaNote: string | null;
+  } | null>(null);
+
+  // GSM-style Update Last Card toast
+  const [updatingLastCard, setUpdatingLastCard] = useState(false);
+  const [lastCardToast, setLastCardToast] = useState<{
+    message: string;
+    ankiNoteId?: number;
+    error?: boolean;
   } | null>(null);
 
   const persistProgress = useCallback(
@@ -176,6 +220,8 @@ export function VideoPlayer({
     selectedAudioTrackId,
     selectedSubtitleTrackId,
     liveSubText,
+    liveSubStart,
+    liveSubEnd,
     togglePlayPause: engineTogglePlayPause,
     play: enginePlay,
     pause: enginePause,
@@ -187,7 +233,7 @@ export function VideoPlayer({
     html5Handlers,
   } = engine;
 
-  // Load external subtitles + DictionaryConfig per unit
+  // Load external subtitles + DictionaryConfig + WatchMiningSettings per unit
   useEffect(() => {
     let active = true;
     setLookupContext(null);
@@ -195,7 +241,8 @@ export function VideoPlayer({
     setSubError(null);
     setSubTrack(null);
     setSubsHydrated(false);
-    setSelectedCueIndices([]);
+    setSelectedRange(null);
+    setAnnotationsByCue(new Map());
     seenCuesRef.current = new Set();
     userChoseSubRef.current = false;
     autoExtractedUnitRef.current = null;
@@ -203,11 +250,13 @@ export function VideoPlayer({
     void Promise.all([
       services.getUnitSubtitles(unit.uid).catch(() => null),
       services.getDictionaryConfig().catch(() => null),
-    ]).then(([subs, dCfg]) => {
+      services.getWatchMiningSettings().catch(() => null),
+    ]).then(([subs, dCfg, mCfg]) => {
       if (!active) return;
       setSubTrack(subs);
       setSubsHydrated(true);
       if (dCfg) setDictConfig(dCfg);
+      if (mCfg) setMiningSettings(mCfg);
     });
 
     return () => {
@@ -268,6 +317,35 @@ export function VideoPlayer({
     subsHydrated,
     unit.uid,
   ]);
+
+  // Fetch sparse inline token annotations (lapsed_anki, lookup_leech, i1_target)
+  useEffect(() => {
+    if (cues.length === 0) {
+      setAnnotationsByCue(new Map());
+      return;
+    }
+    let active = true;
+    void services
+      .annotateSubtitleCues({
+        cues: cues.map((c) => ({ index: c.index, text: c.text })),
+      })
+      .then((res) => {
+        if (!active) return;
+        const map = new Map<number, SubtitleTokenAnnotation[]>();
+        for (const row of res.cues) {
+          if (row.tokens.length > 0) {
+            map.set(row.index, row.tokens);
+          }
+        }
+        setAnnotationsByCue(map);
+      })
+      .catch(() => {
+        if (active) setAnnotationsByCue(new Map());
+      });
+    return () => {
+      active = false;
+    };
+  }, [cues, services]);
 
   const activeCue = useMemo(() => {
     if (cues.length === 0) return null;
@@ -350,29 +428,209 @@ export function VideoPlayer({
     engineTogglePlayPause();
   }, [engineTogglePlayPause]);
 
+  const activeAudioStreamIndex = useMemo(() => {
+    if (selectedAudioTrackId == null) return 0;
+    const idx = audioTracks.findIndex((t) => t.id === selectedAudioTrackId);
+    return idx >= 0 ? idx : 0;
+  }, [audioTracks, selectedAudioTrackId]);
+
   const openLookup = useCallback(
-    (query: string, sentence: string) => {
+    (query: string, sentence: string, cueIndex?: number | null) => {
       const trimmed = query.trim();
       if (!trimmed) return;
       if (autoPauseOnLookup && isPlaying) {
         enginePause();
         pausedByLookupRef.current = true;
       }
+      const mode = miningSettings.screenshotMode;
       setLookupContext({
         query: trimmed,
         sentence,
+        cueIndex: cueIndex ?? activeCue?.index ?? null,
+        startNudgeMs: 0,
+        endNudgeMs: 0,
+        screenshotMode: mode,
         screenshotDataUrl: null,
+        screenshotFilename: null,
+        audioDataUrl: null,
+        audioFilename: null,
+        capturingAudio: false,
+        capturingAvif: false,
+        mediaNote: null,
       });
       void captureFrame().then((screenshot) => {
         if (!screenshot) return;
         setLookupContext((prev) =>
           prev && prev.query === trimmed && prev.sentence === sentence
-            ? { ...prev, screenshotDataUrl: screenshot }
+            ? {
+                ...prev,
+                screenshotDataUrl: screenshot,
+                screenshotFilename: `kyaru_${unit.uid.slice(0, 8)}_${Date.now()}.webp`,
+              }
             : prev,
         );
       });
     },
-    [autoPauseOnLookup, captureFrame, enginePause, isPlaying],
+    [
+      activeCue?.index,
+      autoPauseOnLookup,
+      captureFrame,
+      enginePause,
+      isPlaying,
+      miningSettings.screenshotMode,
+      unit.uid,
+    ],
+  );
+
+  const resolvedLookupTiming = useMemo(() => {
+    if (!lookupContext) return null;
+    return resolveCueTiming({
+      cues,
+      selectedRange:
+        lookupContext.cueIndex != null ? null : selectedRange,
+      activeCueIndex: lookupContext.cueIndex ?? activeCue?.index ?? null,
+      subOffsetMs,
+      audioPadStartMs: miningSettings.audioPadStartMs,
+      audioPadEndMs: miningSettings.audioPadEndMs,
+      liveSubStartSec: liveSubStart,
+      liveSubEndSec: liveSubEnd,
+      currentTimeSec: currentTime,
+      durationSec: duration,
+      startNudgeMs: lookupContext.startNudgeMs,
+      endNudgeMs: lookupContext.endNudgeMs,
+    });
+  }, [
+    activeCue?.index,
+    cues,
+    currentTime,
+    duration,
+    liveSubEnd,
+    liveSubStart,
+    lookupContext,
+    miningSettings.audioPadEndMs,
+    miningSettings.audioPadStartMs,
+    selectedRange,
+    subOffsetMs,
+  ]);
+
+  const handleExtractLookupAudio = useCallback(async () => {
+    if (!lookupContext || !resolvedLookupTiming) return;
+    const targetQuery = lookupContext.query;
+    const targetSentence = lookupContext.sentence;
+    setLookupContext((prev) =>
+      prev && prev.query === targetQuery && prev.sentence === targetSentence
+        ? { ...prev, capturingAudio: true, mediaNote: null }
+        : prev,
+    );
+    try {
+      const media = await services.extractCueAudio({
+        unitUid: unit.uid,
+        startSeconds: resolvedLookupTiming.startSeconds,
+        endSeconds: resolvedLookupTiming.endSeconds,
+        audioStreamIndex: activeAudioStreamIndex,
+        format: miningSettings.audioFormat,
+      });
+      setLookupContext((prev) =>
+        prev && prev.query === targetQuery && prev.sentence === targetSentence
+          ? {
+              ...prev,
+              capturingAudio: false,
+              audioDataUrl: media.dataUrl,
+              audioFilename: `kyaru_${unit.uid.slice(0, 8)}_${Date.now()}.${media.ext}`,
+              mediaNote: `Audio sliced (${media.ext.toUpperCase()})`,
+            }
+          : prev,
+      );
+    } catch (err) {
+      setLookupContext((prev) =>
+        prev && prev.query === targetQuery && prev.sentence === targetSentence
+          ? {
+              ...prev,
+              capturingAudio: false,
+              mediaNote: err instanceof Error ? err.message : String(err),
+            }
+          : prev,
+      );
+    }
+  }, [
+    activeAudioStreamIndex,
+    lookupContext,
+    miningSettings.audioFormat,
+    resolvedLookupTiming,
+    services,
+    unit.uid,
+  ]);
+
+  const handleSetLookupScreenshotMode = useCallback(
+    async (mode: ScreenshotMode) => {
+      if (!lookupContext) return;
+      const targetQuery = lookupContext.query;
+      const targetSentence = lookupContext.sentence;
+      setLookupContext((prev) =>
+        prev && prev.query === targetQuery && prev.sentence === targetSentence
+          ? {
+              ...prev,
+              screenshotMode: mode,
+              capturingAvif: mode === "animated_avif",
+              mediaNote: null,
+            }
+          : prev,
+      );
+      if (mode === "webp") {
+        const frame = await captureFrame();
+        setLookupContext((prev) =>
+          prev && prev.query === targetQuery && prev.sentence === targetSentence
+            ? {
+                ...prev,
+                screenshotDataUrl: frame ?? prev.screenshotDataUrl,
+                screenshotFilename: frame
+                  ? `kyaru_${unit.uid.slice(0, 8)}_${Date.now()}.webp`
+                  : prev.screenshotFilename,
+              }
+            : prev,
+        );
+        return;
+      }
+      if (!resolvedLookupTiming) return;
+      try {
+        const avif = await services.captureCueAvif({
+          unitUid: unit.uid,
+          startSeconds: resolvedLookupTiming.startSeconds,
+          endSeconds: resolvedLookupTiming.endSeconds,
+        });
+        setLookupContext((prev) =>
+          prev && prev.query === targetQuery && prev.sentence === targetSentence
+            ? {
+                ...prev,
+                capturingAvif: false,
+                screenshotDataUrl: avif.dataUrl,
+                screenshotFilename: `kyaru_${unit.uid.slice(0, 8)}_${Date.now()}.${avif.ext}`,
+                mediaNote:
+                  avif.ext === "avif"
+                    ? "Animated AVIF ready"
+                    : "Fell back to static WebP",
+              }
+            : prev,
+        );
+      } catch {
+        const fallback = await captureFrame();
+        setLookupContext((prev) =>
+          prev && prev.query === targetQuery && prev.sentence === targetSentence
+            ? {
+                ...prev,
+                screenshotMode: "webp",
+                capturingAvif: false,
+                screenshotDataUrl: fallback ?? prev.screenshotDataUrl,
+                screenshotFilename: fallback
+                  ? `kyaru_${unit.uid.slice(0, 8)}_${Date.now()}.webp`
+                  : prev.screenshotFilename,
+                mediaNote: "AVIF unavailable — fell back to WebP",
+              }
+            : prev,
+        );
+      }
+    },
+    [captureFrame, lookupContext, resolvedLookupTiming, services, unit.uid],
   );
 
   const closeLookup = useCallback(() => {
@@ -466,6 +724,158 @@ export function VideoPlayer({
     }
   }, [abLoop, activeCue, cues]);
 
+  const handleUpdateLastCard = useCallback(
+    async (explicitSentence?: string) => {
+      if (updatingLastCard) return;
+      setUpdatingLastCard(true);
+      setLastCardToast(null);
+      try {
+        const timing = resolveCueTiming({
+          cues,
+          selectedRange,
+          activeCueIndex: activeCue?.index ?? null,
+          subOffsetMs,
+          audioPadStartMs: miningSettings.audioPadStartMs,
+          audioPadEndMs: miningSettings.audioPadEndMs,
+          liveSubStartSec: liveSubStart,
+          liveSubEndSec: liveSubEnd,
+          currentTimeSec: currentTime,
+          durationSec: duration,
+        });
+
+        let sentence = explicitSentence?.trim() || "";
+        if (!sentence && selectedRange) {
+          const lo = Math.min(selectedRange.startIdx, selectedRange.endIdx);
+          const hi = Math.max(selectedRange.startIdx, selectedRange.endIdx);
+          sentence = cues
+            .filter((c) => c.index >= lo && c.index <= hi)
+            .map((c) => c.text)
+            .join(" ");
+        }
+        if (!sentence) {
+          sentence = displayedSubText ?? "";
+        }
+
+        let screenshotDataUrl: string | null = null;
+        let screenshotFilename: string | null = null;
+        if (miningSettings.screenshotMode === "animated_avif") {
+          try {
+            const avif = await services.captureCueAvif({
+              unitUid: unit.uid,
+              startSeconds: timing.startSeconds,
+              endSeconds: timing.endSeconds,
+            });
+            screenshotDataUrl = avif.dataUrl;
+            screenshotFilename = `kyaru_${unit.uid.slice(0, 8)}_${Date.now()}.${avif.ext}`;
+          } catch {
+            screenshotDataUrl = await captureFrame();
+            if (screenshotDataUrl) {
+              screenshotFilename = `kyaru_${unit.uid.slice(0, 8)}_${Date.now()}.webp`;
+            }
+          }
+        } else {
+          screenshotDataUrl = await captureFrame();
+          if (screenshotDataUrl) {
+            screenshotFilename = `kyaru_${unit.uid.slice(0, 8)}_${Date.now()}.webp`;
+          }
+        }
+
+        let audioDataUrl: string | null = null;
+        let audioFilename: string | null = null;
+        try {
+          const audio = await services.extractCueAudio({
+            unitUid: unit.uid,
+            startSeconds: timing.startSeconds,
+            endSeconds: timing.endSeconds,
+            audioStreamIndex: activeAudioStreamIndex,
+            format: miningSettings.audioFormat,
+          });
+          audioDataUrl = audio.dataUrl;
+          audioFilename = `kyaru_${unit.uid.slice(0, 8)}_${Date.now()}.${audio.ext}`;
+        } catch {
+          // Audio slicing is best-effort (e.g., if ffmpeg is unavailable or streaming torrent).
+        }
+
+        const res = await services.updateLastAnkiCard({
+          sentence: sentence || null,
+          screenshotDataUrl,
+          screenshotFilename,
+          audioDataUrl,
+          audioFilename,
+          overwrite: miningSettings.updateLastCardOverwrite,
+          workUid,
+          unitUid: unit.uid,
+          sourceTitle: `${workTitle} ${unit.numberLabel}`.trim(),
+          pictureField: miningSettings.pictureField,
+          sentenceAudioField: miningSettings.sentenceAudioField,
+          sentenceField: miningSettings.sentenceField,
+        });
+
+        const parts: string[] = [`Updated card "${res.headword}"`];
+        if (res.hasScreenshot) parts.push("media");
+        if (res.hasAudio) parts.push("audio");
+        setLastCardToast({
+          message: parts.join(" + "),
+          ankiNoteId: res.ankiNoteId,
+        });
+      } catch (err) {
+        setLastCardToast({
+          message: err instanceof Error ? err.message : String(err),
+          error: true,
+        });
+      } finally {
+        setUpdatingLastCard(false);
+      }
+    },
+    [
+      activeAudioStreamIndex,
+      activeCue?.index,
+      captureFrame,
+      cues,
+      currentTime,
+      displayedSubText,
+      duration,
+      liveSubEnd,
+      liveSubStart,
+      miningSettings,
+      selectedRange,
+      services,
+      subOffsetMs,
+      unit.numberLabel,
+      unit.uid,
+      updatingLastCard,
+      workTitle,
+      workUid,
+    ],
+  );
+
+  const handleSaveMiningSettings = useCallback(async () => {
+    setSavingMiningSettings(true);
+    try {
+      const saved = await services.updateWatchMiningSettings(miningSettings);
+      setMiningSettings(saved);
+      setLastCardToast({ message: "Mining settings saved" });
+    } catch (err) {
+      setLastCardToast({
+        message: err instanceof Error ? err.message : String(err),
+        error: true,
+      });
+    } finally {
+      setSavingMiningSettings(false);
+    }
+  }, [miningSettings, services]);
+
+  const handleBrowseLastCardInAnki = useCallback(
+    async (noteId: number) => {
+      try {
+        await services.browseAnkiNote(noteId);
+      } catch {
+        // Best-effort browser open
+      }
+    },
+    [services],
+  );
+
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -486,6 +896,9 @@ export function VideoPlayer({
       } else if (e.key.toLowerCase() === "l") {
         e.preventDefault();
         handleToggleAbLoop();
+      } else if (e.shiftKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        void handleUpdateLastCard();
       } else if (e.key === "Escape" && lookupContext) {
         e.preventDefault();
         closeLookup();
@@ -499,6 +912,7 @@ export function VideoPlayer({
     handleJumpPrevCue,
     handleReplayCue,
     handleToggleAbLoop,
+    handleUpdateLastCard,
     lookupContext,
     togglePlayPause,
   ]);
@@ -572,32 +986,35 @@ export function VideoPlayer({
     }
   };
 
-  const filteredCues = useMemo(() => {
-    const q = transcriptQuery.trim().toLowerCase();
-    if (!q) return cues;
-    return cues.filter((c) => c.text.toLowerCase().includes(q));
-  }, [cues, transcriptQuery]);
-
-  const handleCueRowClick = (cue: SubtitleCue, shiftKey: boolean) => {
-    if (shiftKey && lastClickedCueRef.current !== null) {
-      const a = Math.min(lastClickedCueRef.current, cue.index);
-      const b = Math.max(lastClickedCueRef.current, cue.index);
-      const range: number[] = [];
-      for (let i = a; i <= b; i += 1) range.push(i);
-      setSelectedCueIndices(range);
+  const handleCueRowClick = (
+    cue: SubtitleCue,
+    event: ReactMouseEvent<HTMLDivElement>,
+  ) => {
+    if (event.shiftKey && lastClickedCueRef.current !== null) {
+      setSelectedRange({
+        startIdx: Math.min(lastClickedCueRef.current, cue.index),
+        endIdx: Math.max(lastClickedCueRef.current, cue.index),
+      });
       return;
     }
     lastClickedCueRef.current = cue.index;
-    setSelectedCueIndices([]);
+    setSelectedRange(null);
     seekTo(Math.max(0, cue.startSeconds - subOffsetMs / 1000 + 0.02));
   };
 
+  const handleTokenClick = (
+    cue: SubtitleCue,
+    token: SubtitleTokenAnnotation,
+  ) => {
+    openLookup(token.headword || token.surface, cue.text, cue.index);
+  };
+
   const handleLoopSelectedCues = () => {
-    if (selectedCueIndices.length < 2) return;
-    const first = cues.find((c) => c.index === selectedCueIndices[0]);
-    const last = cues.find(
-      (c) => c.index === selectedCueIndices[selectedCueIndices.length - 1],
-    );
+    if (!selectedRange) return;
+    const lo = Math.min(selectedRange.startIdx, selectedRange.endIdx);
+    const hi = Math.max(selectedRange.startIdx, selectedRange.endIdx);
+    const first = cues.find((c) => c.index === lo);
+    const last = cues.find((c) => c.index === hi);
     if (first && last) {
       setAbLoop({ start: first.startSeconds, end: last.endSeconds });
       seekTo(Math.max(0, first.startSeconds - subOffsetMs / 1000 + 0.02));
@@ -605,14 +1022,29 @@ export function VideoPlayer({
   };
 
   const handleMineSelectedCues = () => {
-    if (selectedCueIndices.length === 0) return;
-    const combined = selectedCueIndices
-      .map((idx) => cues.find((c) => c.index === idx)?.text ?? "")
+    if (!selectedRange) return;
+    const lo = Math.min(selectedRange.startIdx, selectedRange.endIdx);
+    const hi = Math.max(selectedRange.startIdx, selectedRange.endIdx);
+    const combined = cues
+      .filter((c) => c.index >= lo && c.index <= hi)
+      .map((c) => c.text)
       .filter(Boolean)
       .join(" ");
     if (!combined) return;
     const scanLen = dictConfig?.scanLength ?? 16;
-    openLookup(combined.slice(0, scanLen), combined);
+    openLookup(combined.slice(0, scanLen), combined, null);
+  };
+
+  const handleUpdateLastCardRange = () => {
+    if (!selectedRange) return;
+    const lo = Math.min(selectedRange.startIdx, selectedRange.endIdx);
+    const hi = Math.max(selectedRange.startIdx, selectedRange.endIdx);
+    const combined = cues
+      .filter((c) => c.index >= lo && c.index <= hi)
+      .map((c) => c.text)
+      .filter(Boolean)
+      .join(" ");
+    void handleUpdateLastCard(combined || undefined);
   };
 
   const subSelectValue =
@@ -806,56 +1238,266 @@ export function VideoPlayer({
         </div>
       </header>
 
-      {/* Collapsible Subtitle Settings Strip */}
+      {/* Collapsible Subtitle & Mining Settings Strip */}
       {showSubSettings && (
-        <div className="flex flex-wrap items-center gap-4 border-b border-[var(--border-subtle)] bg-[var(--m3-surface-lowest)] px-4 py-2.5 text-xs">
-          <label className="flex items-center gap-2">
-            <span className="text-[var(--m3-on-surface-variant)]">Size</span>
-            <input
-              type="range"
-              min={16}
-              max={36}
-              value={subFontSize}
-              onChange={(e) => setSubFontSize(Number(e.target.value))}
-              className="w-24 accent-[var(--m3-primary)]"
-            />
-            <span className="font-mono">{subFontSize}px</span>
-          </label>
+        <div className="space-y-2.5 border-b border-[var(--border-subtle)] bg-[var(--m3-surface-lowest)] px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="flex items-center gap-2">
+              <span className="text-[var(--m3-on-surface-variant)]">Size</span>
+              <input
+                type="range"
+                min={16}
+                max={36}
+                value={subFontSize}
+                onChange={(e) => setSubFontSize(Number(e.target.value))}
+                className="w-24 accent-[var(--m3-primary)]"
+              />
+              <span className="font-mono">{subFontSize}px</span>
+            </label>
 
-          <div className="flex items-center gap-1.5">
-            <span className="text-[var(--m3-on-surface-variant)]">Timing Offset:</span>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[var(--m3-on-surface-variant)]">Timing Offset:</span>
+              <button
+                type="button"
+                onClick={() => setSubOffsetMs((m) => m - 250)}
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-0.5 cursor-pointer"
+              >
+                -250ms
+              </button>
+              <span className="min-w-[54px] text-center font-mono">
+                {subOffsetMs > 0 ? `+${subOffsetMs}` : subOffsetMs} ms
+              </span>
+              <button
+                type="button"
+                onClick={() => setSubOffsetMs((m) => m + 250)}
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-0.5 cursor-pointer"
+              >
+                +250ms
+              </button>
+            </div>
+
             <button
               type="button"
-              onClick={() => setSubOffsetMs((m) => m - 250)}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-0.5 cursor-pointer"
+              disabled={uploadingSub}
+              onClick={() => subFileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1 font-medium hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
             >
-              -250ms
-            </button>
-            <span className="min-w-[54px] text-center font-mono">
-              {subOffsetMs > 0 ? `+${subOffsetMs}` : subOffsetMs} ms
-            </span>
-            <button
-              type="button"
-              onClick={() => setSubOffsetMs((m) => m + 250)}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-0.5 cursor-pointer"
-            >
-              +250ms
+              {uploadingSub ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Upload className="h-3.5 w-3.5" />
+              )}
+              Attach .srt / .vtt / .ass
             </button>
           </div>
 
-          <button
-            type="button"
-            disabled={uploadingSub}
-            onClick={() => subFileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1 font-medium hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
-          >
-            {uploadingSub ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Upload className="h-3.5 w-3.5" />
+          <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border-subtle)]/60 pt-2">
+            <label className="flex items-center gap-1.5">
+              <span className="text-[var(--m3-on-surface-variant)]">Pad start</span>
+              <input
+                type="number"
+                min={0}
+                max={5000}
+                step={50}
+                value={miningSettings.audioPadStartMs}
+                onChange={(e) =>
+                  setMiningSettings((s) => ({
+                    ...s,
+                    audioPadStartMs: Math.max(0, Number(e.target.value) || 0),
+                  }))
+                }
+                className="w-16 rounded-md border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-1.5 py-0.5 font-mono"
+              />
+              <span className="text-[var(--m3-on-surface-variant)]">ms</span>
+            </label>
+
+            <label className="flex items-center gap-1.5">
+              <span className="text-[var(--m3-on-surface-variant)]">Pad end</span>
+              <input
+                type="number"
+                min={0}
+                max={5000}
+                step={50}
+                value={miningSettings.audioPadEndMs}
+                onChange={(e) =>
+                  setMiningSettings((s) => ({
+                    ...s,
+                    audioPadEndMs: Math.max(0, Number(e.target.value) || 0),
+                  }))
+                }
+                className="w-16 rounded-md border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-1.5 py-0.5 font-mono"
+              />
+              <span className="text-[var(--m3-on-surface-variant)]">ms</span>
+            </label>
+
+            <label className="flex items-center gap-1.5">
+              <span className="text-[var(--m3-on-surface-variant)]">Audio</span>
+              <select
+                aria-label="Cue audio format"
+                value={miningSettings.audioFormat}
+                onChange={(e) =>
+                  setMiningSettings((s) => ({
+                    ...s,
+                    audioFormat: e.target.value as "mp3" | "opus",
+                  }))
+                }
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-1.5 py-0.5"
+              >
+                <option value="mp3">MP3</option>
+                <option value="opus">Opus</option>
+              </select>
+            </label>
+
+            <label className="flex items-center gap-1.5">
+              <span className="text-[var(--m3-on-surface-variant)]">Capture</span>
+              <select
+                aria-label="Default screenshot mode"
+                value={miningSettings.screenshotMode}
+                onChange={(e) =>
+                  setMiningSettings((s) => ({
+                    ...s,
+                    screenshotMode: e.target.value as ScreenshotMode,
+                  }))
+                }
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-1.5 py-0.5"
+              >
+                <option value="webp">Static WebP</option>
+                <option value="animated_avif">Animated AVIF</option>
+              </select>
+            </label>
+
+            {miningSettings.screenshotMode === "animated_avif" && (
+              <>
+                <label className="flex items-center gap-1">
+                  <span className="text-[var(--m3-on-surface-variant)]">FPS</span>
+                  <input
+                    type="number"
+                    min={4}
+                    max={24}
+                    value={miningSettings.animatedAvifFps}
+                    onChange={(e) =>
+                      setMiningSettings((s) => ({
+                        ...s,
+                        animatedAvifFps: Math.max(4, Math.min(24, Number(e.target.value) || 10)),
+                      }))
+                    }
+                    className="w-12 rounded-md border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-1 py-0.5 font-mono"
+                  />
+                </label>
+                <label className="flex items-center gap-1">
+                  <span className="text-[var(--m3-on-surface-variant)]">Width</span>
+                  <input
+                    type="number"
+                    min={240}
+                    max={1280}
+                    step={40}
+                    value={miningSettings.animatedAvifMaxWidth}
+                    onChange={(e) =>
+                      setMiningSettings((s) => ({
+                        ...s,
+                        animatedAvifMaxWidth: Math.max(
+                          240,
+                          Math.min(1280, Number(e.target.value) || 640),
+                        ),
+                      }))
+                    }
+                    className="w-16 rounded-md border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-1 py-0.5 font-mono"
+                  />
+                </label>
+                <label className="flex items-center gap-1">
+                  <span className="text-[var(--m3-on-surface-variant)]">Max s</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={15}
+                    value={miningSettings.animatedAvifMaxDurationSec}
+                    onChange={(e) =>
+                      setMiningSettings((s) => ({
+                        ...s,
+                        animatedAvifMaxDurationSec: Math.max(
+                          1,
+                          Math.min(15, Number(e.target.value) || 6),
+                        ),
+                      }))
+                    }
+                    className="w-12 rounded-md border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-1 py-0.5 font-mono"
+                  />
+                </label>
+              </>
             )}
-            Attach .srt / .vtt / .ass
-          </button>
+
+            <label className="flex items-center gap-1">
+              <span className="text-[var(--m3-on-surface-variant)]">Pic field</span>
+              <input
+                type="text"
+                placeholder="Auto"
+                value={miningSettings.pictureField ?? ""}
+                onChange={(e) =>
+                  setMiningSettings((s) => ({
+                    ...s,
+                    pictureField: e.target.value.trim() ? e.target.value : null,
+                  }))
+                }
+                className="w-24 rounded-md border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-1.5 py-0.5 text-xs"
+              />
+            </label>
+
+            <label className="flex items-center gap-1">
+              <span className="text-[var(--m3-on-surface-variant)]">Audio field</span>
+              <input
+                type="text"
+                placeholder="Auto"
+                value={miningSettings.sentenceAudioField ?? ""}
+                onChange={(e) =>
+                  setMiningSettings((s) => ({
+                    ...s,
+                    sentenceAudioField: e.target.value.trim() ? e.target.value : null,
+                  }))
+                }
+                className="w-24 rounded-md border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-1.5 py-0.5 text-xs"
+              />
+            </label>
+
+            <label className="flex items-center gap-1">
+              <span className="text-[var(--m3-on-surface-variant)]">Sentence field</span>
+              <input
+                type="text"
+                placeholder="Auto"
+                value={miningSettings.sentenceField ?? ""}
+                onChange={(e) =>
+                  setMiningSettings((s) => ({
+                    ...s,
+                    sentenceField: e.target.value.trim() ? e.target.value : null,
+                  }))
+                }
+                className="w-24 rounded-md border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-1.5 py-0.5 text-xs"
+              />
+            </label>
+
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={miningSettings.updateLastCardOverwrite}
+                onChange={(e) =>
+                  setMiningSettings((s) => ({
+                    ...s,
+                    updateLastCardOverwrite: e.target.checked,
+                  }))
+                }
+                className="accent-[var(--m3-primary)]"
+              />
+              <span>Overwrite fields on Update Last Card</span>
+            </label>
+
+            <button
+              type="button"
+              disabled={savingMiningSettings}
+              onClick={() => void handleSaveMiningSettings()}
+              className="ml-auto rounded-full bg-[var(--m3-primary)] px-3 py-1 font-semibold text-[var(--m3-on-primary)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              {savingMiningSettings ? "Saving…" : "Save Mining Settings"}
+            </button>
+          </div>
         </div>
       )}
 
@@ -962,225 +1604,359 @@ export function VideoPlayer({
             }
           >
             {/* Inline Hachidori Lookup Card (opaque surface) */}
-            {lookupContext && dictConfig?.enabled !== false && (
-              <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3 shadow-lg">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <div className="truncate font-semibold text-[var(--m3-on-surface)]">
+          {lookupContext && dictConfig?.enabled !== false && (
+            <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3 shadow-lg">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="truncate font-semibold text-[var(--m3-on-surface)]">
                     Lookup: {lookupContext.query}
-                    {lookupContext.screenshotDataUrl && (
-                      <span className="ml-2 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-                        Frame captured
-                      </span>
-                    )}
-                  </div>
+                  </span>
+                  {resolvedLookupTiming && (
+                    <span
+                      data-testid="lookup-timing-range"
+                      className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--m3-on-surface-variant)]"
+                    >
+                      {formatCueRangeLabel(
+                        resolvedLookupTiming.startSeconds,
+                        resolvedLookupTiming.endSeconds,
+                      )}
+                    </span>
+                  )}
+                  {lookupContext.screenshotDataUrl && (
+                    <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                      {lookupContext.screenshotMode === "animated_avif"
+                        ? "AVIF ready"
+                        : "Frame captured"}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={closeLookup}
+                  aria-label="Close lookup"
+                  className="rounded-full p-1 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {/* Cue Timing Nudge, WebP/AVIF Toggle & Audio Preview Controls */}
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <div className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-0.5">
+                  <span className="text-[var(--m3-on-surface-variant)]">Start</span>
                   <button
                     type="button"
-                    onClick={closeLookup}
-                    aria-label="Close lookup"
-                    className="rounded-full p-1 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                    aria-label="Nudge start -250ms"
+                    onClick={() =>
+                      setLookupContext((prev) =>
+                        prev ? { ...prev, startNudgeMs: prev.startNudgeMs - 250 } : prev,
+                      )
+                    }
+                    className="rounded px-1 font-mono hover:bg-[var(--m3-surface-high)] cursor-pointer"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    -250ms
+                  </button>
+                  <span className="min-w-[40px] text-center font-mono text-[10px]">
+                    {lookupContext.startNudgeMs > 0
+                      ? `+${lookupContext.startNudgeMs}`
+                      : lookupContext.startNudgeMs}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Nudge start +250ms"
+                    onClick={() =>
+                      setLookupContext((prev) =>
+                        prev ? { ...prev, startNudgeMs: prev.startNudgeMs + 250 } : prev,
+                      )
+                    }
+                    className="rounded px-1 font-mono hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                  >
+                    +250ms
                   </button>
                 </div>
-                <DictionaryPopup
-                  services={services}
-                  inline
-                  recordTelemetry
-                  context={{
-                    query: lookupContext.query,
-                    sentence: lookupContext.sentence,
-                    workUid,
-                    unitUid: unit.uid,
-                    sourceTitle: `${workTitle} ${unit.numberLabel}`.trim(),
-                    screenshotDataUrl: lookupContext.screenshotDataUrl ?? undefined,
-                  }}
-                  onClose={closeLookup}
-                />
-              </div>
-            )}
 
-            {/* Scrubber & Playback Controls (opaque surface) */}
-            <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3 text-xs">
-              <div className="flex items-center gap-3 font-mono">
-                <span className="w-12 text-right tabular-nums">
-                  {formatTimestampSeconds(currentTime)}
-                </span>
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max(1, duration)}
-                  step={0.1}
-                  value={Math.min(currentTime, Math.max(1, duration))}
-                  onChange={(e) => seekTo(Number(e.target.value))}
-                  className="flex-1 cursor-pointer accent-[var(--m3-primary)]"
-                />
-                <span className="w-12 tabular-nums text-[var(--m3-on-surface-variant)]">
-                  {formatTimestampSeconds(duration)}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-0.5">
+                  <span className="text-[var(--m3-on-surface-variant)]">End</span>
                   <button
                     type="button"
-                    onClick={togglePlayPause}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 font-semibold text-[var(--m3-on-primary)] cursor-pointer"
+                    aria-label="Nudge end -250ms"
+                    onClick={() =>
+                      setLookupContext((prev) =>
+                        prev ? { ...prev, endNudgeMs: prev.endNudgeMs - 250 } : prev,
+                      )
+                    }
+                    className="rounded px-1 font-mono hover:bg-[var(--m3-surface-high)] cursor-pointer"
                   >
-                    {isPlaying ? (
-                      <Pause className="h-3.5 w-3.5" />
-                    ) : (
-                      <Play className="h-3.5 w-3.5" />
-                    )}
-                    {isPlaying ? "Pause" : "Play"}
+                    -250ms
                   </button>
-
+                  <span className="min-w-[40px] text-center font-mono text-[10px]">
+                    {lookupContext.endNudgeMs > 0
+                      ? `+${lookupContext.endNudgeMs}`
+                      : lookupContext.endNudgeMs}
+                  </span>
                   <button
                     type="button"
-                    onClick={handleJumpPrevCue}
-                    className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                    aria-label="Nudge end +250ms"
+                    onClick={() =>
+                      setLookupContext((prev) =>
+                        prev ? { ...prev, endNudgeMs: prev.endNudgeMs + 250 } : prev,
+                      )
+                    }
+                    className="rounded px-1 font-mono hover:bg-[var(--m3-surface-high)] cursor-pointer"
                   >
-                    Prev Cue
+                    +250ms
                   </button>
+                </div>
 
+                <div
+                  role="group"
+                  aria-label="Screenshot capture mode"
+                  className="inline-flex overflow-hidden rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)]"
+                >
                   <button
                     type="button"
-                    onClick={handleReplayCue}
-                    className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 hover:bg-[var(--m3-surface-high)] cursor-pointer"
-                  >
-                    <RotateCcw className="h-3 w-3" />
-                    Replay
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleJumpNextCue}
-                    className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 hover:bg-[var(--m3-surface-high)] cursor-pointer"
-                  >
-                    Next Cue
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleToggleAbLoop}
-                    className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 font-medium cursor-pointer ${
-                      abLoop
+                    onClick={() => void handleSetLookupScreenshotMode("webp")}
+                    className={`px-2.5 py-0.5 font-medium cursor-pointer ${
+                      lookupContext.screenshotMode === "webp"
                         ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
-                        : "border border-[var(--border-subtle)] bg-[var(--m3-surface)]"
+                        : "text-[var(--m3-on-surface-variant)]"
                     }`}
                   >
-                    <Repeat className="h-3 w-3" />
-                    {abLoop ? "A-B Loop: On" : "A-B Loop"}
+                    WebP
+                  </button>
+                  <button
+                    type="button"
+                    disabled={lookupContext.capturingAvif}
+                    onClick={() => void handleSetLookupScreenshotMode("animated_avif")}
+                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 font-medium cursor-pointer disabled:opacity-50 ${
+                      lookupContext.screenshotMode === "animated_avif"
+                        ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                        : "text-[var(--m3-on-surface-variant)]"
+                    }`}
+                  >
+                    {lookupContext.capturingAvif && (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    )}
+                    AVIF
                   </button>
                 </div>
 
-                <label className="flex items-center gap-1.5 text-[var(--m3-on-surface-variant)]">
-                  <span>Speed</span>
-                  <select
-                    value={playbackRate}
-                    onChange={(e) => {
-                      const rate = Number(e.target.value) || 1;
-                      setSpeed(rate);
-                    }}
-                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-1 text-xs text-[var(--m3-on-surface)]"
-                  >
-                    <option value={0.75}>0.75×</option>
-                    <option value={1}>1.0×</option>
-                    <option value={1.25}>1.25×</option>
-                    <option value={1.5}>1.5×</option>
-                  </select>
-                </label>
+                <button
+                  type="button"
+                  disabled={lookupContext.capturingAudio}
+                  onClick={() => void handleExtractLookupAudio()}
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-0.5 font-medium hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
+                >
+                  {lookupContext.capturingAudio ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Volume2 className="h-3 w-3" />
+                  )}
+                  Slice Audio ({miningSettings.audioFormat.toUpperCase()})
+                </button>
+
+                {lookupContext.mediaNote && (
+                  <span className="text-[10px] text-[var(--m3-on-surface-variant)]">
+                    {lookupContext.mediaNote}
+                  </span>
+                )}
               </div>
+
+              {lookupContext.audioDataUrl && (
+                <audio
+                  controls
+                  preload="metadata"
+                  src={lookupContext.audioDataUrl}
+                  aria-label="Cue audio preview"
+                  className="h-8 w-full"
+                />
+              )}
+
+              <DictionaryPopup
+                services={services}
+                inline
+                recordTelemetry
+                context={{
+                  query: lookupContext.query,
+                  sentence: lookupContext.sentence,
+                  workUid,
+                  unitUid: unit.uid,
+                  sourceTitle: `${workTitle} ${unit.numberLabel}`.trim(),
+                  screenshotDataUrl: lookupContext.screenshotDataUrl ?? undefined,
+                  screenshotFilename: lookupContext.screenshotFilename ?? undefined,
+                  audioDataUrl: lookupContext.audioDataUrl ?? undefined,
+                  audioFilename: lookupContext.audioFilename ?? undefined,
+                  pictureField: miningSettings.pictureField ?? undefined,
+                  sentenceAudioField: miningSettings.sentenceAudioField ?? undefined,
+                  sentenceField: miningSettings.sentenceField ?? undefined,
+                }}
+                onClose={closeLookup}
+              />
             </div>
+          )}
+
+          {/* Scrubber & Playback Controls (opaque surface) */}
+          <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3 text-xs">
+            <div className="flex items-center gap-3 font-mono">
+              <span className="w-12 text-right tabular-nums">
+                {formatTimestampSeconds(currentTime)}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={Math.max(1, duration)}
+                step={0.1}
+                value={Math.min(currentTime, Math.max(1, duration))}
+                onChange={(e) => seekTo(Number(e.target.value))}
+                className="flex-1 cursor-pointer accent-[var(--m3-primary)]"
+              />
+              <span className="w-12 tabular-nums text-[var(--m3-on-surface-variant)]">
+                {formatTimestampSeconds(duration)}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={togglePlayPause}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 font-semibold text-[var(--m3-on-primary)] cursor-pointer"
+                >
+                  {isPlaying ? (
+                    <Pause className="h-3.5 w-3.5" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5" />
+                  )}
+                  {isPlaying ? "Pause" : "Play"}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleJumpPrevCue}
+                  className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                >
+                  Prev Cue
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleReplayCue}
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Replay
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleJumpNextCue}
+                  className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                >
+                  Next Cue
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleAbLoop}
+                  className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 font-medium cursor-pointer ${
+                    abLoop
+                      ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                      : "border border-[var(--border-subtle)] bg-[var(--m3-surface)]"
+                  }`}
+                >
+                  <Repeat className="h-3 w-3" />
+                  {abLoop ? "A-B Loop: On" : "A-B Loop"}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={updatingLastCard}
+                  onClick={() => void handleUpdateLastCard()}
+                  title="Update latest Anki card with current cue audio, screenshot & sentence (Shift+M)"
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--m3-primary)]/50 bg-[var(--m3-surface)] px-3 py-1.5 font-medium text-[var(--m3-primary)] hover:bg-[var(--m3-primary)]/10 disabled:opacity-50 cursor-pointer"
+                >
+                  {updatingLastCard ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3 w-3" />
+                  )}
+                  Update Last Card
+                </button>
+              </div>
+
+              <label className="flex items-center gap-1.5 text-[var(--m3-on-surface-variant)]">
+                <span>Speed</span>
+                <select
+                  value={playbackRate}
+                  onChange={(e) => {
+                    const rate = Number(e.target.value) || 1;
+                    setSpeed(rate);
+                  }}
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-1 text-xs text-[var(--m3-on-surface)]"
+                >
+                  <option value={0.75}>0.75×</option>
+                  <option value={1}>1.0×</option>
+                  <option value={1.25}>1.25×</option>
+                  <option value={1.5}>1.5×</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+            {lastCardToast && (
+              <div
+                role="status"
+                className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-[11px] ${
+                  lastCardToast.error
+                    ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                    : "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                }`}
+              >
+                <span>{lastCardToast.message}</span>
+                <div className="flex items-center gap-2">
+                  {lastCardToast.ankiNoteId != null && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleBrowseLastCardInAnki(lastCardToast.ankiNoteId!)
+                      }
+                      className="rounded-md border border-current/40 px-2 py-0.5 font-medium hover:bg-white/10 cursor-pointer"
+                    >
+                      Browse in Anki
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-label="Dismiss notification"
+                    onClick={() => setLastCardToast(null)}
+                    className="rounded p-0.5 hover:bg-white/10 cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
-        {/* Interactive Transcript Sidebar (opaque surface) */}
-        {showSidebar && (
-          <aside className="flex max-h-[45vh] w-full shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--m3-surface-low)] lg:max-h-none lg:w-[340px] lg:border-t-0 lg:border-l">
-            <div className="space-y-2 border-b border-[var(--border-subtle)] p-3">
-              <div className="flex items-center justify-between text-xs">
-                <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--m3-on-surface)]">
-                  <Subtitles className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
-                  Transcript
-                </span>
-                <span className="text-[11px] text-[var(--m3-on-surface-variant)]">
-                  Shift+Click for multi-cue
-                </span>
-              </div>
-
-              <div className="relative">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--m3-on-surface-variant)]" />
-                <input
-                  type="text"
-                  value={transcriptQuery}
-                  onChange={(e) => setTranscriptQuery(e.target.value)}
-                  placeholder="Search cues..."
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] py-1.5 pr-3 pl-8 text-xs text-[var(--m3-on-surface)]"
-                />
-              </div>
-
-              {selectedCueIndices.length >= 2 && (
-                <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--m3-primary)]/40 bg-[var(--m3-primary-container)]/30 px-2.5 py-1.5 text-[11px]">
-                  <span className="font-semibold">
-                    {selectedCueIndices.length} cues selected
-                  </span>
-                  <div className="flex gap-1.5">
-                    <button
-                      type="button"
-                      onClick={handleLoopSelectedCues}
-                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-0.5 font-medium cursor-pointer"
-                    >
-                      Loop Range
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleMineSelectedCues}
-                      className="rounded-lg bg-[var(--m3-primary)] px-2.5 py-0.5 font-semibold text-[var(--m3-on-primary)] cursor-pointer"
-                    >
-                      Mine Range
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="flex-1 space-y-1.5 overflow-y-auto p-2.5 text-xs">
-              {filteredCues.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-4 text-center text-[var(--m3-on-surface-variant)]">
-                  {cues.length === 0
-                    ? "Attach an .srt, .vtt, or .ass subtitle file to browse the interactive transcript."
-                    : "No matching subtitle cues."}
-                </div>
-              ) : (
-                filteredCues.map((cue) => {
-                  const isActive = activeCue?.index === cue.index;
-                  const isSelected = selectedCueIndices.includes(cue.index);
-                  return (
-                    <button
-                      key={cue.index}
-                      type="button"
-                      onClick={(e) => handleCueRowClick(cue, e.shiftKey)}
-                      className={`w-full rounded-xl border p-2.5 text-left transition cursor-pointer ${
-                        isSelected
-                          ? "border-[var(--m3-tertiary)] bg-[var(--m3-tertiary-container)]/35"
-                          : isActive
-                            ? "border-[var(--m3-primary)] bg-[var(--m3-primary-container)]/35"
-                            : "border-[var(--border-subtle)] bg-[var(--m3-surface)] hover:bg-[var(--m3-surface-high)]/60"
-                      }`}
-                    >
-                      <div className="mb-0.5 font-mono text-[10px] text-[var(--m3-on-surface-variant)]">
-                        {formatTimestampSeconds(cue.startSeconds)}
-                      </div>
-                      <div className="leading-snug text-[var(--m3-on-surface)]">
-                        {cue.text}
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </aside>
-        )}
+        {/* Virtualized Transcript Sidebar with inline semantic token highlights */}
+        <VirtualizedTranscriptSidebar
+          cues={cues}
+          annotationsByCue={annotationsByCue}
+          activeCueIndex={activeCue?.index ?? null}
+          searchQuery={transcriptQuery}
+          onSearchChange={setTranscriptQuery}
+          selectedRange={selectedRange}
+          onCueClick={handleCueRowClick}
+          onTokenClick={handleTokenClick}
+          onLoopRange={handleLoopSelectedCues}
+          onMineRange={handleMineSelectedCues}
+          onUpdateLastCardRange={handleUpdateLastCardRange}
+          onClearRange={() => setSelectedRange(null)}
+          formatTime={formatTimestampSeconds}
+          open={showSidebar}
+          onClose={() => setShowSidebar(false)}
+        />
       </div>
     </div>
   );

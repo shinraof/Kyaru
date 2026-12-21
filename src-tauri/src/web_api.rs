@@ -522,9 +522,31 @@ pub fn build_router_with_services(
             )
             .route(
                 "/api/v1/dictionary/mine",
-                post(mine_dictionary_entry_handler),
+                post(mine_dictionary_entry_handler)
+                    .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+            )
+            .route(
+                "/api/v1/dictionary/update-last-card",
+                post(update_last_anki_card_handler)
+                    .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
             )
             .route("/api/v1/watch/shelf", get(list_watch_shelf_handler))
+            .route(
+                "/api/v1/watch/annotate-cues",
+                post(annotate_subtitle_cues_handler),
+            )
+            .route(
+                "/api/v1/watch/mining-settings",
+                get(get_watch_mining_settings_handler).put(update_watch_mining_settings_handler),
+            )
+            .route(
+                "/api/v1/watch/cue-audio",
+                post(extract_cue_audio_handler),
+            )
+            .route(
+                "/api/v1/watch/cue-avif",
+                post(capture_cue_avif_handler),
+            )
             .route(
                 "/api/v1/units/{uid}/subtitles",
                 get(get_unit_subtitles_handler).post(attach_unit_subtitle_handler),
@@ -1051,6 +1073,8 @@ const SAFE_ANKI_ACTIONS: &[&str] = &[
     "canAddNotes",
     "canAddNotesWithErrorDetail",
     "addNote",
+    "storeMediaFile",
+    "updateNoteFields",
     "guiBrowse",
 ];
 
@@ -3151,6 +3175,126 @@ async fn extract_embedded_unit_subtitle_handler(
     }))
 }
 
+async fn annotate_subtitle_cues_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::watch_mining::AnnotateSubtitleCuesRequest>,
+) -> Result<Json<crate::watch_mining::AnnotateSubtitleCuesResponse>, ApiError> {
+    let resp = crate::watch_mining::annotate_subtitle_cues(&state.db, req).await?;
+    Ok(Json(resp))
+}
+
+async fn get_watch_mining_settings_handler(
+    State(state): State<AppState>,
+) -> Result<Json<crate::watch_mining::WatchMiningSettings>, ApiError> {
+    let cfg = state
+        .db
+        .read(crate::watch_mining::WatchMiningSettings::load)
+        .await?;
+    Ok(Json(cfg))
+}
+
+async fn update_watch_mining_settings_handler(
+    State(state): State<AppState>,
+    Json(settings): Json<crate::watch_mining::WatchMiningSettings>,
+) -> Result<Json<crate::watch_mining::WatchMiningSettings>, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let saved = state
+        .db
+        .write(DbPriority::High, move |conn| settings.save(conn, &device_id))
+        .await?;
+    Ok(Json(saved))
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CueAudioPayload {
+    unit_uid: String,
+    start_seconds: f64,
+    end_seconds: f64,
+    #[serde(default)]
+    audio_stream_index: Option<usize>,
+    #[serde(default)]
+    format: Option<crate::watch_mining::CueAudioFormat>,
+}
+
+async fn extract_cue_audio_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<CueAudioPayload>,
+) -> Result<Json<crate::watch_mining::ExtractedCueMedia>, ApiError> {
+    let uid = payload.unit_uid.clone();
+    let (unit, cfg) = state
+        .db
+        .read(move |conn| {
+            Ok((
+                crate::db::library::get_unit_by_uid(conn, &uid)?,
+                crate::watch_mining::WatchMiningSettings::load(conn)?,
+            ))
+        })
+        .await?;
+    let path = crate::media_assets::resolve_unit_backing_file(&unit, &state.media_assets)?
+        .ok_or_else(|| ApiError(DbError::NotFound("No local video file bound".into())))?;
+    let fmt = payload.format.unwrap_or(cfg.audio_format);
+    let idx = payload.audio_stream_index.unwrap_or(0);
+    let media = tokio::task::spawn_blocking(move || {
+        crate::watch_mining::extract_cue_audio_clip(
+            &path,
+            payload.start_seconds,
+            payload.end_seconds,
+            idx,
+            fmt,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(DbError::Validation(format!("Audio clip task failed: {e}"))))??;
+    Ok(Json(media))
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CueAvifPayload {
+    unit_uid: String,
+    start_seconds: f64,
+    end_seconds: f64,
+}
+
+async fn capture_cue_avif_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<CueAvifPayload>,
+) -> Result<Json<crate::watch_mining::ExtractedCueMedia>, ApiError> {
+    let uid = payload.unit_uid.clone();
+    let (unit, cfg) = state
+        .db
+        .read(move |conn| {
+            Ok((
+                crate::db::library::get_unit_by_uid(conn, &uid)?,
+                crate::watch_mining::WatchMiningSettings::load(conn)?,
+            ))
+        })
+        .await?;
+    let path = crate::media_assets::resolve_unit_backing_file(&unit, &state.media_assets)?
+        .ok_or_else(|| ApiError(DbError::NotFound("No local video file bound".into())))?;
+    let media = tokio::task::spawn_blocking(move || {
+        crate::watch_mining::extract_animated_avif_clip(
+            &path,
+            payload.start_seconds,
+            payload.end_seconds,
+            &cfg,
+        )
+    })
+    .await
+    .map_err(|e| ApiError(DbError::Validation(format!("AVIF clip task failed: {e}"))))??;
+    Ok(Json(media))
+}
+
+async fn update_last_anki_card_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::dictionary::UpdateLastAnkiCardInput>,
+) -> Result<Json<crate::dictionary::UpdateLastAnkiCardResult>, ApiError> {
+    let res =
+        crate::dictionary::update_last_anki_card(&state.db, &state.telemetry, input).await?;
+    Ok(Json(res))
+}
+
 async fn import_local_video_handler(
     State(state): State<AppState>,
     Json(req): Json<crate::video::LocalVideoImportRequest>,
@@ -4274,6 +4418,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(anki_resp.status(), StatusCode::FORBIDDEN);
+        assert!(SAFE_ANKI_ACTIONS.contains(&"storeMediaFile"));
+        assert!(SAFE_ANKI_ACTIONS.contains(&"updateNoteFields"));
+        assert!(!SAFE_ANKI_ACTIONS.contains(&"deleteNotes"));
         assert_eq!(
             crate::anki::strip_anki_html_headword("<ruby>漢<rt>かん</rt>字<rt>じ</rt></ruby>&nbsp;"),
             "漢字"

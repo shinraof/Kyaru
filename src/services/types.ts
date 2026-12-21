@@ -671,6 +671,30 @@ export interface AppServices {
     trackIndex: number,
   ): Promise<VideoSubtitleTrack>;
   captureNativeVideoFrame(maxWidth?: number): Promise<string>;
+  // Watch player subtitle intelligence, cue media slicing & Update Last Card
+  annotateSubtitleCues(
+    req: AnnotateSubtitleCuesRequest,
+  ): Promise<AnnotateSubtitleCuesResponse>;
+  getWatchMiningSettings(): Promise<WatchMiningSettings>;
+  updateWatchMiningSettings(
+    settings: WatchMiningSettings,
+  ): Promise<WatchMiningSettings>;
+  extractCueAudio(req: {
+    unitUid: string;
+    startSeconds: number;
+    endSeconds: number;
+    audioStreamIndex?: number;
+    format?: CueAudioFormat;
+  }): Promise<ExtractedCueMedia>;
+  captureCueAvif(req: {
+    unitUid: string;
+    startSeconds: number;
+    endSeconds: number;
+  }): Promise<ExtractedCueMedia>;
+  updateLastAnkiCard(
+    input: UpdateLastAnkiCardInput,
+  ): Promise<UpdateLastAnkiCardResult>;
+  browseAnkiNote(noteId: number): Promise<void>;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -2007,6 +2031,12 @@ export interface DictionaryMineInput {
   unitUid?: string | null;
   sourceTitle?: string | null;
   screenshotDataUrl?: string | null;
+  screenshotFilename?: string | null;
+  audioDataUrl?: string | null;
+  audioFilename?: string | null;
+  pictureField?: string | null;
+  sentenceAudioField?: string | null;
+  sentenceField?: string | null;
   deckName?: string | null;
   modelName?: string | null;
 }
@@ -2016,6 +2046,7 @@ export interface DictionaryMineResult {
   deckName: string;
   modelName: string;
   headword: string;
+  hasAudio: boolean;
   hasScreenshot: boolean;
 }
 
@@ -2289,6 +2320,8 @@ export interface NativeVideoState {
   audioTrackId: number | null;
   subtitleTrackId: number | null;
   liveSubText: string | null;
+  liveSubStart?: number | null;
+  liveSubEnd?: number | null;
   tracks: NativeMediaTrack[];
   error: string | null;
 }
@@ -2310,6 +2343,92 @@ export interface NativeVideoLoadResult {
   sourceUri: string;
   isTorrentStream: boolean;
   state: NativeVideoState;
+}
+
+// ---------------------------------------------------------------------------
+// Watch subtitle annotations, cue media slicing & Update Last Card
+// ---------------------------------------------------------------------------
+
+export type SubtitleAnnotationKind =
+  | "lapsed_anki"
+  | "lookup_leech"
+  | "i1_target";
+
+export interface SubtitleTokenAnnotation {
+  startUtf16: number;
+  endUtf16: number;
+  surface: string;
+  headword: string;
+  reading: string;
+  pos: string;
+  kind: SubtitleAnnotationKind;
+  lookupCount: number;
+  occurrenceCount: number;
+  inAnki: boolean;
+  lapses: number;
+  intervalDays: number;
+  queue: number | null;
+}
+
+export interface AnnotatedSubtitleCue {
+  index: number;
+  tokens: SubtitleTokenAnnotation[];
+}
+
+export interface AnnotateSubtitleCuesRequest {
+  cues: Array<{ index: number; text: string }>;
+  familiarityMinOccurrences?: number | null;
+}
+
+export interface AnnotateSubtitleCuesResponse {
+  cues: AnnotatedSubtitleCue[];
+}
+
+export type CueAudioFormat = "mp3" | "opus";
+export type ScreenshotMode = "webp" | "animated_avif";
+
+export interface WatchMiningSettings {
+  audioPadStartMs: number;
+  audioPadEndMs: number;
+  audioFormat: CueAudioFormat;
+  screenshotMode: ScreenshotMode;
+  animatedAvifFps: number;
+  animatedAvifMaxWidth: number;
+  animatedAvifMaxDurationSec: number;
+  pictureField: string | null;
+  sentenceAudioField: string | null;
+  sentenceField: string | null;
+  updateLastCardOverwrite: boolean;
+}
+
+export interface ExtractedCueMedia {
+  dataUrl: string;
+  mimeType: string;
+  ext: string;
+  byteLen: number;
+}
+
+export interface UpdateLastAnkiCardInput {
+  sentence?: string | null;
+  screenshotDataUrl?: string | null;
+  screenshotFilename?: string | null;
+  audioDataUrl?: string | null;
+  audioFilename?: string | null;
+  overwrite?: boolean | null;
+  workUid?: string | null;
+  unitUid?: string | null;
+  sourceTitle?: string | null;
+  pictureField?: string | null;
+  sentenceAudioField?: string | null;
+  sentenceField?: string | null;
+}
+
+export interface UpdateLastAnkiCardResult {
+  ankiNoteId: number;
+  headword: string;
+  updatedFields: string[];
+  hasAudio: boolean;
+  hasScreenshot: boolean;
 }
 
 

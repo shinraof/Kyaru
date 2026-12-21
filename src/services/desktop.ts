@@ -795,5 +795,26 @@ export function createDesktopServices(): AppServices {
         maxWidth: maxWidth ?? null,
       });
     },
+    annotateSubtitleCues(req) {
+      return invoke("annotate_subtitle_cues_cmd", { req });
+    },
+    getWatchMiningSettings() {
+      return invoke("get_watch_mining_settings_cmd");
+    },
+    updateWatchMiningSettings(settings) {
+      return invoke("update_watch_mining_settings_cmd", { settings });
+    },
+    extractCueAudio(req) {
+      return invoke("extract_cue_audio_cmd", { req });
+    },
+    captureCueAvif(req) {
+      return invoke("capture_cue_avif_cmd", { req });
+    },
+    updateLastAnkiCard(input) {
+      return invoke("update_last_anki_card_cmd", { input });
+    },
+    browseAnkiNote(noteId) {
+      return invoke("browse_anki_note_cmd", { noteId });
+    },
   };
 }

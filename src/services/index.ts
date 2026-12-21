@@ -521,6 +521,41 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.captureNativeVideoFrame(maxWidth);
       }),
+    annotateSubtitleCues: (req) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.annotateSubtitleCues(req);
+      }),
+    getWatchMiningSettings: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getWatchMiningSettings();
+      }),
+    updateWatchMiningSettings: (settings) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.updateWatchMiningSettings(settings);
+      }),
+    extractCueAudio: (req) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.extractCueAudio(req);
+      }),
+    captureCueAvif: (req) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.captureCueAvif(req);
+      }),
+    updateLastAnkiCard: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.updateLastAnkiCard(input);
+      }),
+    browseAnkiNote: (noteId) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.browseAnkiNote(noteId);
+      }),
   };
 }
 

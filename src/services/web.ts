@@ -1048,6 +1048,49 @@ export function createWebServices(baseUrl = ""): AppServices {
     },
     captureNativeVideoFrame: () =>
       Promise.reject(new Error(NATIVE_VIDEO_DESKTOP_ONLY)),
+    annotateSubtitleCues(req) {
+      return requestJson(api("/watch/annotate-cues"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    getWatchMiningSettings() {
+      return requestJson(api("/watch/mining-settings"));
+    },
+    updateWatchMiningSettings(settings) {
+      return requestJson(api("/watch/mining-settings"), {
+        method: "PUT",
+        body: JSON.stringify(settings),
+      });
+    },
+    extractCueAudio(req) {
+      return requestJson(api("/watch/cue-audio"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    captureCueAvif(req) {
+      return requestJson(api("/watch/cue-avif"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    updateLastAnkiCard(input) {
+      return requestJson(api("/dictionary/update-last-card"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    async browseAnkiNote(noteId) {
+      await requestJson(api("/anki-proxy"), {
+        method: "POST",
+        body: JSON.stringify({
+          action: "guiBrowse",
+          version: 6,
+          params: { query: `nid:${noteId}` },
+        }),
+      });
+    },
   };
 }
 
