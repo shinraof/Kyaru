@@ -813,15 +813,6 @@ export function LibraryView({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => setShowImportModal(true)}
-                className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] cursor-pointer"
-              >
-                <Download className="h-4 w-4" />
-                <span>Import Metadata</span>
-              </button>
-
-              <button
-                type="button"
                 onClick={() => {
                   setEditingWork(null);
                   setShowWorkModal(true);

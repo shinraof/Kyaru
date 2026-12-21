@@ -152,7 +152,7 @@ describe("LibraryView upgrades", () => {
     expect(screen.queryByRole("group", { name: "Tags filters" })).toBeNull();
     expect(screen.queryByRole("group", { name: "Custom filters" })).toBeNull();
     fireEvent.click(filtersBtn);
-    expect(screen.getByLabelText("Include Archived works")).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "Hide Archived" })).toBeTruthy();
     const catGroup = screen.getByRole("group", { name: "Category filters" });
     const popoverEl = catGroup.closest(".fixed") as HTMLElement | null;
     expect(popoverEl).not.toBeNull();

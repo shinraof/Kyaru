@@ -1,13 +1,11 @@
 import {
   BarChart3,
-  BookOpen,
   Brain,
   Flame,
   Layers,
   MessageSquareText,
   Radio,
   Target,
-  TrendingUp,
 } from "lucide-react";
 import { GoalsView } from "../goals/GoalsView";
 import { LibraryView } from "../library/LibraryView";
@@ -22,8 +20,6 @@ export type StatsTabId =
   | "goals"
   | "vocab"
   | "sentences"
-  | "kanji"
-  | "novelty"
   | "anki";
 
 interface StatsViewProps {
@@ -50,7 +46,7 @@ const STATS_TABS: Array<{
   {
     id: "vocab",
     label: "Vocab",
-    heading: "Stats — Vocab & Comprehension",
+    heading: "Stats — Vocab, Kanji & Novelty",
     icon: Brain,
   },
   {
@@ -59,8 +55,6 @@ const STATS_TABS: Array<{
     heading: "Stats — Sentences",
     icon: MessageSquareText,
   },
-  { id: "kanji", label: "Kanji", heading: "Stats — Kanji", icon: BookOpen },
-  { id: "novelty", label: "Novelty", heading: "Stats — Novelty", icon: TrendingUp },
   { id: "anki", label: "Anki Stats", heading: "Stats — Anki Stats", icon: Flame },
 ];
 
@@ -79,7 +73,13 @@ export function StatsView({
   const hasActiveSession = Boolean(liveStats?.activeSessionUid && liveStats?.activeWorkUid);
 
   const handleLinguisticsTabChange = (tab: LinguisticsTab) => {
-    if (tab === "all" || tab === "leeches" || tab === "vocab") {
+    if (
+      tab === "all" ||
+      tab === "leeches" ||
+      tab === "vocab" ||
+      tab === "kanji" ||
+      tab === "novelty"
+    ) {
       onSubTabChange("vocab");
       return;
     }

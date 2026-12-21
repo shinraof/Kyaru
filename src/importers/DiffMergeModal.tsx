@@ -31,6 +31,7 @@ interface DiffMergeModalProps {
   services: AppServices;
   existingDetail?: WorkDetail | null;
   initialSource?: { provider: ProviderId; url: string } | null;
+  initialMode?: "jiten" | "url";
   onApplied: (detail: WorkDetail) => void;
   onClose: () => void;
 }
@@ -39,14 +40,17 @@ export function DiffMergeModal({
   services,
   existingDetail = null,
   initialSource = null,
+  initialMode,
   onApplied,
   onClose,
 }: DiffMergeModalProps) {
   const [providerId, setProviderId] = useState<ProviderId>(
-    initialSource?.provider ?? "jiten",
+    initialMode === "jiten" ? "jiten" : (initialSource?.provider ?? "jiten"),
   );
   const [query, setQuery] = useState(
-    initialSource?.url ?? existingDetail?.work.title ?? "",
+    initialMode === "url"
+      ? (initialSource?.url ?? "")
+      : (initialSource?.url ?? existingDetail?.work.title ?? ""),
   );
   const [searching, setSearching] = useState(false);
   const [hits, setHits] = useState<ImporterSearchHit[]>([]);

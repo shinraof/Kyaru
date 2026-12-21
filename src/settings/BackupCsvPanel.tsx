@@ -264,10 +264,10 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
           <div>
             <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
               <Archive className="h-4 w-4 text-[var(--m3-primary)]" />
-              Atomic Full Backup &amp; Restore (.zip)
+              Full Backup &amp; Restore (.zip)
             </div>
             <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-              Bundles a WAL-consistent SQLite snapshot, cover assets, and SHA-256 manifest.
+              Exports your complete library, immersion history, and cover art into a single archive you can restore later.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -303,7 +303,7 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
               className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
             >
               <Upload className="h-3.5 w-3.5" />
-              Restore from Backup...
+              Import ZIP Backup...
             </button>
           </div>
         </div>
@@ -328,10 +328,7 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
               {(stagedBackup.sizeBytes / 1024).toFixed(1)} KiB)
             </div>
             <p className="text-[11px] text-[var(--text-secondary)]">
-              Kyaru will first save an emergency backup of your current database in{" "}
-              <code className="font-mono">backups/</code>, validate the archive manifest &amp;
-              checksums, and then atomically replace live data while keeping this machine&apos;s{" "}
-              <code className="font-mono">device_id</code>.
+              Kyaru will automatically save a safety backup of your current data before restoring this archive.
             </p>
             <div className="flex gap-2">
               <button
@@ -361,24 +358,23 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
             <span>
               Restored {restoreResult.worksCount} works, {restoreResult.unitsCount} units,{" "}
               {restoreResult.sessionsCount} sessions, and {restoreResult.coversRestored} covers.
-              Emergency backup saved as{" "}
+              Safety backup saved as{" "}
               <strong className="font-mono">{restoreResult.emergencyBackupFilename}</strong>.
             </span>
           </div>
         )}
       </div>
 
-      {/* Two-Phase OCC Media CSV Import / Export */}
+      {/* Media CSV Import / Export */}
       <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
               <FileSpreadsheet className="h-4 w-4 text-[var(--accent)]" />
-              Two-Phase OCC Media CSV Import / Export
+              Media CSV Import / Export
             </div>
             <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-              Identifies works strictly by <code className="font-mono">(title, variant)</code>{" "}
-              (zero internal IDs) and uses SHA-256 concurrency review tokens before applying edits.
+              Export your library to a spreadsheet or import a CSV and review any matching titles before applying changes.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">

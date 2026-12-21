@@ -64,11 +64,11 @@ function ControlledStatsView({
 }
 
 describe("StatsView", () => {
-  it("renders all 8 Stats tabs in order, keeps Overview log/reader-free, and folds Media catalog and WorkDetail without reader controls", async () => {
+  it("renders all 6 Stats tabs in order, keeps Overview log/reader-free, and folds Media catalog and WorkDetail without reader controls", async () => {
     const services = createMockServices();
     render(<ControlledStatsView services={services} />);
 
-    // All 8 tab buttons are rendered in exact order in the top Stats nav
+    // All 6 tab buttons are rendered in exact order in the top Stats nav
     const nav = screen.getByRole("navigation", { name: "Stats sections" });
     const tabLabels = within(nav)
       .getAllByRole("button")
@@ -79,8 +79,6 @@ describe("StatsView", () => {
       "Goals",
       "Vocab",
       "Sentences",
-      "Kanji",
-      "Novelty",
       "Anki Stats",
     ]);
 
@@ -120,7 +118,7 @@ describe("StatsView", () => {
     expect(screen.queryByRole("button", { name: /Relink Folder/i })).toBeNull();
   });
 
-  it("switches cleanly between Goals, Vocab, Sentences, Kanji, and Anki Stats", async () => {
+  it("switches cleanly between Goals, Vocab (with folded Kanji & Novelty), Sentences, and Anki Stats", async () => {
     const services = createMockServices();
     render(<ControlledStatsView services={services} initialTab="goals" />);
     const nav = screen.getByRole("navigation", { name: "Stats sections" });
@@ -128,26 +126,21 @@ describe("StatsView", () => {
     // Goals tab
     await waitFor(() => {
       expect(screen.getByText("Stats — Goals")).toBeTruthy();
-      expect(screen.getByRole("button", { name: /New Goal/i })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Add Custom Goal|New Goal/i })).toBeTruthy();
     });
 
-    // Switch to Vocab tab
+    // Switch to Vocab tab (includes folded Kanji Grid & Novelty)
     fireEvent.click(within(nav).getByRole("button", { name: "Vocab" }));
     await waitFor(() => {
-      expect(screen.getByText("Stats — Vocab & Comprehension")).toBeTruthy();
+      expect(screen.getByText("Stats — Vocab, Kanji & Novelty")).toBeTruthy();
       expect(screen.getByText("Unique Words")).toBeTruthy();
+      expect(screen.getByText(/Kanji Grid/i)).toBeTruthy();
     });
 
     // Switch to Sentences tab
     fireEvent.click(within(nav).getByRole("button", { name: "Sentences" }));
     await waitFor(() => {
       expect(screen.getByText("Stats — Sentences")).toBeTruthy();
-    });
-
-    // Switch to Kanji tab
-    fireEvent.click(within(nav).getByRole("button", { name: "Kanji" }));
-    await waitFor(() => {
-      expect(screen.getByText("Stats — Kanji")).toBeTruthy();
     });
 
     // Switch to Anki Stats tab

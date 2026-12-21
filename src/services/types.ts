@@ -1045,6 +1045,7 @@ export interface SystemThemePalette {
 }
 
 export type KanjiSortPreset =
+  | "global_frequency"
   | "frequency"
   | "jlpt"
   | "joyo"
@@ -1089,6 +1090,7 @@ export interface KanjiGridCell {
   linkedWordsCount: number;
   jlptLevel: number | null;
   joyoGrade: number | null;
+  globalRank?: number | null;
 }
 
 export interface NoveltyBucketPoint {
@@ -1193,6 +1195,7 @@ export interface KanjiDetailResponse {
   totalFrequency: number;
   jlptLevel: number | null;
   joyoGrade: number | null;
+  globalRank?: number | null;
   words: KanjiWordMatch[];
   samples: SourceSentenceSample[];
 }
@@ -1244,6 +1247,11 @@ export interface GoalInput {
   startDate: string;
   endDate: string | null;
   easyDays: EasyDays;
+  mediaType?: string | null;
+  startDateTime?: string | null;
+  endDateTime?: string | null;
+  icon?: string | null;
+  overrideIcon?: string | null;
 }
 
 export interface GoalWithProgress {
@@ -1254,6 +1262,11 @@ export interface GoalWithProgress {
   startDate: string;
   endDate: string | null;
   easyDays: EasyDays;
+  mediaType?: string | null;
+  startDateTime?: string | null;
+  endDateTime?: string | null;
+  icon?: string | null;
+  overrideIcon?: string | null;
   achievedTotal: number;
   achievedToday: number;
   remaining: number;

@@ -75,8 +75,61 @@ export function KanjiGridPanel({
       });
   }, [services, selectedChar, workUid]);
 
+  const jlptGroups = useMemo(() => {
+    if (sortPreset !== "jlpt") return [];
+    const levels: Array<{ key: number | null; label: string }> = [
+      { key: 5, label: "N5" },
+      { key: 4, label: "N4" },
+      { key: 3, label: "N3" },
+      { key: 2, label: "N2" },
+      { key: 1, label: "N1" },
+      { key: null, label: "Non-JLPT" },
+    ];
+    return levels
+      .map((lvl) => {
+        const items = cells.filter((c) => (c.jlptLevel ?? null) === lvl.key);
+        const knownCount = items.filter((c) => c.ankiMaturity === "mature").length;
+        return { ...lvl, items, knownCount };
+      })
+      .filter((g) => g.items.length > 0);
+  }, [cells, sortPreset]);
+
   const handleInspect = (ch: string) => {
     setSelectedChar(ch);
+  };
+
+  const renderTile = (cell: KanjiGridCell) => {
+    const alpha = (0.12 + cell.zipfIntensity * 0.58).toFixed(2);
+    const isSelected = selectedChar === cell.character;
+    const dotColor =
+      cell.ankiMaturity === "mature"
+        ? "bg-emerald-400"
+        : cell.ankiMaturity === "learning"
+          ? "bg-amber-400"
+          : "bg-transparent";
+    const jlptText = cell.jlptLevel ? `N${cell.jlptLevel}` : "Non-JLPT";
+    const rankText = cell.globalRank ? `Global #${cell.globalRank.toLocaleString()} · ` : "";
+    return (
+      <button
+        key={cell.character}
+        type="button"
+        onClick={() => void handleInspect(cell.character)}
+        title={`${cell.character} · ${rankText}${jlptText} · Seen ${cell.frequency.toLocaleString()}`}
+        style={{
+          backgroundColor: `color-mix(in srgb, var(--accent) ${Math.round(
+            Number(alpha) * 100,
+          )}%, transparent)`,
+        }}
+        className={`relative flex aspect-square flex-col items-center justify-center rounded-lg border text-base font-medium transition-transform hover:scale-105 cursor-pointer ${
+          isSelected
+            ? "border-[var(--accent)] ring-1 ring-[var(--accent)]"
+            : "border-[var(--border-subtle)]"
+        }`}
+      >
+        <span className="text-[var(--text-primary)]">{cell.character}</span>
+        <span className={`absolute top-1 right-1 h-1.5 w-1.5 rounded-full ${dotColor}`} />
+      </button>
+    );
   };
 
   return (
@@ -87,21 +140,29 @@ export function KanjiGridPanel({
             Kanji Grid ({cells.length.toLocaleString()} unique)
           </h2>
           <p className="text-xs text-[var(--text-muted)]">
-            Zipf √freq intensity shading with Anki maturity indicator; click any kanji for words &amp; sentences
+            Click any kanji to inspect matching vocabulary and source sentences
           </p>
         </div>
 
-        <select
-          value={sortPreset}
-          onChange={(e) => onSortChange(e.target.value as KanjiSortPreset)}
-          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--text-primary)]"
-        >
-          <option value="frequency">Sort: Frequency</option>
-          <option value="jlpt">Sort: JLPT (N5 → N1)</option>
-          <option value="joyo">Sort: Jōyō Grade</option>
-          <option value="anki_maturity">Sort: Anki Maturity</option>
-          <option value="codepoint">Sort: Unicode</option>
-        </select>
+        <div className="m3-connected-group text-xs" role="group" aria-label="Sort kanji">
+          {(
+            [
+              ["global_frequency", "Global Frequency"],
+              ["jlpt", "JLPT Level"],
+              ["frequency", "Corpus Seen"],
+            ] as Array<[KanjiSortPreset, string]>
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              data-active={sortPreset === id}
+              onClick={() => onSortChange(id)}
+              className="m3-connected-btn px-3 py-1.5 font-medium cursor-pointer"
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {cells.length === 0 ? (
@@ -112,65 +173,55 @@ export function KanjiGridPanel({
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
           <div
             ref={scrollRef}
-            className="h-[320px] overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2 lg:col-span-2"
+            className="h-[340px] overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 lg:col-span-2"
           >
-            <div
-              style={{
-                height: `${rowVirtualizer.getTotalSize()}px`,
-                width: "100%",
-                position: "relative",
-              }}
-            >
-              {rowVirtualizer.getVirtualItems().map((vRow) => {
-                const rowCells = rows[vRow.index];
-                return (
-                  <div
-                    key={vRow.index}
-                    style={{
-                      position: "absolute",
-                      top: 0,
-                      left: 0,
-                      width: "100%",
-                      height: `${vRow.size}px`,
-                      transform: `translateY(${vRow.start}px)`,
-                    }}
-                    className="grid grid-cols-10 gap-1.5 pb-1.5"
-                  >
-                    {rowCells.map((cell) => {
-                      const alpha = (0.12 + cell.zipfIntensity * 0.58).toFixed(2);
-                      const isSelected = selectedChar === cell.character;
-                      const dotColor =
-                        cell.ankiMaturity === "mature"
-                          ? "bg-emerald-400"
-                          : cell.ankiMaturity === "learning"
-                            ? "bg-amber-400"
-                            : "bg-transparent";
-                      return (
-                        <button
-                          key={cell.character}
-                          type="button"
-                          onClick={() => void handleInspect(cell.character)}
-                          title={`${cell.character} · ${cell.frequency} occurrences · Anki: ${cell.ankiMaturity}`}
-                          style={{
-                            backgroundColor: `color-mix(in srgb, var(--accent) ${Math.round(
-                              Number(alpha) * 100,
-                            )}%, transparent)`,
-                          }}
-                          className={`relative flex flex-col items-center justify-center rounded-lg border text-base font-medium transition-transform hover:scale-105 ${
-                            isSelected
-                              ? "border-[var(--accent)] ring-1 ring-[var(--accent)]"
-                              : "border-[var(--border-subtle)]"
-                          }`}
-                        >
-                          <span className="text-[var(--text-primary)]">{cell.character}</span>
-                          <span className={`absolute top-1 right-1 h-1.5 w-1.5 rounded-full ${dotColor}`} />
-                        </button>
-                      );
-                    })}
+            {sortPreset === "jlpt" ? (
+              <div className="space-y-4">
+                {jlptGroups.map((group) => (
+                  <div key={group.label} className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-[var(--text-primary)]">
+                        {group.label}
+                      </span>
+                      <span className="tabular-nums text-[var(--text-muted)]">
+                        {group.knownCount} / {group.items.length} known
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-8 gap-1.5 sm:grid-cols-10">
+                      {group.items.map(renderTile)}
+                    </div>
                   </div>
-                );
-              })}
-            </div>
+                ))}
+              </div>
+            ) : (
+              <div
+                style={{
+                  height: `${rowVirtualizer.getTotalSize()}px`,
+                  width: "100%",
+                  position: "relative",
+                }}
+              >
+                {rowVirtualizer.getVirtualItems().map((vRow) => {
+                  const rowCells = rows[vRow.index];
+                  return (
+                    <div
+                      key={vRow.index}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        height: `${vRow.size}px`,
+                        transform: `translateY(${vRow.start}px)`,
+                      }}
+                      className="grid grid-cols-10 gap-1.5 pb-1.5"
+                    >
+                      {rowCells.map(renderTile)}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4">
@@ -187,7 +238,7 @@ export function KanjiGridPanel({
                 {detailError}
               </div>
             ) : detail ? (
-              <div className="flex h-[288px] flex-col">
+              <div className="flex h-[308px] flex-col">
                 <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
                   <div className="flex flex-wrap items-baseline gap-2">
                     <span className="text-2xl font-bold text-[var(--text-primary)]">
@@ -196,14 +247,12 @@ export function KanjiGridPanel({
                     <span className="text-xs text-[var(--text-muted)]">
                       {detail.totalFrequency.toLocaleString()} occurrences
                     </span>
-                    {detail.jlptLevel !== null && (
-                      <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
-                        N{detail.jlptLevel}
-                      </span>
-                    )}
-                    {detail.joyoGrade !== null && (
-                      <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                        {detail.joyoGrade <= 6 ? `G${detail.joyoGrade}` : "Jōyō"}
+                    <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-xs font-medium text-[var(--accent)]">
+                      {detail.jlptLevel !== null ? `N${detail.jlptLevel}` : "Non-JLPT"}
+                    </span>
+                    {detail.globalRank != null && (
+                      <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-xs tabular-nums text-[var(--text-secondary)]">
+                        Global #{detail.globalRank.toLocaleString()}
                       </span>
                     )}
                   </div>

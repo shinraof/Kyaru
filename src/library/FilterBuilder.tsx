@@ -232,64 +232,10 @@ export function FilterBuilder({
         </div>
       </div>
 
-      {/* Quick Category, Status & Tag Filters */}
-      <div className="space-y-3">
-        {onIncludeArchivedChange && (
-          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-2xl bg-[var(--m3-surface)] px-3.5 py-2.5 text-xs">
-            <span className="font-medium text-[var(--m3-on-surface)]">
-              Include Archived works
-            </span>
-            <input
-              type="checkbox"
-              checked={Boolean(includeArchived)}
-              onChange={(e) => onIncludeArchivedChange(e.target.checked)}
-              className="h-4 w-4 accent-[var(--m3-primary)]"
-            />
-          </label>
-        )}
-
-        <div className="space-y-1.5">
-          <div className="text-[11px] font-medium text-[var(--text-muted)]">
-            Category
-          </div>
-          <div
-            className="flex flex-wrap items-center gap-1.5"
-            role="group"
-            aria-label="Category filters"
-          >
-            <button
-              type="button"
-              onClick={onClearCategories}
-              className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer ${
-                selectedCategories.length === 0
-                  ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
-                  : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
-              }`}
-            >
-              All
-            </button>
-            {CATEGORY_GROUP_ORDER.map((cat) => {
-              const active = selectedCategories.includes(cat);
-              return (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => onToggleCategory(cat)}
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer ${
-                    active
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
-                      : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
-                  }`}
-                >
-                  {cat}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="space-y-1.5">
-          <div className="text-[11px] font-medium text-[var(--text-muted)]">
+      {/* Horizontal STATUS, CATEGORY & TAG rows */}
+      <div className="space-y-3.5">
+        <div className="grid grid-cols-1 items-start gap-2 sm:grid-cols-[76px_minmax(0,1fr)] sm:items-center">
+          <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
             Status
           </div>
           <div
@@ -300,9 +246,9 @@ export function FilterBuilder({
             <button
               type="button"
               onClick={onClearStatuses}
-              className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer ${
+              className={`rounded-full border px-3 py-1 text-xs transition-colors cursor-pointer ${
                 selectedTrackingStatuses.length === 0
-                  ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                  ? "border-[var(--m3-primary)] bg-[var(--m3-primary)] font-semibold text-[var(--m3-on-primary)]"
                   : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
               }`}
             >
@@ -315,13 +261,53 @@ export function FilterBuilder({
                   key={status}
                   type="button"
                   onClick={() => onToggleStatus(status)}
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                  className={`rounded-full border px-3 py-1 text-xs transition-colors cursor-pointer ${
                     active
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                      ? "border-[var(--m3-primary)] bg-[var(--m3-primary)] font-semibold text-[var(--m3-on-primary)]"
                       : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
                   }`}
                 >
                   {status}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 items-start gap-2 sm:grid-cols-[76px_minmax(0,1fr)] sm:items-center">
+          <div className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Type
+          </div>
+          <div
+            className="flex flex-wrap items-center gap-1.5"
+            role="group"
+            aria-label="Category filters"
+          >
+            <button
+              type="button"
+              onClick={onClearCategories}
+              className={`rounded-full border px-3 py-1 text-xs transition-colors cursor-pointer ${
+                selectedCategories.length === 0
+                  ? "border-[var(--m3-primary)] bg-[var(--m3-primary)] font-semibold text-[var(--m3-on-primary)]"
+                  : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
+              }`}
+            >
+              All
+            </button>
+            {CATEGORY_GROUP_ORDER.map((cat) => {
+              const active = selectedCategories.includes(cat);
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => onToggleCategory(cat)}
+                  className={`rounded-full border px-3 py-1 text-xs transition-colors cursor-pointer ${
+                    active
+                      ? "border-[var(--m3-primary)] bg-[var(--m3-primary)] font-semibold text-[var(--m3-on-primary)]"
+                      : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
+                  }`}
+                >
+                  {cat}
                 </button>
               );
             })}
@@ -333,10 +319,13 @@ export function FilterBuilder({
             selectedTagUids.includes(t.uid),
           );
           return (
-            <div key={group.namespace} className="space-y-1.5">
-              <div className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)]">
-                <TagIcon className="h-3 w-3" />
-                {group.label}
+            <div
+              key={group.namespace}
+              className="grid grid-cols-1 items-start gap-2 sm:grid-cols-[76px_minmax(0,1fr)] sm:items-center"
+            >
+              <div className="inline-flex items-center gap-1 text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                <TagIcon className="h-3 w-3 shrink-0" />
+                <span>{group.label}</span>
               </div>
               <div
                 className="flex flex-wrap items-center gap-1.5"
@@ -346,9 +335,9 @@ export function FilterBuilder({
                 <button
                   type="button"
                   onClick={() => onClearNamespaceTags(group.namespace)}
-                  className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                  className={`rounded-full border px-3 py-1 text-xs transition-colors cursor-pointer ${
                     !hasSelectedInGroup
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                      ? "border-[var(--m3-primary)] bg-[var(--m3-primary)] font-semibold text-[var(--m3-on-primary)]"
                       : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
                   }`}
                 >
@@ -361,9 +350,9 @@ export function FilterBuilder({
                       key={tag.uid}
                       type="button"
                       onClick={() => onToggleTag(tag.uid)}
-                      className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                      className={`rounded-full border px-3 py-1 text-xs transition-colors cursor-pointer ${
                         active
-                          ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                          ? "border-[var(--m3-primary)] bg-[var(--m3-primary)] font-semibold text-[var(--m3-on-primary)]"
                           : "border-[var(--border-subtle)] bg-[var(--surface-1)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
                       }`}
                     >
@@ -376,12 +365,12 @@ export function FilterBuilder({
           );
         })}
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 sm:pl-[84px]">
           {!showTagCreator ? (
             <button
               type="button"
               onClick={() => setShowTagCreator(true)}
-              className="inline-flex items-center gap-1 rounded-full border border-dashed border-[var(--border-strong)] px-2.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-full border border-dashed border-[var(--border-strong)] px-2.5 py-0.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               <Plus className="h-3 w-3" /> New Tag
             </button>
@@ -396,7 +385,7 @@ export function FilterBuilder({
                 onChange={(e) =>
                   setNewTagNamespace(e.target.value as TagNamespace)
                 }
-                className="rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)]"
+                className="rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-1.5 py-0.5 text-xs text-[var(--text-primary)]"
               >
                 {TAG_NAMESPACE_ORDER.map((ns) => (
                   <option key={ns} value={ns}>
@@ -410,18 +399,18 @@ export function FilterBuilder({
                 onChange={(e) => setNewTagName(e.target.value)}
                 placeholder="Tag name"
                 autoFocus
-                className="w-28 rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]"
+                className="w-28 rounded border border-[var(--border-subtle)] bg-[var(--surface-1)] px-2 py-0.5 text-xs text-[var(--text-primary)]"
               />
               <button
                 type="submit"
-                className="rounded bg-[var(--accent)] px-2 py-0.5 text-[11px] text-white cursor-pointer"
+                className="rounded bg-[var(--accent)] px-2 py-0.5 text-xs text-white cursor-pointer"
               >
                 Add
               </button>
               <button
                 type="button"
                 onClick={() => setShowTagCreator(false)}
-                className="px-1 text-[11px] text-[var(--text-muted)] cursor-pointer"
+                className="px-1 text-xs text-[var(--text-muted)] cursor-pointer"
               >
                 Cancel
               </button>
@@ -430,15 +419,15 @@ export function FilterBuilder({
         </div>
       </div>
 
-      {/* Divider + Advanced Rules (DNF) */}
+      {/* Divider + Rules (DNF) */}
       <div className="my-4 h-px bg-[var(--border-subtle)]" />
 
       <div className="mb-2.5">
-        <h4 className="text-xs font-semibold text-[var(--text-primary)]">
-          Advanced Rules (DNF)
+        <h4 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+          Rules
         </h4>
-        <p className="text-[11px] text-[var(--text-muted)]">
-          AND rules group together; OR starts an alternative match group.
+        <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+          AND is evaluated before OR. NOT inverts the rule it precedes.
         </p>
       </div>
 
@@ -559,24 +548,24 @@ export function FilterBuilder({
         </div>
       )}
 
-      <div className="mt-3 flex items-center justify-between">
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => addRule("AND")}
-            className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] cursor-pointer"
+            className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-dashed border-[var(--border-strong)] px-3 text-xs font-medium text-[var(--text-secondary)] hover:border-[var(--m3-primary)] hover:text-[var(--m3-primary)] cursor-pointer"
           >
             <Plus className="h-3.5 w-3.5" />
-            Add AND Rule
+            <span>Add filter rule</span>
           </button>
           {rules.length > 0 && (
             <button
               type="button"
               onClick={() => addRule("OR")}
-              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+              className="inline-flex h-8 items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
-              Add OR Group
+              <span>Add OR Group</span>
             </button>
           )}
         </div>
@@ -590,6 +579,37 @@ export function FilterBuilder({
           </button>
         )}
       </div>
+
+      {onIncludeArchivedChange && (
+        <div className="mt-4 border-t border-[var(--border-subtle)] pt-3">
+          <div className="grid grid-cols-1 items-start gap-2 sm:grid-cols-[76px_minmax(0,1fr)] sm:items-center">
+            <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              Other
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={!includeArchived}
+              aria-label="Hide Archived"
+              onClick={() => onIncludeArchivedChange(!includeArchived)}
+              className="inline-flex items-center gap-2.5 text-xs font-medium text-[var(--text-primary)] cursor-pointer"
+            >
+              <span>Hide Archived</span>
+              <span
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                  !includeArchived ? "bg-[var(--m3-primary)]" : "bg-[var(--m3-surface-highest)]"
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                    !includeArchived ? "translate-x-[18px]" : "translate-x-[3px]"
+                  }`}
+                />
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

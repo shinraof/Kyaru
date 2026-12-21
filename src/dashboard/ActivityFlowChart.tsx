@@ -9,12 +9,14 @@ import {
   groupByTagNamespace,
   stripTagNamespacePrefix,
 } from "../library/tagGroups";
-import { formatDuration } from "./formatters";
+import { formatDuration, shiftIsoDate, todayIsoDate } from "./formatters";
+import { formatCalendarDateLabel } from "./HeatmapCard";
 
 interface ActivityFlowChartProps {
   range: DashboardRangeResponse | null;
   bucket: RangeBucket;
   groupBy: RangeGroupBy;
+  logicalToday?: string;
   onBucketChange: (b: RangeBucket) => void;
   onGroupByChange: (g: RangeGroupBy) => void;
 }
@@ -37,20 +39,38 @@ const THEME_PALETTE = [
   "color-mix(in srgb, var(--m3-tertiary) 55%, var(--m3-success))",
 ];
 
+function formatBucketDisplayLabel(
+  label: string,
+  bucket: RangeBucket,
+  todayIso: string,
+  includeYear: boolean,
+): string {
+  if (bucket !== "day" || !/^\d{4}-\d{2}-\d{2}$/.test(label)) {
+    return label;
+  }
+  if (label === todayIso) return "Today";
+  if (label === shiftIsoDate(todayIso, -1)) return "Yesterday";
+  return formatCalendarDateLabel(label, includeYear);
+}
+
 export function ActivityFlowChart({
   range,
   bucket,
   groupBy,
+  logicalToday,
   onBucketChange,
   onGroupByChange,
 }: ActivityFlowChartProps) {
   const [metric, setMetric] = useState<"hours" | "chars">("hours");
   const [hovered, setHovered] = useState<DashboardRangeBucket | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const todayIso = logicalToday || todayIsoDate();
 
-  const { buckets, seriesKeys, maxTotal } = useMemo(() => {
+  const { buckets, seriesKeys, maxTotal, maxChars } = useMemo(() => {
     const b = range?.buckets ?? [];
     const keys = range?.seriesKeys ?? [];
     let max = 0;
+    let maxC = 0;
     for (const item of b) {
       const total = metric === "hours" ? item.totalImmersionSeconds : item.totalCharacters;
       const seriesSum = item.series.reduce(
@@ -58,9 +78,19 @@ export function ActivityFlowChart({
         0,
       );
       max = Math.max(max, total, seriesSum);
+      maxC = Math.max(maxC, item.totalCharacters);
     }
-    return { buckets: b, seriesKeys: keys, maxTotal: max };
+    return { buckets: b, seriesKeys: keys, maxTotal: max, maxChars: maxC };
   }, [range, metric]);
+
+  const activeBucket = useMemo(() => {
+    if (hovered) return hovered;
+    if (selectedKey) {
+      const found = buckets.find((b) => b.bucketKey === selectedKey);
+      if (found) return found;
+    }
+    return buckets.length > 0 ? buckets[buckets.length - 1] : null;
+  }, [hovered, selectedKey, buckets]);
 
   const colorByKey = useMemo(() => {
     const map = new Map<string, string>();
@@ -87,16 +117,29 @@ export function ActivityFlowChart({
     return map;
   }, [buckets]);
 
+  const charPolylinePoints = useMemo(() => {
+    if (bucket !== "day" || metric !== "hours" || maxChars <= 0 || buckets.length < 2) {
+      return "";
+    }
+    return buckets
+      .map((b, idx) => {
+        const cx = idx * 28 + 19;
+        const cy = 142 - Math.round((b.totalCharacters / maxChars) * 122);
+        return `${cx},${cy}`;
+      })
+      .join(" ");
+  }, [bucket, metric, maxChars, buckets]);
+
   return (
-    <section className="m3-card-28 p-6">
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+    <section className="m3-card-28 p-6 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-[var(--m3-on-surface)]">
-            Activity Flow
+            {bucket === "day" ? "Daily Immersion" : "Activity Flow"}
           </h2>
           <p className="text-xs text-[var(--m3-on-surface-variant)]">
-            {hovered
-              ? `${hovered.label}: ${formatDuration(hovered.totalImmersionSeconds)} · ${hovered.totalCharacters.toLocaleString()} chars`
+            {bucket === "day"
+              ? "Click or hover any day to inspect immersion time and total characters."
               : "Stacked immersion volume grouped across your library."}
           </p>
         </div>
@@ -156,6 +199,22 @@ export function ActivityFlowChart({
         </div>
       </div>
 
+      {activeBucket && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--m3-surface)] px-3.5 py-2 text-xs">
+          <span className="font-semibold text-[var(--m3-on-surface)]">
+            {formatBucketDisplayLabel(activeBucket.label, bucket, todayIso, true)}
+          </span>
+          <div className="m3-display-num flex flex-wrap items-center gap-4">
+            <span className="font-semibold text-[var(--m3-primary)]">
+              {formatDuration(activeBucket.totalImmersionSeconds)}
+            </span>
+            <span className="font-semibold text-[var(--m3-tertiary)]">
+              {activeBucket.totalCharacters.toLocaleString()} chars
+            </span>
+          </div>
+        </div>
+      )}
+
       {buckets.length === 0 || maxTotal <= 0 ? (
         <div className="flex h-44 items-center justify-center text-xs text-[var(--text-muted)]">
           No logged activity in this date range yet.
@@ -164,22 +223,29 @@ export function ActivityFlowChart({
         <>
           <div className="overflow-x-auto">
             <svg
-              viewBox={`0 0 ${Math.max(400, buckets.length * 28 + 20)} 170`}
+              viewBox={`0 0 ${Math.max(400, buckets.length * 28 + 20)} 172`}
               className="h-44 w-full min-w-[400px]"
               role="img"
-              aria-label="Activity flow stacked bar chart"
+              aria-label="Daily immersion stacked bar chart"
             >
               {buckets.map((b, idx) => {
                 const x = idx * 28 + 10;
                 const barW = 18;
                 let yCursor = 142;
+                const axisLabel = formatBucketDisplayLabel(b.label, bucket, todayIso, false);
+                const tipLabel = formatBucketDisplayLabel(b.label, bucket, todayIso, true);
                 return (
                   <g
                     key={b.bucketKey}
                     onMouseEnter={() => setHovered(b)}
                     onMouseLeave={() => setHovered(null)}
+                    onClick={() => setSelectedKey(b.bucketKey)}
                     className="cursor-pointer"
                   >
+                    <title>
+                      {`${tipLabel}: ${formatDuration(b.totalImmersionSeconds)} · ${b.totalCharacters.toLocaleString()} chars`}
+                    </title>
+                    <rect x={x - 3} y={14} width={barW + 6} height={128} fill="transparent" />
                     {b.series.map((s) => {
                       const val =
                         metric === "hours" ? s.immersionSeconds : s.characters;
@@ -198,20 +264,41 @@ export function ActivityFlowChart({
                         />
                       );
                     })}
+                    {bucket === "day" && metric === "hours" && maxChars > 0 && b.totalCharacters > 0 && (
+                      <circle
+                        cx={x + barW / 2}
+                        cy={142 - Math.round((b.totalCharacters / maxChars) * 122)}
+                        r={activeBucket?.bucketKey === b.bucketKey ? 4 : 2.5}
+                        fill="var(--m3-tertiary)"
+                        stroke="var(--m3-surface-low)"
+                        strokeWidth={1.2}
+                      />
+                    )}
                     {(buckets.length <= 14 || idx % Math.ceil(buckets.length / 10) === 0) && (
                       <text
                         x={x + barW / 2}
-                        y={160}
+                        y={162}
                         textAnchor="middle"
-                        fontSize={9}
+                        fontSize={10}
                         fill="var(--text-muted)"
                       >
-                        {b.label.slice(-5)}
+                        {axisLabel}
                       </text>
                     )}
                   </g>
                 );
               })}
+              {charPolylinePoints && (
+                <polyline
+                  fill="none"
+                  stroke="var(--m3-tertiary)"
+                  strokeWidth={2}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  points={charPolylinePoints}
+                  pointerEvents="none"
+                />
+              )}
             </svg>
           </div>
 

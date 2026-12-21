@@ -15,12 +15,14 @@ const JLPT_N3: &str = "愛案以位因員院飲運泳英映遠横屋温化荷界
 const JLPT_N2: &str = "圧囲移因永営衛易益液演応往桜可仮価河過快解格確額刊幹慣眼基寄規技義逆久旧居許境均禁句群経潔件券険検限現減故個護効厚耕鉱構興講混査再災妻採際在財罪雑酸賛支志枝師資飼示似識質舎謝授修述術準序招承証条状常情織職制性政勢精製税責績接設舌絶銭祖素総造像増則測属率損退貸態団断築張提程適敵統銅導徳独任燃能破犯判版比肥非費備評貧布婦武復複仏編弁保墓報豊防貿暴務迷綿輸余容略留領";
 const JLPT_N1: &str = "亜哀挨曖握扱宛嵐依威為畏萎偉椅彙違維慰緯壱逸芋咽姻淫陰隠韻唄鬱畝浦詠影鋭疫悦越閲宴援炎煙猿鉛縁艶汚押奥憶臆岡苛俺卸穏佳架華菓渦嫁暇禍靴寡箇稼蚊牙瓦雅餓介戒怪拐悔魁晦械塊懐該劾崖涯垣核殻郭較隔獲嚇穫岳顎掛括喝渇葛滑褐轄且釜鎌刈甘汗缶肝冠陥勘乾患貫喚堪換敢棺款閑勧寛憾還館艦頑企伎岐奇祈軌既飢鬼亀幾棋棄毀畿輝騎宜偽欺儀戯擬犠菊吉喫詰却脚虐及丘朽臼糾嗅窮巨拒拠虚距御凶叫狂況狭挟恭脅矯響驚仰暁凝巾斤菌琴僅緊錦謹吟駆愚偶遇隅串屈掘窟繰勲薫刑茎契恵啓掲渓蛍傾携継詣慶憬稽憩鶏芸迎鯨隙撃桁傑肩倹兼剣拳軒健圏堅嫌献遣賢謙鍵繭顕懸玄弦舷股虎枯雇誇鼓錮顧互呉娯悟碁勾孔巧甲江坑抗攻更恒拘肯郊荒項絞綱酵稿衡購拷剛傲豪克酷獄駒込頃墾婚恨懇紺魂";
 
-type KanjiMetaEntry = (Option<u8>, Option<u8>);
+const GLOBAL_FREQ_TOP: &str = "日一国会人年大十二本中長出三同時政事自行社見月分議後前民生連五発間対上部東者党地合市業内相方四定今回新場金員九入選立開手米力学問代明実関決全表戦経最現調化当約首法性的要制治務成期取都和機平加受続進数記初指権支産点報済活原共得解交資予向際勝面告反判認参利組信在件側任引求所次昨論官増係感情感投示変打直両式確果容必演歳争談能位置流格疑過局放常状球職与供役構割費付由説難優夫収断石違消神番規術備宅害配警育席訪乗残想声念助労例然限追商葉伝働形景落好退頭負渡失差末守若種美命福望非観察段横深申様財港識呼達良阪候程満敗値突光路科積他処太客否師登易速存飛殺号単座破除完降責捕危給苦迎園具辞因馬愛富彼未舞亡冷適婦寄込顔類余王返妻背熱宿薬険頼覚船途許抜便留罪努精散静婚喜浮絶幸押倒等老曲払庭徒勤遅居雑招困欠更刻賛抱犯恐息遠戻願絵越欲痛笑互束似列探逃遊迷夢君閉緒折草暮酒悲晴掛到寝暗盗吸陽御歯忘雪吹娘誤洗慣礼窓昔貧怒泳祖杯疲皆鳴腹煙眠怖耳頂箱晩寒髪忙才靴恥偶偉猫幾誰";
+
+type KanjiMetaEntry = (Option<u8>, Option<u8>, Option<u16>);
 
 static KANJI_META_INDEX: OnceLock<HashMap<char, KanjiMetaEntry>> = OnceLock::new();
 
 fn build_index() -> HashMap<char, KanjiMetaEntry> {
-    let mut map: HashMap<char, KanjiMetaEntry> = HashMap::with_capacity(2500);
+    let mut map: HashMap<char, KanjiMetaEntry> = HashMap::with_capacity(2600);
     for (grade, chars) in [
         (1u8, JOYO_G1),
         (2, JOYO_G2),
@@ -31,7 +33,7 @@ fn build_index() -> HashMap<char, KanjiMetaEntry> {
         (8, JOYO_S),
     ] {
         for ch in chars.chars() {
-            map.entry(ch).or_insert((None, None)).0 = Some(grade);
+            map.entry(ch).or_insert((None, None, None)).0 = Some(grade);
         }
     }
     for (level, chars) in [
@@ -42,10 +44,32 @@ fn build_index() -> HashMap<char, KanjiMetaEntry> {
         (1, JLPT_N1),
     ] {
         for ch in chars.chars() {
-            let entry = map.entry(ch).or_insert((None, None));
+            let entry = map.entry(ch).or_insert((None, None, None));
             if entry.1.is_none() {
                 entry.1 = Some(level);
             }
+        }
+    }
+    let mut next_rank: u16 = 1;
+    for ch in GLOBAL_FREQ_TOP
+        .chars()
+        .chain(JLPT_N5.chars())
+        .chain(JLPT_N4.chars())
+        .chain(JLPT_N3.chars())
+        .chain(JLPT_N2.chars())
+        .chain(JLPT_N1.chars())
+        .chain(JOYO_G1.chars())
+        .chain(JOYO_G2.chars())
+        .chain(JOYO_G3.chars())
+        .chain(JOYO_G4.chars())
+        .chain(JOYO_G5.chars())
+        .chain(JOYO_G6.chars())
+        .chain(JOYO_S.chars())
+    {
+        let entry = map.entry(ch).or_insert((None, None, None));
+        if entry.2.is_none() {
+            entry.2 = Some(next_rank);
+            next_rank = next_rank.saturating_add(1);
         }
     }
     map
@@ -55,6 +79,13 @@ pub fn kanji_meta(ch: char) -> (Option<u8>, Option<u8>) {
     KANJI_META_INDEX
         .get_or_init(build_index)
         .get(&ch)
-        .copied()
+        .map(|(g, l, _)| (*g, *l))
         .unwrap_or((None, None))
+}
+
+pub fn kanji_global_rank(ch: char) -> Option<u16> {
+    KANJI_META_INDEX
+        .get_or_init(build_index)
+        .get(&ch)
+        .and_then(|(_, _, rank)| *rank)
 }

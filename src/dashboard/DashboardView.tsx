@@ -13,6 +13,7 @@ import type {
   WorkSummary,
 } from "../services/types";
 import { ActivityFlowChart, CATEGORY_THEME_COLORS } from "./ActivityFlowChart";
+import { ActivityMixCard, type ActivityMixBreakdown } from "./ActivityMixCard";
 import {
   CATEGORIES,
   formatDuration,
@@ -21,7 +22,7 @@ import {
   shiftIsoDate,
   todayIsoDate,
 } from "./formatters";
-import { HeatmapCard } from "./HeatmapCard";
+import { formatCalendarDateLabel, HeatmapCard } from "./HeatmapCard";
 import { RecentSessionsCard } from "./RecentSessionsCard";
 import { RhythmCards } from "./RhythmCards";
 
@@ -52,6 +53,7 @@ export function DashboardView({
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   const [live, setLive] = useState<LiveStatsSnapshot | null>(null);
   const [range, setRange] = useState<DashboardRangeResponse | null>(null);
+  const [yearCategoryRange, setYearCategoryRange] = useState<DashboardRangeResponse | null>(null);
   const [works, setWorks] = useState<WorkSummary[]>([]);
   const [primaryGoal, setPrimaryGoal] = useState<GoalWithProgress | null>(null);
 
@@ -59,6 +61,10 @@ export function DashboardView({
   const [groupBy, setGroupBy] = useState<RangeGroupBy>("category");
   const [categoryFilter, setCategoryFilter] = useState<MediaCategory | "All">("All");
   const [subcategoryFilter, setSubcategoryFilter] = useState<string>("");
+  const [heatmapYear, setHeatmapYear] = useState<number>(() =>
+    Number(todayIsoDate().slice(0, 4)) || new Date().getFullYear(),
+  );
+  const [selectedHeatmapDate, setSelectedHeatmapDate] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -80,17 +86,28 @@ export function DashboardView({
       ]);
       const endDate = snap.today.logicalDate || todayIsoDate();
       const startDate = defaultStartForBucket(endDate, bucket);
-      const rangeRes = await services.getDashboardRange({
-        startDate,
-        endDate,
-        bucket,
-        groupBy,
-        category: filter?.category ?? null,
-        subcategory: filter?.subcategory ?? null,
-      });
+      const [rangeRes, yearCatRes] = await Promise.all([
+        services.getDashboardRange({
+          startDate,
+          endDate,
+          bucket,
+          groupBy,
+          category: filter?.category ?? null,
+          subcategory: filter?.subcategory ?? null,
+        }),
+        services.getDashboardRange({
+          startDate: `${heatmapYear}-01-01`,
+          endDate: `${heatmapYear}-12-31`,
+          bucket: "day",
+          groupBy: "category",
+          category: null,
+          subcategory: null,
+        }),
+      ]);
       setSnapshot(snap);
       setLive(liveSnap);
       setRange(rangeRes);
+      setYearCategoryRange(yearCatRes);
       setWorks(libSnap.works);
       setPrimaryGoal(goalsList.find((g) => g.percentComplete < 100) ?? goalsList[0] ?? null);
     } catch (err) {
@@ -98,7 +115,7 @@ export function DashboardView({
     } finally {
       setLoading(false);
     }
-  }, [services, bucket, groupBy, categoryFilter, subcategoryFilter]);
+  }, [services, bucket, groupBy, categoryFilter, subcategoryFilter, heatmapYear]);
 
   useEffect(() => {
     void loadAll();
@@ -523,15 +540,75 @@ export function DashboardView({
           </div>
         )}
 
-        <HeatmapCard cells={snapshot?.heatmap ?? []} />
+        {(() => {
+          const mix: ActivityMixBreakdown = {
+            Reading: 0,
+            Playing: 0,
+            Watching: 0,
+            Listening: 0,
+          };
+          const yearBuckets = yearCategoryRange?.buckets ?? [];
+          if (selectedHeatmapDate) {
+            const matched = yearBuckets.find(
+              (b) => b.bucketKey === selectedHeatmapDate || b.label === selectedHeatmapDate,
+            );
+            if (matched) {
+              for (const s of matched.series) {
+                if (s.key in mix) {
+                  mix[s.key as MediaCategory] += s.immersionSeconds;
+                }
+              }
+            }
+          } else {
+            for (const b of yearBuckets) {
+              for (const s of b.series) {
+                if (s.key in mix) {
+                  mix[s.key as MediaCategory] += s.immersionSeconds;
+                }
+              }
+            }
+          }
+          const mixSubtitle = selectedHeatmapDate
+            ? formatCalendarDateLabel(selectedHeatmapDate)
+            : `${heatmapYear} Total`;
+          const maxYear = Number((today?.logicalDate ?? todayIsoDate()).slice(0, 4)) || new Date().getFullYear();
 
-        <ActivityFlowChart
-          range={range}
-          bucket={bucket}
-          groupBy={groupBy}
-          onBucketChange={setBucket}
-          onGroupByChange={setGroupBy}
-        />
+          return (
+            <>
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                <div className="lg:col-span-2">
+                  <ActivityFlowChart
+                    range={range}
+                    bucket={bucket}
+                    groupBy={groupBy}
+                    logicalToday={today?.logicalDate ?? todayIsoDate()}
+                    onBucketChange={setBucket}
+                    onGroupByChange={setGroupBy}
+                  />
+                </div>
+                <ActivityMixCard
+                  mix={mix}
+                  subtitle={mixSubtitle}
+                  selectedDate={selectedHeatmapDate}
+                  yearLabel={heatmapYear}
+                  onClearSelectedDate={() => setSelectedHeatmapDate(null)}
+                />
+              </div>
+
+              <HeatmapCard
+                cells={snapshot?.heatmap ?? []}
+                year={heatmapYear}
+                maxYear={maxYear}
+                selectedDate={selectedHeatmapDate}
+                onYearChange={(nextYear) => {
+                  setHeatmapYear(nextYear);
+                  setSelectedHeatmapDate(null);
+                }}
+                onSelectDate={setSelectedHeatmapDate}
+              />
+            </>
+          );
+        })()}
 
         <RhythmCards
           hourly={snapshot?.hourlyRhythm ?? []}

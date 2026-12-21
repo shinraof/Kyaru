@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Weekday};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -110,6 +112,59 @@ impl EasyDays {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GoalCustomMeta {
+    #[serde(default)]
+    media_type: Option<String>,
+    #[serde(default)]
+    start_date_time: Option<String>,
+    #[serde(default)]
+    end_date_time: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    override_icon: Option<String>,
+}
+
+const GOAL_CUSTOM_META_SETTING_KEY: &str = "goal_custom_meta_v1";
+
+fn load_goal_custom_meta_map(conn: &Connection) -> HashMap<String, GoalCustomMeta> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![GOAL_CUSTOM_META_SETTING_KEY],
+            |r| r.get(0),
+        )
+        .ok();
+    raw.and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_goal_custom_meta_map(
+    conn: &Connection,
+    device_id: &str,
+    map: &HashMap<String, GoalCustomMeta>,
+) -> Result<(), DbError> {
+    let json = serde_json::to_string(map).unwrap_or_else(|_| "{}".to_string());
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "INSERT INTO settings (key, value, updated_at, updated_by_device_id) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at,
+            updated_by_device_id = excluded.updated_by_device_id",
+        params![GOAL_CUSTOM_META_SETTING_KEY, json, now, device_id],
+    )?;
+    Ok(())
+}
+
+fn sanitize_opt_string(v: Option<&str>) -> Option<String> {
+    v.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoalInput {
@@ -121,6 +176,16 @@ pub struct GoalInput {
     pub end_date: Option<String>,
     #[serde(default)]
     pub easy_days: EasyDays,
+    #[serde(default)]
+    pub media_type: Option<String>,
+    #[serde(default)]
+    pub start_date_time: Option<String>,
+    #[serde(default)]
+    pub end_date_time: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub override_icon: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +198,11 @@ pub struct GoalWithProgress {
     pub start_date: String,
     pub end_date: Option<String>,
     pub easy_days: EasyDays,
+    pub media_type: Option<String>,
+    pub start_date_time: Option<String>,
+    pub end_date_time: Option<String>,
+    pub icon: Option<String>,
+    pub override_icon: Option<String>,
     pub achieved_total: f64,
     pub achieved_today: f64,
     pub remaining: f64,
@@ -289,6 +359,16 @@ pub fn create_goal(
             device_id,
         ],
     )?;
+    let meta = GoalCustomMeta {
+        media_type: sanitize_opt_string(input.media_type.as_deref()).filter(|s| s != "all"),
+        start_date_time: sanitize_opt_string(input.start_date_time.as_deref()),
+        end_date_time: sanitize_opt_string(input.end_date_time.as_deref()),
+        icon: sanitize_opt_string(input.icon.as_deref()),
+        override_icon: sanitize_opt_string(input.override_icon.as_deref()),
+    };
+    let mut meta_map = load_goal_custom_meta_map(conn);
+    meta_map.insert(uid.clone(), meta);
+    save_goal_custom_meta_map(conn, device_id, &meta_map)?;
     Ok(uid)
 }
 
@@ -326,6 +406,16 @@ pub fn update_goal(
     if changed == 0 {
         return Err(DbError::NotFound(format!("Goal '{uid}' not found")));
     }
+    let meta = GoalCustomMeta {
+        media_type: sanitize_opt_string(input.media_type.as_deref()).filter(|s| s != "all"),
+        start_date_time: sanitize_opt_string(input.start_date_time.as_deref()),
+        end_date_time: sanitize_opt_string(input.end_date_time.as_deref()),
+        icon: sanitize_opt_string(input.icon.as_deref()),
+        override_icon: sanitize_opt_string(input.override_icon.as_deref()),
+    };
+    let mut meta_map = load_goal_custom_meta_map(conn);
+    meta_map.insert(uid.trim().to_string(), meta);
+    save_goal_custom_meta_map(conn, device_id, &meta_map)?;
     Ok(())
 }
 
@@ -333,6 +423,17 @@ pub fn delete_goal(conn: &Connection, uid: &str) -> Result<(), DbError> {
     let changed = conn.execute("DELETE FROM goals WHERE uid = ?1", params![uid.trim()])?;
     if changed == 0 {
         return Err(DbError::NotFound(format!("Goal '{uid}' not found")));
+    }
+    let mut meta_map = load_goal_custom_meta_map(conn);
+    if meta_map.remove(uid.trim()).is_some() {
+        let device_id: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'device_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "local".to_string());
+        let _ = save_goal_custom_meta_map(conn, &device_id, &meta_map);
     }
     Ok(())
 }
@@ -357,6 +458,7 @@ fn logical_day_bounds_ms(date: NaiveDate, tz: chrono_tz::Tz, rollover_hour: u8) 
     (start_ms, end_ms)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query_metric_in_range(
     conn: &Connection,
     metric: GoalMetricType,
@@ -365,58 +467,120 @@ fn query_metric_in_range(
     start_ms: i64,
     end_ms: i64,
     day_only: bool,
+    media_type: Option<&str>,
 ) -> Result<f64, DbError> {
     let session_filter = if day_only || start_date == end_date {
-        "date_precision = 'day' AND anchor_date >= ?1 AND anchor_date <= ?2"
+        "s.date_precision = 'day' AND s.anchor_date >= ?1 AND s.anchor_date <= ?2"
     } else {
-        "anchor_date >= ?1 AND effective_end <= ?2"
+        "s.anchor_date >= ?1 AND s.effective_end <= ?2"
     };
+    let mt = media_type.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
     let val = match metric {
         GoalMetricType::ImmersionHours => {
-            let sql = format!(
-                "SELECT COALESCE(SUM(active_reading_seconds + lookup_seconds), 0.0)
-                 FROM sessions WHERE {session_filter}"
-            );
-            let secs: f64 = conn.query_row(&sql, params![start_date, end_date], |r| r.get(0))?;
+            let secs: f64 = if let Some(m) = mt {
+                let sql = format!(
+                    "SELECT COALESCE(SUM(s.active_reading_seconds + s.lookup_seconds), 0.0)
+                     FROM sessions s
+                     JOIN works w ON w.id = s.work_id
+                     WHERE {session_filter}
+                       AND (LOWER(w.category) = LOWER(?3) OR LOWER(w.subcategory) = LOWER(?3))"
+                );
+                conn.query_row(&sql, params![start_date, end_date, m], |r| r.get(0))?
+            } else {
+                let sql = format!(
+                    "SELECT COALESCE(SUM(s.active_reading_seconds + s.lookup_seconds), 0.0)
+                     FROM sessions s WHERE {session_filter}"
+                );
+                conn.query_row(&sql, params![start_date, end_date], |r| r.get(0))?
+            };
             secs / 3600.0
         }
         GoalMetricType::Characters => {
-            let sql = format!(
-                "SELECT COALESCE(SUM(characters_read), 0)
-                 FROM sessions WHERE {session_filter}"
-            );
-            let chars: i64 = conn.query_row(&sql, params![start_date, end_date], |r| r.get(0))?;
+            let chars: i64 = if let Some(m) = mt {
+                let sql = format!(
+                    "SELECT COALESCE(SUM(s.characters_read), 0)
+                     FROM sessions s
+                     JOIN works w ON w.id = s.work_id
+                     WHERE {session_filter}
+                       AND (LOWER(w.category) = LOWER(?3) OR LOWER(w.subcategory) = LOWER(?3))"
+                );
+                conn.query_row(&sql, params![start_date, end_date, m], |r| r.get(0))?
+            } else {
+                let sql = format!(
+                    "SELECT COALESCE(SUM(s.characters_read), 0)
+                     FROM sessions s WHERE {session_filter}"
+                );
+                conn.query_row(&sql, params![start_date, end_date], |r| r.get(0))?
+            };
             chars as f64
         }
         GoalMetricType::CardsMined => {
-            let sql = format!(
-                "SELECT COALESCE(SUM(cards_mined), 0)
-                 FROM sessions WHERE {session_filter}"
-            );
-            let cards: i64 = conn.query_row(&sql, params![start_date, end_date], |r| r.get(0))?;
+            let cards: i64 = if let Some(m) = mt {
+                let sql = format!(
+                    "SELECT COALESCE(SUM(s.cards_mined), 0)
+                     FROM sessions s
+                     JOIN works w ON w.id = s.work_id
+                     WHERE {session_filter}
+                       AND (LOWER(w.category) = LOWER(?3) OR LOWER(w.subcategory) = LOWER(?3))"
+                );
+                conn.query_row(&sql, params![start_date, end_date, m], |r| r.get(0))?
+            } else {
+                let sql = format!(
+                    "SELECT COALESCE(SUM(s.cards_mined), 0)
+                     FROM sessions s WHERE {session_filter}"
+                );
+                conn.query_row(&sql, params![start_date, end_date], |r| r.get(0))?
+            };
             cards as f64
         }
         GoalMetricType::WorksCompleted => {
-            let cnt: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM works w
-                 WHERE w.tracking_status = 'Completed'
-                   AND COALESCE(
-                     (SELECT CASE WHEN MAX(m.date) >= ?1 AND MAX(m.date) <= ?2 THEN 1 ELSE 0 END
-                      FROM milestones m WHERE m.work_id = w.id AND m.unit_uid IS NULL AND m.date IS NOT NULL),
-                     CASE WHEN w.updated_at >= ?3 AND w.updated_at <= ?4 THEN 1 ELSE 0 END
-                   ) = 1",
-                params![start_date, end_date, start_ms, end_ms],
-                |r| r.get(0),
-            )?;
+            let cnt: i64 = if let Some(m) = mt {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM works w
+                     WHERE w.tracking_status = 'Completed'
+                       AND (LOWER(w.category) = LOWER(?5) OR LOWER(w.subcategory) = LOWER(?5))
+                       AND COALESCE(
+                         (SELECT CASE WHEN MAX(m.date) >= ?1 AND MAX(m.date) <= ?2 THEN 1 ELSE 0 END
+                          FROM milestones m WHERE m.work_id = w.id AND m.unit_uid IS NULL AND m.date IS NOT NULL),
+                         CASE WHEN w.updated_at >= ?3 AND w.updated_at <= ?4 THEN 1 ELSE 0 END
+                       ) = 1",
+                    params![start_date, end_date, start_ms, end_ms, m],
+                    |r| r.get(0),
+                )?
+            } else {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM works w
+                     WHERE w.tracking_status = 'Completed'
+                       AND COALESCE(
+                         (SELECT CASE WHEN MAX(m.date) >= ?1 AND MAX(m.date) <= ?2 THEN 1 ELSE 0 END
+                          FROM milestones m WHERE m.work_id = w.id AND m.unit_uid IS NULL AND m.date IS NOT NULL),
+                         CASE WHEN w.updated_at >= ?3 AND w.updated_at <= ?4 THEN 1 ELSE 0 END
+                       ) = 1",
+                    params![start_date, end_date, start_ms, end_ms],
+                    |r| r.get(0),
+                )?
+            };
             cnt as f64
         }
         GoalMetricType::UnitsCompleted => {
-            let cnt: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM units
-                 WHERE tracking_status = 'Completed' AND updated_at >= ?1 AND updated_at <= ?2",
-                params![start_ms, end_ms],
-                |r| r.get(0),
-            )?;
+            let cnt: i64 = if let Some(m) = mt {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM units u
+                     JOIN works w ON w.id = u.work_id
+                     WHERE u.tracking_status = 'Completed'
+                       AND u.updated_at >= ?1 AND u.updated_at <= ?2
+                       AND (LOWER(w.category) = LOWER(?3) OR LOWER(w.subcategory) = LOWER(?3))",
+                    params![start_ms, end_ms, m],
+                    |r| r.get(0),
+                )?
+            } else {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM units
+                     WHERE tracking_status = 'Completed' AND updated_at >= ?1 AND updated_at <= ?2",
+                    params![start_ms, end_ms],
+                    |r| r.get(0),
+                )?
+            };
             cnt as f64
         }
         GoalMetricType::Custom => 0.0,
@@ -437,6 +601,7 @@ pub fn list_goals_with_progress(
     let pace_start_str = pace_start_d.format("%Y-%m-%d").to_string();
     let (today_start_ms, today_end_ms) = logical_day_bounds_ms(today, tz, cfg.day_rollover_hour);
     let (pace_start_ms, _) = logical_day_bounds_ms(pace_start_d, tz, cfg.day_rollover_hour);
+    let custom_meta_map = load_goal_custom_meta_map(conn);
 
     let mut stmt = conn.prepare(
         "SELECT uid, name, metric_type, target_value, start_date, end_date, easy_days_json, updated_at
@@ -461,6 +626,7 @@ pub fn list_goals_with_progress(
         let (uid, name, metric_str, target_value, start_date, end_date, easy_json, updated_at) = r?;
         let metric_type = GoalMetricType::from_db(&metric_str).unwrap_or(GoalMetricType::Custom);
         let easy_days: EasyDays = serde_json::from_str(&easy_json).unwrap_or_default();
+        let meta = custom_meta_map.get(&uid).cloned().unwrap_or_default();
         let start_d = NaiveDate::parse_from_str(&start_date, "%Y-%m-%d").unwrap_or(today);
         let end_d = end_date
             .as_deref()
@@ -483,6 +649,7 @@ pub fn list_goals_with_progress(
                 start_ms,
                 capped_end_ms,
                 false,
+                meta.media_type.as_deref(),
             )?
         };
         let achieved_today = query_metric_in_range(
@@ -493,6 +660,7 @@ pub fn list_goals_with_progress(
             today_start_ms,
             today_end_ms.min(now_ms),
             true,
+            meta.media_type.as_deref(),
         )?;
         let pace_total_30d = query_metric_in_range(
             conn,
@@ -502,6 +670,7 @@ pub fn list_goals_with_progress(
             pace_start_ms,
             now_ms,
             true,
+            meta.media_type.as_deref(),
         )?;
         let pace_30d_per_day = pace_total_30d / 30.0;
 
@@ -523,6 +692,11 @@ pub fn list_goals_with_progress(
             start_date,
             end_date,
             easy_days,
+            media_type: meta.media_type,
+            start_date_time: meta.start_date_time,
+            end_date_time: meta.end_date_time,
+            icon: meta.icon,
+            override_icon: meta.override_icon,
             achieved_total,
             achieved_today,
             remaining: proj.remaining,
@@ -618,6 +792,11 @@ mod tests {
                         start_date: "2026-12-01".into(),
                         end_date: Some("2026-12-31".into()),
                         easy_days: EasyDays::default(),
+                        media_type: None,
+                        start_date_time: None,
+                        end_date_time: None,
+                        icon: None,
+                        override_icon: None,
                     },
                 )?;
                 let now_ms = chrono::Utc

@@ -1451,28 +1451,28 @@ export function createMockServices(): AppServices {
   };
 
   const kanjiSeed: KanjiGridCell[] = [
-    { character: "本", frequency: 142, zipfIntensity: 0.96, ankiMaturity: "mature", linkedWordsCount: 14, jlptLevel: 5, joyoGrade: 1 },
-    { character: "語", frequency: 118, zipfIntensity: 0.92, ankiMaturity: "mature", linkedWordsCount: 11, jlptLevel: 5, joyoGrade: 2 },
-    { character: "魔", frequency: 95, zipfIntensity: 0.87, ankiMaturity: "mature", linkedWordsCount: 9, jlptLevel: 2, joyoGrade: 8 },
-    { character: "法", frequency: 88, zipfIntensity: 0.85, ankiMaturity: "mature", linkedWordsCount: 10, jlptLevel: 3, joyoGrade: 4 },
-    { character: "読", frequency: 84, zipfIntensity: 0.83, ankiMaturity: "mature", linkedWordsCount: 8, jlptLevel: 5, joyoGrade: 2 },
-    { character: "時", frequency: 79, zipfIntensity: 0.81, ankiMaturity: "mature", linkedWordsCount: 12, jlptLevel: 5, joyoGrade: 2 },
-    { character: "界", frequency: 71, zipfIntensity: 0.78, ankiMaturity: "mature", linkedWordsCount: 7, jlptLevel: 4, joyoGrade: 3 },
-    { character: "言", frequency: 68, zipfIntensity: 0.76, ankiMaturity: "mature", linkedWordsCount: 13, jlptLevel: 5, joyoGrade: 2 },
-    { character: "思", frequency: 63, zipfIntensity: 0.74, ankiMaturity: "learning", linkedWordsCount: 9, jlptLevel: 4, joyoGrade: 2 },
-    { character: "見", frequency: 60, zipfIntensity: 0.72, ankiMaturity: "mature", linkedWordsCount: 15, jlptLevel: 5, joyoGrade: 1 },
-    { character: "書", frequency: 54, zipfIntensity: 0.69, ankiMaturity: "mature", linkedWordsCount: 10, jlptLevel: 5, joyoGrade: 2 },
-    { character: "知", frequency: 49, zipfIntensity: 0.66, ankiMaturity: "learning", linkedWordsCount: 8, jlptLevel: 4, joyoGrade: 2 },
-    { character: "想", frequency: 44, zipfIntensity: 0.63, ankiMaturity: "learning", linkedWordsCount: 6, jlptLevel: 3, joyoGrade: 3 },
-    { character: "旅", frequency: 41, zipfIntensity: 0.61, ankiMaturity: "mature", linkedWordsCount: 5, jlptLevel: 4, joyoGrade: 3 },
-    { character: "命", frequency: 37, zipfIntensity: 0.58, ankiMaturity: "learning", linkedWordsCount: 7, jlptLevel: 3, joyoGrade: 3 },
-    { character: "貴", frequency: 34, zipfIntensity: 0.55, ankiMaturity: "learning", linkedWordsCount: 4, jlptLevel: 2, joyoGrade: 6 },
-    { character: "族", frequency: 32, zipfIntensity: 0.53, ankiMaturity: "mature", linkedWordsCount: 5, jlptLevel: 4, joyoGrade: 3 },
-    { character: "兵", frequency: 28, zipfIntensity: 0.49, ankiMaturity: "none", linkedWordsCount: 4, jlptLevel: 2, joyoGrade: 4 },
-    { character: "士", frequency: 26, zipfIntensity: 0.47, ankiMaturity: "none", linkedWordsCount: 5, jlptLevel: 2, joyoGrade: 4 },
-    { character: "紙", frequency: 23, zipfIntensity: 0.44, ankiMaturity: "mature", linkedWordsCount: 4, jlptLevel: 4, joyoGrade: 2 },
-    { character: "羊", frequency: 19, zipfIntensity: 0.40, ankiMaturity: "none", linkedWordsCount: 2, jlptLevel: 2, joyoGrade: 3 },
-    { character: "皮", frequency: 17, zipfIntensity: 0.37, ankiMaturity: "learning", linkedWordsCount: 3, jlptLevel: 3, joyoGrade: 3 },
+    { character: "本", frequency: 142, zipfIntensity: 0.96, ankiMaturity: "mature", linkedWordsCount: 14, jlptLevel: 5, joyoGrade: 1, globalRank: 10 },
+    { character: "語", frequency: 118, zipfIntensity: 0.92, ankiMaturity: "mature", linkedWordsCount: 11, jlptLevel: 5, joyoGrade: 2, globalRank: 301 },
+    { character: "魔", frequency: 95, zipfIntensity: 0.87, ankiMaturity: "mature", linkedWordsCount: 9, jlptLevel: 2, joyoGrade: 8, globalRank: 1420 },
+    { character: "法", frequency: 88, zipfIntensity: 0.85, ankiMaturity: "mature", linkedWordsCount: 10, jlptLevel: 3, joyoGrade: 4, globalRank: 83 },
+    { character: "読", frequency: 84, zipfIntensity: 0.83, ankiMaturity: "mature", linkedWordsCount: 8, jlptLevel: 5, joyoGrade: 2, globalRank: 618 },
+    { character: "時", frequency: 79, zipfIntensity: 0.81, ankiMaturity: "mature", linkedWordsCount: 12, jlptLevel: 5, joyoGrade: 2, globalRank: 16 },
+    { character: "界", frequency: 71, zipfIntensity: 0.78, ankiMaturity: "mature", linkedWordsCount: 7, jlptLevel: 4, joyoGrade: 3, globalRank: 158 },
+    { character: "言", frequency: 68, zipfIntensity: 0.76, ankiMaturity: "mature", linkedWordsCount: 13, jlptLevel: 5, joyoGrade: 2, globalRank: 83 },
+    { character: "思", frequency: 63, zipfIntensity: 0.74, ankiMaturity: "learning", linkedWordsCount: 9, jlptLevel: 4, joyoGrade: 2, globalRank: 132 },
+    { character: "見", frequency: 60, zipfIntensity: 0.72, ankiMaturity: "mature", linkedWordsCount: 15, jlptLevel: 5, joyoGrade: 1, globalRank: 22 },
+    { character: "書", frequency: 54, zipfIntensity: 0.69, ankiMaturity: "mature", linkedWordsCount: 10, jlptLevel: 5, joyoGrade: 2, globalRank: 168 },
+    { character: "知", frequency: 49, zipfIntensity: 0.66, ankiMaturity: "learning", linkedWordsCount: 8, jlptLevel: 4, joyoGrade: 2, globalRank: 205 },
+    { character: "想", frequency: 44, zipfIntensity: 0.63, ankiMaturity: "learning", linkedWordsCount: 6, jlptLevel: 3, joyoGrade: 3, globalRank: 277 },
+    { character: "旅", frequency: 41, zipfIntensity: 0.61, ankiMaturity: "mature", linkedWordsCount: 5, jlptLevel: 4, joyoGrade: 3, globalRank: 544 },
+    { character: "命", frequency: 37, zipfIntensity: 0.58, ankiMaturity: "learning", linkedWordsCount: 7, jlptLevel: 3, joyoGrade: 3, globalRank: 244 },
+    { character: "貴", frequency: 34, zipfIntensity: 0.55, ankiMaturity: "learning", linkedWordsCount: 4, jlptLevel: 2, joyoGrade: 6, globalRank: 912 },
+    { character: "族", frequency: 32, zipfIntensity: 0.53, ankiMaturity: "mature", linkedWordsCount: 5, jlptLevel: 4, joyoGrade: 3, globalRank: 465 },
+    { character: "兵", frequency: 28, zipfIntensity: 0.49, ankiMaturity: "none", linkedWordsCount: 4, jlptLevel: 2, joyoGrade: 4, globalRank: 780 },
+    { character: "士", frequency: 26, zipfIntensity: 0.47, ankiMaturity: "none", linkedWordsCount: 5, jlptLevel: 2, joyoGrade: 4, globalRank: 526 },
+    { character: "紙", frequency: 23, zipfIntensity: 0.44, ankiMaturity: "mature", linkedWordsCount: 4, jlptLevel: 4, joyoGrade: 2, globalRank: 560 },
+    { character: "羊", frequency: 19, zipfIntensity: 0.40, ankiMaturity: "none", linkedWordsCount: 2, jlptLevel: 2, joyoGrade: 3, globalRank: 1640 },
+    { character: "皮", frequency: 17, zipfIntensity: 0.37, ankiMaturity: "learning", linkedWordsCount: 3, jlptLevel: 3, joyoGrade: 3, globalRank: 1205 },
     { character: "契", frequency: 14, zipfIntensity: 0.33, ankiMaturity: "none", linkedWordsCount: 2, jlptLevel: 1, joyoGrade: 8 },
     { character: "約", frequency: 13, zipfIntensity: 0.31, ankiMaturity: "mature", linkedWordsCount: 4, jlptLevel: 3, joyoGrade: 4 },
     { character: "呪", frequency: 11, zipfIntensity: 0.28, ankiMaturity: "none", linkedWordsCount: 2, jlptLevel: 1, joyoGrade: 8 },
@@ -2689,8 +2689,10 @@ export function createMockServices(): AppServices {
 
       const sortedKanji = [...kanjiSeed].sort((a, b) => {
         switch (kanjiSort) {
+          case "global_frequency":
+            return (a.globalRank ?? 99999) - (b.globalRank ?? 99999) || b.frequency - a.frequency;
           case "jlpt":
-            return (b.jlptLevel ?? 0) - (a.jlptLevel ?? 0) || b.frequency - a.frequency;
+            return (b.jlptLevel ?? 0) - (a.jlptLevel ?? 0) || (a.globalRank ?? 99999) - (b.globalRank ?? 99999) || b.frequency - a.frequency;
           case "joyo":
             return (a.joyoGrade ?? 99) - (b.joyoGrade ?? 99) || b.frequency - a.frequency;
           case "anki_maturity": {
@@ -2885,6 +2887,7 @@ export function createMockServices(): AppServices {
         totalFrequency: cell?.frequency ?? 12,
         jlptLevel: cell?.jlptLevel ?? 3,
         joyoGrade: cell?.joyoGrade ?? 4,
+        globalRank: cell?.globalRank ?? null,
         words: [
           {
             headword: `${character}語`,

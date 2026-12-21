@@ -56,6 +56,7 @@ pub struct KanjiGridCell {
     pub linked_words_count: i64,
     pub jlpt_level: Option<u8>,
     pub joyo_grade: Option<u8>,
+    pub global_rank: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -178,6 +179,7 @@ pub struct KanjiDetailResponse {
     pub total_frequency: i64,
     pub jlpt_level: Option<u8>,
     pub joyo_grade: Option<u8>,
+    pub global_rank: Option<u16>,
     pub words: Vec<KanjiWordMatch>,
     pub samples: Vec<SourceSentenceSample>,
 }
@@ -661,6 +663,7 @@ fn query_kanji_grid(
                 0.0
             };
             let (joyo_grade, jlpt_level) = super::kanji_meta::kanji_meta(ch);
+            let global_rank = super::kanji_meta::kanji_global_rank(ch);
             KanjiGridCell {
                 character,
                 frequency,
@@ -669,17 +672,30 @@ fn query_kanji_grid(
                 linked_words_count,
                 jlpt_level,
                 joyo_grade,
+                global_rank,
             }
         })
         .collect();
 
     match sort_preset {
+        "global_frequency" => cells.sort_by(|a, b| {
+            let ga = a.global_rank.unwrap_or(u16::MAX);
+            let gb = b.global_rank.unwrap_or(u16::MAX);
+            ga.cmp(&gb)
+                .then_with(|| b.frequency.cmp(&a.frequency))
+                .then_with(|| a.character.cmp(&b.character))
+        }),
         "codepoint" => cells.sort_by(|a, b| a.character.cmp(&b.character)),
         "jlpt" => cells.sort_by(|a, b| {
             // N5 -> N4 -> N3 -> N2 -> N1 -> unranked
             let ra = a.jlpt_level.map(|n| 6 - n).unwrap_or(99);
             let rb = b.jlpt_level.map(|n| 6 - n).unwrap_or(99);
             ra.cmp(&rb)
+                .then_with(|| {
+                    a.global_rank
+                        .unwrap_or(u16::MAX)
+                        .cmp(&b.global_rank.unwrap_or(u16::MAX))
+                })
                 .then_with(|| b.frequency.cmp(&a.frequency))
                 .then_with(|| a.character.cmp(&b.character))
         }),
@@ -1385,6 +1401,7 @@ pub fn get_kanji_detail(
         total_frequency,
         jlpt_level,
         joyo_grade,
+        global_rank: super::kanji_meta::kanji_global_rank(ch_char),
         words,
         samples,
     })

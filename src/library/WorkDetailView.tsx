@@ -23,9 +23,10 @@ import {
   Gauge,
   GitBranch,
   ImagePlus,
+  Link2,
   MoreHorizontal,
   Plus,
-  RefreshCw,
+  Search,
   Trash2,
 } from "lucide-react";
 import { CATEGORY_THEME_COLORS } from "../dashboard/ActivityFlowChart";
@@ -170,7 +171,10 @@ export function WorkDetailView({
   const [importModalSource, setImportModalSource] = useState<{
     open: boolean;
     source: { provider: ProviderId; url: string } | null;
+    mode?: "jiten" | "url";
   }>({ open: false, source: null });
+  const [metaClearConfirm, setMetaClearConfirm] = useState(false);
+  const [clearingMeta, setClearingMeta] = useState(false);
 
   const unitsScrollRef = useRef<HTMLDivElement>(null);
 
@@ -606,27 +610,6 @@ export function WorkDetailView({
             </button>
 
             <div className="inline-flex h-10 items-center rounded-full bg-[var(--m3-surface-high)] p-0.5 text-xs">
-              {refreshSource && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setImportModalSource({
-                        open: true,
-                        source: {
-                          provider: refreshSource.provider.id,
-                          url: refreshSource.url,
-                        },
-                      })
-                    }
-                    className="inline-flex h-9 items-center gap-1.5 rounded-full px-3 font-medium text-[var(--m3-primary)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    <span>Refresh ({refreshSource.provider.label})</span>
-                  </button>
-                  <span className="h-4 w-px bg-[var(--m3-outline-variant)]/50" />
-                </>
-              )}
               <button
                 type="button"
                 onClick={() => onEditWork(detail)}
@@ -942,6 +925,139 @@ export function WorkDetailView({
             </div>
           )}
 
+          {(() => {
+            const hasImportedExtra = Object.keys(work.extraData).some(
+              (k) => k !== "gsm_sync",
+            );
+            const hasMetadata = Boolean(
+              work.description.trim() || tags.length > 0 || hasImportedExtra,
+            );
+            const handleConfirmClearMetadata = async () => {
+              setClearingMeta(true);
+              setError(null);
+              try {
+                const preservedExtra: Record<string, string> = {};
+                if (work.extraData.gsm_sync !== undefined) {
+                  preservedExtra.gsm_sync = work.extraData.gsm_sync;
+                }
+                const updated = await services.updateWork({
+                  uid: work.uid,
+                  title: work.title,
+                  variant: work.variant,
+                  category: work.category,
+                  subcategory: work.subcategory,
+                  status: work.status,
+                  trackingStatus: work.trackingStatus,
+                  language: work.language,
+                  description: "",
+                  coverBlobSha256: work.coverBlobSha256,
+                  characterCountTarget: work.characterCountTarget,
+                  unitCountTarget: work.unitCountTarget,
+                  extraData: preservedExtra,
+                  tagUids: [],
+                });
+                setDetail(updated);
+                onDetailChange(updated);
+                setMetaClearConfirm(false);
+              } catch (err) {
+                setError(err instanceof Error ? err.message : String(err));
+              } finally {
+                setClearingMeta(false);
+              }
+            };
+
+            return (
+              <div className="mt-4 border-t border-[var(--m3-outline-variant)]/40 pt-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="font-semibold uppercase tracking-wider text-[var(--m3-on-surface-variant)]">
+                      Metadata
+                    </span>
+                    <span className="rounded-full bg-[var(--m3-surface-high)] px-2.5 py-0.5 font-medium text-[var(--m3-on-surface-variant)]">
+                      {refreshSource
+                        ? `Source: ${refreshSource.provider.label}`
+                        : "Unlinked"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMetaClearConfirm(false);
+                        setImportModalSource({
+                          open: true,
+                          source: null,
+                          mode: "jiten",
+                        });
+                      }}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 text-xs font-semibold text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+                    >
+                      <Search className="h-3.5 w-3.5" />
+                      <span>Search Jiten</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMetaClearConfirm(false);
+                        setImportModalSource({
+                          open: true,
+                          source: refreshSource
+                            ? {
+                                provider: refreshSource.provider.id,
+                                url: refreshSource.url,
+                              }
+                            : null,
+                          mode: "url",
+                        });
+                      }}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 text-xs font-semibold text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+                    >
+                      <Link2 className="h-3.5 w-3.5" />
+                      <span>Fetch from URL</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!hasMetadata || clearingMeta}
+                      onClick={() => setMetaClearConfirm(true)}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-3.5 text-xs font-semibold text-[var(--danger)] hover:bg-[var(--danger)]/20 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Clear Metadata</span>
+                    </button>
+                  </div>
+                </div>
+
+                {metaClearConfirm && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--danger)]/50 bg-[var(--m3-surface)] px-4 py-3 text-xs">
+                    <span className="text-[var(--m3-on-surface-variant)]">
+                      Clear description, tags, and imported metadata for{" "}
+                      <strong className="text-[var(--m3-on-surface)]">{work.title}</strong>?
+                      Your sessions and immersion stats stay intact.
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={clearingMeta}
+                        onClick={() => setMetaClearConfirm(false)}
+                        className="rounded-full bg-[var(--m3-surface-high)] px-3.5 py-1.5 font-semibold text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={clearingMeta}
+                        onClick={() => void handleConfirmClearMetadata()}
+                        className="rounded-full bg-[var(--danger)] px-3.5 py-1.5 font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                      >
+                        {clearingMeta ? "Clearing..." : "Confirm Clear"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {telemetry && (
             <div className="mt-5 grid grid-cols-2 gap-3 text-xs lg:grid-cols-4">
               <div className="m3-card-20 space-y-1 p-4">
@@ -1003,7 +1119,7 @@ export function WorkDetailView({
                   )}
                 </div>
                 <div className="text-[11px] text-[var(--m3-on-surface-variant)]">
-                  {manualSpeed !== null ? "Manual override active" : "Adaptive 2.5× cap"}
+                  {manualSpeed !== null ? "Manual override active" : "Active reading pace (pauses excluded)"}
                 </div>
               </div>
               <div className="m3-card-20 space-y-1 p-4">
@@ -1379,6 +1495,7 @@ export function WorkDetailView({
           services={services}
           existingDetail={detail}
           initialSource={importModalSource.source}
+          initialMode={importModalSource.mode}
           onApplied={(updated) => {
             setDetail(updated);
             onDetailChange(updated);

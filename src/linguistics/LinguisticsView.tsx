@@ -63,7 +63,7 @@ export function LinguisticsView({
   );
   const [workUid, setWorkUid] = useState<string>("");
   const [minLookups, setMinLookups] = useState<number>(1);
-  const [kanjiSort, setKanjiSort] = useState<KanjiSortPreset>("frequency");
+  const [kanjiSort, setKanjiSort] = useState<KanjiSortPreset>("global_frequency");
   const [bucketChars, setBucketChars] = useState<10000 | 25000 | 50000 | 100000>(10000);
   const [familiarityMinOccurrences, setFamiliarityMinOccurrences] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
@@ -343,7 +343,9 @@ export function LinguisticsView({
               />
             )}
 
-            {(effectiveSubTab === "all" || effectiveSubTab === "kanji") && (
+            {(effectiveSubTab === "all" ||
+              effectiveSubTab === "vocab" ||
+              effectiveSubTab === "kanji") && (
               <KanjiGridPanel
                 services={services}
                 workUid={workUid || null}
@@ -355,7 +357,9 @@ export function LinguisticsView({
               />
             )}
 
-            {(effectiveSubTab === "all" || effectiveSubTab === "novelty") && (
+            {(effectiveSubTab === "all" ||
+              effectiveSubTab === "vocab" ||
+              effectiveSubTab === "novelty") && (
               <NoveltyDensityPanel
                 noveltyCurve={snapshot.noveltyCurve}
                 lookupDensity={snapshot.lookupDensity}

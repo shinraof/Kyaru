@@ -125,7 +125,7 @@ export function GoalsView({
             className="m3-fab inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold cursor-pointer"
           >
             <Plus className="h-4 w-4" />
-            New Goal
+            Add Custom Goal
           </button>
         </div>
 
@@ -142,13 +142,20 @@ export function GoalsView({
               No goals configured yet
             </p>
             <p className="mt-1 max-w-sm text-xs text-[var(--text-muted)]">
-              Create an immersion hours, character count, or card mining goal with Easy Days weights to track daily targets.
+              Create an immersion hours, character count, or card mining goal with custom media filters and Easy Days weights.
             </p>
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             {goals.map((g) => {
               const pct = Math.min(100, Math.max(0, g.percentComplete));
+              const badgeIcon = g.overrideIcon?.trim() || g.icon?.trim() || "🎯";
+              const startLabel = g.startDateTime
+                ? g.startDateTime.replace("T", " ")
+                : g.startDate;
+              const endLabel = g.endDateTime
+                ? g.endDateTime.replace("T", " ")
+                : (g.endDate ?? "Open-ended");
               return (
                 <article
                   key={g.uid}
@@ -156,15 +163,30 @@ export function GoalsView({
                 >
                   <div>
                     <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <span className="inline-block rounded-full bg-[var(--m3-primary-container)] px-3 py-0.5 text-[11px] font-medium text-[var(--m3-on-primary-container)]">
-                          {metricLabel(g.metricType)}
+                      <div className="flex items-start gap-3">
+                        <span
+                          aria-hidden="true"
+                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[var(--m3-surface-high)] text-lg"
+                        >
+                          {badgeIcon}
                         </span>
-                        <h2 className="mt-2.5 text-lg font-semibold text-[var(--m3-on-surface)]">
-                          {g.name}
-                        </h2>
-                        <div className="mt-0.5 text-xs text-[var(--m3-on-surface-variant)]">
-                          {g.startDate} → {g.endDate ?? "Open-ended"}
+                        <div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="inline-block rounded-full bg-[var(--m3-primary-container)] px-3 py-0.5 text-[11px] font-medium text-[var(--m3-on-primary-container)]">
+                              {metricLabel(g.metricType)}
+                            </span>
+                            {g.mediaType && (
+                              <span className="inline-block rounded-full border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-high)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--m3-on-surface-variant)]">
+                                {g.mediaType}
+                              </span>
+                            )}
+                          </div>
+                          <h2 className="mt-2 text-lg font-semibold text-[var(--m3-on-surface)]">
+                            {g.name}
+                          </h2>
+                          <div className="mt-0.5 text-xs text-[var(--m3-on-surface-variant)]">
+                            {startLabel} → {endLabel}
+                          </div>
                         </div>
                       </div>
 
