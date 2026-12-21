@@ -336,6 +336,7 @@ export function LinguisticsView({
               effectiveSubTab === "vocab" ||
               effectiveSubTab === "leeches") && (
               <MiningCandidatesPanel
+                services={services}
                 candidates={snapshot.miningCandidates}
                 minLookups={minLookups}
                 onMinLookupsChange={setMinLookups}

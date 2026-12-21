@@ -359,6 +359,31 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.importMokuroCatalogVolume(input);
       }),
+    getDictionaryConfig: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getDictionaryConfig();
+      }),
+    updateDictionaryConfig: (config) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.updateDictionaryConfig(config);
+      }),
+    testDictionaryConnection: (endpoint) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.testDictionaryConnection(endpoint);
+      }),
+    lookupDictionaryTerms: (req) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.lookupDictionaryTerms(req);
+      }),
+    mineDictionaryEntry: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.mineDictionaryEntry(input);
+      }),
   };
 }
 

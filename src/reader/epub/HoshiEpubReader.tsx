@@ -8,6 +8,11 @@ import {
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
 } from "react";
+import { DictionaryPopup } from "../../dictionary/DictionaryPopup";
+import {
+  extractTextAtPoint,
+  matchesDictionaryHoverTrigger,
+} from "../../dictionary/triggerScan";
 import {
   ArrowLeft,
   BarChart3,
@@ -31,6 +36,7 @@ import { KYARU_THEMES } from "../../theme/colorEngine";
 import { useTheme } from "../../theme/ThemeContext";
 import type {
   AppServices,
+  DictionaryConfig,
   EpubBookManifest,
   EpubChapterContent,
   HoshiEpubProgress,
@@ -254,6 +260,11 @@ export function HoshiEpubReader({
   const hiddenSinceRef = useRef<number | null>(null);
 
   // Selection & Lookup Popup state
+  const [dictConfig, setDictConfig] = useState<DictionaryConfig | null>(null);
+  const lastHoverScanRef = useRef<{ key: string; at: number }>({
+    key: "",
+    at: 0,
+  });
   const [selectionState, setSelectionState] = useState<{
     ctx: SelectionContextResult;
     x: number;
@@ -271,6 +282,19 @@ export function HoshiEpubReader({
     y: number;
   } | null>(null);
   const [copiedLookup, setCopiedLookup] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void services
+      .getDictionaryConfig()
+      .then((cfg) => {
+        if (active) setDictConfig(cfg);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [services]);
 
   const padX = useMemo(
     () =>
@@ -1121,6 +1145,55 @@ export function HoshiEpubReader({
     setSelectionState({ ctx, x, y });
   }, []);
 
+  const handleViewportMouseMove = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>) => {
+      const enabled = dictConfig ? dictConfig.enabled : true;
+      if (!enabled) return;
+      const triggerMode = dictConfig?.triggerMode ?? "shift_hover";
+      if (!matchesDictionaryHoverTrigger(triggerMode, e)) return;
+      const container = contentRef.current;
+      if (!container) return;
+      const now = Date.now();
+      if (now - lastHoverScanRef.current.at < 140) return;
+
+      const scanLength = dictConfig?.scanLength ?? 16;
+      const scanned = extractTextAtPoint(
+        e.clientX,
+        e.clientY,
+        scanLength,
+        container,
+      );
+      if (!scanned) return;
+      if (lastHoverScanRef.current.key === scanned.text) return;
+      lastHoverScanRef.current = { key: scanned.text, at: now };
+
+      const wasOpen = lookupBanner !== null;
+      setLookupBanner({
+        word: scanned.text,
+        furigana: null,
+        sentence: scanned.sentence,
+        sentenceStartOffset: 0,
+      });
+      if (!wasOpen) {
+        void services
+          .ingestBreakEvent({ kind: "lookup_open", workUid })
+          .catch(() => {});
+      }
+      void services
+        .ingestLookupEvent({
+          headword: scanned.text,
+          surface: scanned.text,
+          contextSentence: scanned.sentence,
+          workUid,
+          unitUid: unit.uid,
+          category: workCategory,
+        })
+        .then(onLiveStats)
+        .catch(() => {});
+    },
+    [dictConfig, lookupBanner, onLiveStats, services, unit.uid, workCategory, workUid],
+  );
+
   const handleContentClick = useCallback(
     (e: ReactMouseEvent<HTMLDivElement>) => {
       const target = e.target as HTMLElement | null;
@@ -1628,6 +1701,7 @@ export function HoshiEpubReader({
       <div
         ref={viewportRef}
         onMouseUp={handleViewportMouseUp}
+        onMouseMove={handleViewportMouseMove}
         onKeyUp={handleViewportMouseUp}
         className="relative min-h-0 flex-1 overflow-hidden select-text"
       >
@@ -1871,6 +1945,21 @@ export function HoshiEpubReader({
               <p className="rounded-xl bg-[var(--m3-surface)] p-2.5 text-xs leading-relaxed text-[var(--m3-on-surface-variant)]">
                 {lookupBanner.sentence}
               </p>
+              {dictConfig?.enabled !== false && (
+                <DictionaryPopup
+                  services={services}
+                  inline
+                  recordTelemetry={false}
+                  context={{
+                    query: lookupBanner.word,
+                    sentence: lookupBanner.sentence,
+                    workUid,
+                    unitUid: unit.uid,
+                    sourceTitle: manifest?.title || unit.title,
+                  }}
+                  onClose={dismissLookup}
+                />
+              )}
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <button
                   type="button"

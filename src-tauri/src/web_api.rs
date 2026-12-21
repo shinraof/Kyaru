@@ -507,6 +507,22 @@ pub fn build_router_with_services(
             .route(
                 "/api/v1/manga/catalog/import-volume",
                 post(import_mokuro_catalog_volume_handler),
+            )
+            .route(
+                "/api/v1/dictionary/config",
+                get(get_dictionary_config_handler).put(update_dictionary_config_handler),
+            )
+            .route(
+                "/api/v1/dictionary/test",
+                post(test_dictionary_connection_handler),
+            )
+            .route(
+                "/api/v1/dictionary/lookup",
+                post(lookup_dictionary_terms_handler),
+            )
+            .route(
+                "/api/v1/dictionary/mine",
+                post(mine_dictionary_entry_handler),
             );
     }
 
@@ -1054,6 +1070,14 @@ async fn anki_proxy(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let headword = crate::anki::strip_anki_html_headword(raw_headword);
+            let has_audio = body
+                .pointer("/params/note/audio")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty());
+            let has_screenshot = body
+                .pointer("/params/note/picture")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty());
 
             let _ = state
                 .telemetry
@@ -1070,8 +1094,8 @@ async fn anki_proxy(
                     anki_note_id: Some(note_id),
                     headword,
                     reading: None,
-                    has_audio: false,
-                    has_screenshot: false,
+                    has_audio,
+                    has_screenshot,
                     timestamp_ms: None,
                 })
                 .await;
@@ -2863,6 +2887,68 @@ async fn import_mokuro_catalog_volume_handler(
         media_assets::sanitize_unit_for_lan(&mut res.unit);
         media_assets::sanitize_media_asset_info_for_lan(&mut res.media_asset);
     }
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DictionaryTestBody {
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+async fn get_dictionary_config_handler(
+    State(state): State<AppState>,
+) -> Result<Json<crate::dictionary::DictionaryConfig>, ApiError> {
+    let cfg = state.db.read(crate::dictionary::DictionaryConfig::load).await?;
+    Ok(Json(cfg))
+}
+
+async fn update_dictionary_config_handler(
+    State(state): State<AppState>,
+    Json(config): Json<crate::dictionary::DictionaryConfig>,
+) -> Result<Json<crate::dictionary::DictionaryConfig>, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let saved = state
+        .db
+        .write(DbPriority::High, move |conn| config.save(conn, &device_id))
+        .await?;
+    Ok(Json(saved))
+}
+
+async fn test_dictionary_connection_handler(
+    State(state): State<AppState>,
+    Json(body): Json<DictionaryTestBody>,
+) -> Result<Json<crate::dictionary::DictionaryStatus>, ApiError> {
+    let target = match body.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep) => ep.to_string(),
+        None => state.db.read(crate::dictionary::DictionaryConfig::load).await?.endpoint,
+    };
+    let status = crate::dictionary::test_dictionary_connection(&target).await?;
+    Ok(Json(status))
+}
+
+async fn lookup_dictionary_terms_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::dictionary::DictionaryLookupRequest>,
+) -> Result<Json<crate::dictionary::DictionaryLookupResponse>, ApiError> {
+    let cfg = state.db.read(crate::dictionary::DictionaryConfig::load).await?;
+    let endpoint = req
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.endpoint);
+    let scan_length = req.scan_length.unwrap_or(cfg.scan_length);
+    let res = crate::dictionary::lookup_dictionary_terms(endpoint, &req.text, scan_length).await?;
+    Ok(Json(res))
+}
+
+async fn mine_dictionary_entry_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::dictionary::DictionaryMineInput>,
+) -> Result<Json<crate::dictionary::DictionaryMineResult>, ApiError> {
+    let res = crate::dictionary::mine_dictionary_entry(&state.db, &state.telemetry, input).await?;
     Ok(Json(res))
 }
 

@@ -1531,4 +1531,59 @@ pub async fn import_mokuro_catalog_volume_cmd(
     .await
 }
 
+#[tauri::command]
+pub async fn get_dictionary_config_cmd(
+    db: State<'_, DbHandle>,
+) -> Result<crate::dictionary::DictionaryConfig, DbError> {
+    db.read(crate::dictionary::DictionaryConfig::load).await
+}
+
+#[tauri::command]
+pub async fn update_dictionary_config_cmd(
+    db: State<'_, DbHandle>,
+    config: crate::dictionary::DictionaryConfig,
+) -> Result<crate::dictionary::DictionaryConfig, DbError> {
+    let device_id = db.device_id().to_string();
+    db.write(DbPriority::High, move |conn| config.save(conn, &device_id))
+        .await
+}
+
+#[tauri::command]
+pub async fn test_dictionary_connection_cmd(
+    db: State<'_, DbHandle>,
+    endpoint: Option<String>,
+) -> Result<crate::dictionary::DictionaryStatus, DbError> {
+    let target = match endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep) => ep.to_string(),
+        None => db.read(crate::dictionary::DictionaryConfig::load).await?.endpoint,
+    };
+    crate::dictionary::test_dictionary_connection(&target).await
+}
+
+#[tauri::command]
+pub async fn lookup_dictionary_terms_cmd(
+    db: State<'_, DbHandle>,
+    req: crate::dictionary::DictionaryLookupRequest,
+) -> Result<crate::dictionary::DictionaryLookupResponse, DbError> {
+    let cfg = db.read(crate::dictionary::DictionaryConfig::load).await?;
+    let endpoint = req
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.endpoint);
+    let scan_length = req.scan_length.unwrap_or(cfg.scan_length);
+    crate::dictionary::lookup_dictionary_terms(endpoint, &req.text, scan_length).await
+}
+
+#[tauri::command]
+pub async fn mine_dictionary_entry_cmd(
+    db: State<'_, DbHandle>,
+    telemetry: State<'_, TelemetryRuntime>,
+    input: crate::dictionary::DictionaryMineInput,
+) -> Result<crate::dictionary::DictionaryMineResult, DbError> {
+    crate::dictionary::mine_dictionary_entry(db.inner(), telemetry.inner(), input).await
+}
+
+
 

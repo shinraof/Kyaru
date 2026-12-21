@@ -681,5 +681,22 @@ export function createDesktopServices(): AppServices {
     importMokuroCatalogVolume(input) {
       return invoke("import_mokuro_catalog_volume_cmd", { input });
     },
+    getDictionaryConfig() {
+      return invoke("get_dictionary_config_cmd");
+    },
+    updateDictionaryConfig(config) {
+      return invoke("update_dictionary_config_cmd", { config });
+    },
+    testDictionaryConnection(endpoint?: string) {
+      return invoke("test_dictionary_connection_cmd", {
+        endpoint: endpoint ?? null,
+      });
+    },
+    lookupDictionaryTerms(req) {
+      return invoke("lookup_dictionary_terms_cmd", { req });
+    },
+    mineDictionaryEntry(input) {
+      return invoke("mine_dictionary_entry_cmd", { input });
+    },
   };
 }

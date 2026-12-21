@@ -623,6 +623,15 @@ export interface AppServices {
   importMokuroCatalogVolume(
     input: ImportMokuroCatalogVolumeInput,
   ): Promise<ImportedMangaResult>;
+  getDictionaryConfig(): Promise<DictionaryConfig>;
+  updateDictionaryConfig(config: DictionaryConfig): Promise<DictionaryConfig>;
+  testDictionaryConnection(endpoint?: string): Promise<DictionaryStatus>;
+  lookupDictionaryTerms(
+    req: DictionaryLookupRequest,
+  ): Promise<DictionaryLookupResponse>;
+  mineDictionaryEntry(
+    input: DictionaryMineInput,
+  ): Promise<DictionaryMineResult>;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -1879,4 +1888,95 @@ export interface ImportMokuroCatalogVolumeInput {
   anilistId?: number | null;
   malId?: number | null;
 }
+
+export type DictionaryTriggerMode =
+  | "shift_hover"
+  | "alt_hover"
+  | "ctrl_hover"
+  | "hover"
+  | "click";
+
+export interface DictionaryConfig {
+  enabled: boolean;
+  endpoint: string;
+  scanLength: number;
+  triggerMode: DictionaryTriggerMode;
+  ankiDeck: string;
+  ankiModel: string;
+}
+
+export interface DictionaryPackageInfo {
+  id: string;
+  title: string;
+  revision: string | null;
+}
+
+export interface DictionaryStatus {
+  connected: boolean;
+  endpoint: string;
+  version: string | null;
+  dictionaries: DictionaryPackageInfo[];
+  error: string | null;
+}
+
+export interface DictionaryPitchAccent {
+  dictionary: string;
+  positions: number[];
+}
+
+export interface DictionaryFrequency {
+  dictionary: string;
+  displayValue: string;
+}
+
+export interface DictionaryDefinitionGroup {
+  dictionary: string;
+  tags: string[];
+  glosses: string[];
+}
+
+export interface DictionaryEntry {
+  headword: string;
+  reading: string;
+  deinflectionTrace: string[];
+  tags: string[];
+  pitchAccents: DictionaryPitchAccent[];
+  frequencies: DictionaryFrequency[];
+  definitions: DictionaryDefinitionGroup[];
+}
+
+export interface DictionaryLookupRequest {
+  text: string;
+  scanLength?: number;
+  endpoint?: string;
+}
+
+export interface DictionaryLookupResponse {
+  query: string;
+  matchedLength: number;
+  entries: DictionaryEntry[];
+}
+
+export interface DictionaryMineInput {
+  headword: string;
+  reading?: string | null;
+  glossary?: string | null;
+  sentence?: string | null;
+  pitchAccent?: string | null;
+  workUid?: string | null;
+  unitUid?: string | null;
+  sourceTitle?: string | null;
+  screenshotDataUrl?: string | null;
+  deckName?: string | null;
+  modelName?: string | null;
+}
+
+export interface DictionaryMineResult {
+  ankiNoteId: number;
+  deckName: string;
+  modelName: string;
+  headword: string;
+  hasScreenshot: boolean;
+}
+
 

@@ -33,6 +33,9 @@ import {
 } from "../reader/epub/publisherTagStripper";
 import type {
   AppServices,
+  DictionaryConfig,
+  DictionaryStatus,
+  DictionaryTriggerMode,
   HttpServerStatus,
   SyncStatus,
   TelemetryConfig,
@@ -53,6 +56,7 @@ type SettingsTab =
   | "appearance"
   | "telemetry"
   | "reader"
+  | "hachidori"
   | "gsm"
   | "sync"
   | "backup"
@@ -132,6 +136,9 @@ export function TelemetrySettingsModal({
   const [portInput, setPortInput] = useState("3031");
   const [epubPatternsDraft, setEpubPatternsDraft] = useState("");
   const [status, setStatus] = useState<HttpServerStatus | null>(null);
+  const [dictCfg, setDictCfg] = useState<DictionaryConfig | null>(null);
+  const [dictStatus, setDictStatus] = useState<DictionaryStatus | null>(null);
+  const [testingDict, setTestingDict] = useState(false);
   const [gsmPrefs, setGsmPrefs] = useState<GsmPrefs>(() => loadGsmPrefs());
   const [copiedUrl, setCopiedUrl] = useState(false);
 
@@ -202,6 +209,12 @@ export function TelemetrySettingsModal({
         }
       });
     void services
+      .getDictionaryConfig()
+      .then((d) => {
+        if (!cancelled) setDictCfg(d);
+      })
+      .catch(() => {});
+    void services
       .getSyncStatus()
       .then((s) => {
         if (!cancelled) setSyncStatus(s);
@@ -213,6 +226,26 @@ export function TelemetrySettingsModal({
       cancelled = true;
     };
   }, [services]);
+
+  const handleTestDictionary = async () => {
+    if (!dictCfg) return;
+    setTestingDict(true);
+    setDictStatus(null);
+    try {
+      const res = await services.testDictionaryConnection(dictCfg.endpoint);
+      setDictStatus(res);
+    } catch (err) {
+      setDictStatus({
+        connected: false,
+        endpoint: dictCfg.endpoint,
+        version: null,
+        dictionaries: [],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTestingDict(false);
+    }
+  };
 
   const loadBulkWorks = useCallback(async () => {
     setBulkLoading(true);
@@ -321,6 +354,10 @@ export function TelemetrySettingsModal({
     try {
       saveGsmPrefs(gsmPrefs);
       const res = await services.updateTelemetryConfig(nextCfg);
+      if (dictCfg) {
+        const savedDict = await services.updateDictionaryConfig(dictCfg);
+        setDictCfg(savedDict);
+      }
       setCfg(res.config);
       syncDraftsFromConfig(res.config);
       setStatus(res.httpServerStatus);
@@ -352,7 +389,10 @@ export function TelemetrySettingsModal({
     }`;
 
   const isConfigFormTab =
-    activeTab === "telemetry" || activeTab === "reader" || activeTab === "gsm";
+    activeTab === "telemetry" ||
+    activeTab === "reader" ||
+    activeTab === "hachidori" ||
+    activeTab === "gsm";
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
@@ -363,7 +403,7 @@ export function TelemetrySettingsModal({
               Settings
             </h2>
             <p className="text-xs text-[var(--m3-on-surface-variant)]">
-              Hover any setting for a quick explanation · Configure appearance, telemetry, reader import, GSM sync, multi-device sync, backups &amp; bulk actions.
+              Hover any setting for a quick explanation · Configure appearance, telemetry, reader import, Hachidori, GSM sync, multi-device sync, backups &amp; bulk actions.
             </p>
           </div>
           <button
@@ -376,7 +416,7 @@ export function TelemetrySettingsModal({
           </button>
         </div>
 
-        {/* 7-Tab Navigation Bar */}
+        {/* 8-Tab Navigation Bar */}
         <div className="flex flex-wrap gap-1.5 border-b border-[var(--border-subtle)] px-6 pb-3">
           <button
             type="button"
@@ -403,6 +443,15 @@ export function TelemetrySettingsModal({
           >
             <BookOpen className="h-3.5 w-3.5" />
             Reader &amp; Import
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("hachidori")}
+            className={tabButtonClass("hachidori")}
+          >
+            <Search className="h-3.5 w-3.5" />
+            Hachidori
           </button>
 
           <button
@@ -938,6 +987,7 @@ export function TelemetrySettingsModal({
                   customPatterns: draftList,
                 });
                 return (
+                  <>
                   <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
                     <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
                       <BookOpen className="h-4 w-4 text-[var(--accent)]" />
@@ -1015,8 +1065,203 @@ export function TelemetrySettingsModal({
                       )}
                     </div>
                   </div>
+                </>
                 );
               })()}
+
+              {/* Hachidori Tab */}
+              {activeTab === "hachidori" && dictCfg && (
+                <div className="space-y-4">
+                  {/* Relay Connection */}
+                  <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                        <Search className="h-4 w-4 text-[var(--accent)]" />
+                        Hachidori Relay / Popup Dictionary
+                      </div>
+                      <button
+                        type="button"
+                        disabled={testingDict}
+                        onClick={() => void handleTestDictionary()}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                      >
+                        {testingDict && <Loader2 className="h-3 w-3 animate-spin" />}
+                        Test Connection
+                      </button>
+                    </div>
+
+                    <label
+                      className="flex cursor-pointer items-center gap-2"
+                      {...tipHandlers(
+                        "Enables Kyaru's unified Hachidori popup dictionary inside the EPUB Reader, Manga Reader, and Stats → Vocab.",
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={dictCfg.enabled}
+                        onChange={(e) =>
+                          setDictCfg({ ...dictCfg, enabled: e.target.checked })
+                        }
+                        className="accent-[var(--accent)]"
+                      />
+                      <span className="font-medium text-[var(--text-primary)]">
+                        Enable Hachidori Relay / Yomitan API popup dictionary
+                      </span>
+                    </label>
+
+                    <label
+                      className="block"
+                      {...tipHandlers(
+                        "Local loopback address of Hachidori Relay (Anki add-on) or Yomitan API. Default is http://127.0.0.1:19633.",
+                      )}
+                    >
+                      <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                        Hachidori / Yomitan API Endpoint
+                      </span>
+                      <input
+                        type="text"
+                        value={dictCfg.endpoint}
+                        onChange={(e) =>
+                          setDictCfg({ ...dictCfg, endpoint: e.target.value })
+                        }
+                        placeholder="http://127.0.0.1:19633"
+                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                      />
+                    </label>
+
+                    {dictStatus && (
+                      <div
+                        className={`rounded-xl border px-3 py-2 text-[11px] ${
+                          dictStatus.connected
+                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                            : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                        }`}
+                      >
+                        {dictStatus.connected ? (
+                          <div>
+                            Connected to{" "}
+                            <strong>{dictStatus.version ?? "Hachidori / Yomitan API"}</strong>
+                            {dictStatus.dictionaries.length > 0
+                              ? ` · ${dictStatus.dictionaries.length} dictionaries (${dictStatus.dictionaries.map((d) => d.title).slice(0, 4).join(", ")})`
+                              : ""}
+                          </div>
+                        ) : (
+                          <div>{dictStatus.error ?? "Not connected"}</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Lookup Behavior */}
+                  <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
+                    <div className="font-semibold text-[var(--text-primary)]">
+                      Lookup Behavior
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <label
+                        className="block"
+                        {...tipHandlers(
+                          "Choose which modifier key (or click/select) triggers a Hachidori popup lookup while reading EPUBs or Manga.",
+                        )}
+                      >
+                        <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                          Lookup Key / Trigger
+                        </span>
+                        <select
+                          value={dictCfg.triggerMode}
+                          onChange={(e) =>
+                            setDictCfg({
+                              ...dictCfg,
+                              triggerMode: e.target.value as DictionaryTriggerMode,
+                            })
+                          }
+                          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2 text-xs text-[var(--text-primary)]"
+                        >
+                          <option value="shift_hover">Shift + Hover</option>
+                          <option value="alt_hover">Alt + Hover</option>
+                          <option value="ctrl_hover">Ctrl + Hover</option>
+                          <option value="hover">Hover (No Key)</option>
+                          <option value="click">Click / Select Only</option>
+                        </select>
+                      </label>
+
+                      <label
+                        className="block"
+                        {...tipHandlers(
+                          "How many characters ahead of the cursor Kyaru sends to Hachidori for deinflection and compound matching.",
+                        )}
+                      >
+                        <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                          Scan Length (characters)
+                        </span>
+                        <input
+                          type="number"
+                          min={4}
+                          max={64}
+                          value={dictCfg.scanLength}
+                          onChange={(e) =>
+                            setDictCfg({
+                              ...dictCfg,
+                              scanLength: Number(e.target.value) || 16,
+                            })
+                          }
+                          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2 text-xs text-[var(--text-primary)]"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Anki Mining Overrides */}
+                  <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
+                    <div className="font-semibold text-[var(--text-primary)]">
+                      Anki Mining Overrides
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <label
+                        className="block"
+                        {...tipHandlers(
+                          "Optional Anki deck name for 1-click mining from the popup. Leave blank to auto-use Hachidori's configured card format.",
+                        )}
+                      >
+                        <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                          Anki Deck Override (Optional)
+                        </span>
+                        <input
+                          type="text"
+                          value={dictCfg.ankiDeck}
+                          onChange={(e) =>
+                            setDictCfg({ ...dictCfg, ankiDeck: e.target.value })
+                          }
+                          placeholder="Auto-detect from Hachidori"
+                          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2 text-xs text-[var(--text-primary)]"
+                        />
+                      </label>
+
+                      <label
+                        className="block"
+                        {...tipHandlers(
+                          "Optional Anki note type name for 1-click mining. Leave blank to auto-use Hachidori's configured note type.",
+                        )}
+                      >
+                        <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                          Anki Note Type Override (Optional)
+                        </span>
+                        <input
+                          type="text"
+                          value={dictCfg.ankiModel}
+                          onChange={(e) =>
+                            setDictCfg({ ...dictCfg, ankiModel: e.target.value })
+                          }
+                          placeholder="Auto-detect from Hachidori"
+                          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2 text-xs text-[var(--text-primary)]"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* GSM Sync Tab */}
               {activeTab === "gsm" && (

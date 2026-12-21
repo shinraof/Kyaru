@@ -939,5 +939,32 @@ export function createWebServices(baseUrl = ""): AppServices {
       }
       return res;
     },
+    getDictionaryConfig() {
+      return requestJson(api("/dictionary/config"));
+    },
+    updateDictionaryConfig(config) {
+      return requestJson(api("/dictionary/config"), {
+        method: "PUT",
+        body: JSON.stringify(config),
+      });
+    },
+    testDictionaryConnection(endpoint?: string) {
+      return requestJson(api("/dictionary/test"), {
+        method: "POST",
+        body: JSON.stringify({ endpoint: endpoint ?? null }),
+      });
+    },
+    lookupDictionaryTerms(req) {
+      return requestJson(api("/dictionary/lookup"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    mineDictionaryEntry(input) {
+      return requestJson(api("/dictionary/mine"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
   };
 }

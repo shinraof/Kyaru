@@ -8,6 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
+import { DictionaryPopup } from "../../dictionary/DictionaryPopup";
 import {
   ArrowLeft,
   BarChart3,
@@ -23,6 +24,7 @@ import {
 } from "lucide-react";
 import type {
   AppServices,
+  DictionaryConfig,
   LiveStatsSnapshot,
   MangaReaderProgress,
   MangaVolumeManifest,
@@ -197,11 +199,25 @@ export function MangaReader({
   const highestCreditedPageRef = useRef(-1);
 
   // Lookup card state
+  const [dictConfig, setDictConfig] = useState<DictionaryConfig | null>(null);
   const [lookupBanner, setLookupBanner] = useState<MokuroLookupTrigger | null>(
     null,
   );
   const lookupStartMsRef = useRef<number | null>(null);
   const [copiedLookup, setCopiedLookup] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void services
+      .getDictionaryConfig()
+      .then((cfg) => {
+        if (active) setDictConfig(cfg);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [services]);
 
   const longStripScrollRef = useRef<HTMLDivElement>(null);
   const stripPageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -985,6 +1001,7 @@ export function MangaReader({
                   }
                   imageClassName="w-full max-w-4xl h-auto"
                   eager={Math.abs(page.index - currentPageIndex) <= 2}
+                  dictionaryConfig={dictConfig}
                   onOpenLookup={handleOpenLookup}
                 />
               </div>
@@ -1028,6 +1045,7 @@ export function MangaReader({
                     imageClassName={imageFitClass}
                     containerClassName={containerFitClass}
                     eager
+                    dictionaryConfig={dictConfig}
                     onOpenLookup={handleOpenLookup}
                   />
                 );
@@ -1075,6 +1093,21 @@ export function MangaReader({
               <p className="rounded-xl bg-[var(--m3-surface)] p-2.5 text-xs leading-relaxed text-[var(--m3-on-surface-variant)]">
                 {lookupBanner.sentence}
               </p>
+              {dictConfig?.enabled !== false && (
+                <DictionaryPopup
+                  services={services}
+                  inline
+                  recordTelemetry={false}
+                  context={{
+                    query: lookupBanner.word,
+                    sentence: lookupBanner.sentence,
+                    workUid,
+                    unitUid: unit.uid,
+                    sourceTitle: manifest?.title || unit.title,
+                  }}
+                  onClose={dismissLookup}
+                />
+              )}
               <div className="flex items-center gap-2">
                 <button
                   type="button"

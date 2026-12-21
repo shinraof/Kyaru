@@ -1,8 +1,10 @@
 import { useState } from "react";
 import { ArrowUpRight, Copy, Search, X } from "lucide-react";
-import type { MiningCandidateRow } from "../services/types";
+import { DictionaryPopup } from "../dictionary/DictionaryPopup";
+import type { AppServices, MiningCandidateRow } from "../services/types";
 
 interface MiningCandidatesPanelProps {
+  services?: AppServices;
   candidates: MiningCandidateRow[];
   minLookups: number;
   onMinLookupsChange: (val: number) => void;
@@ -10,6 +12,7 @@ interface MiningCandidatesPanelProps {
 }
 
 export function MiningCandidatesPanel({
+  services,
   candidates,
   minLookups,
   onMinLookupsChange,
@@ -37,7 +40,7 @@ export function MiningCandidatesPanel({
           </h2>
           <p className="text-xs text-[var(--text-muted)]">
             High-frequency unmined words ranked by lookup count, corpus occurrences, and global rank
-            {onInspectWord ? " · click any word to inspect sentences or open popup dictionary lookup" : ""}
+            {onInspectWord ? " · click any word to inspect sentences or open Hachidori popup dictionary" : ""}
           </p>
         </div>
 
@@ -56,7 +59,19 @@ export function MiningCandidatesPanel({
         </label>
       </div>
 
-      {lookupTarget && (
+      {lookupTarget && services && (
+        <DictionaryPopup
+          services={services}
+          recordTelemetry={false}
+          context={{
+            query: lookupTarget.headword,
+            sourceTitle: lookupTarget.latestWorkTitle || undefined,
+          }}
+          onClose={() => setLookupTarget(null)}
+        />
+      )}
+
+      {lookupTarget && !services && (
         <div
           role="region"
           aria-label="Popup dictionary lookup"
@@ -87,9 +102,6 @@ export function MiningCandidatesPanel({
               <X className="h-4 w-4" />
             </button>
           </div>
-          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-            Ready for the popup dictionary system (<code className="rounded bg-[var(--surface-1)] px-1 py-0.5 font-mono">data-lookup-term</code>). Hover with a popup dictionary or wait for built-in dictionaries to inspect definitions, pitch accent, and 1-click Anki mining here.
-          </p>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[var(--text-muted)]">
               Latest work: <strong className="text-[var(--text-primary)]">{lookupTarget.latestWorkTitle || "—"}</strong> · Lookups: <strong className="text-[var(--text-primary)]">{lookupTarget.lookupCount}</strong>

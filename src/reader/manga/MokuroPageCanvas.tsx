@@ -7,7 +7,15 @@ import {
   type MouseEvent as ReactMouseEvent,
   type TouchEvent as ReactTouchEvent,
 } from "react";
-import type { MangaOcrBlock, MangaPageInfo } from "../../services/types";
+import type {
+  DictionaryConfig,
+  MangaOcrBlock,
+  MangaPageInfo,
+} from "../../services/types";
+import {
+  extractTextAtPoint,
+  matchesDictionaryHoverTrigger,
+} from "../../dictionary/triggerScan";
 import {
   computeMokuroBlockPercentRect,
   computeMokuroFontSizePx,
@@ -31,6 +39,7 @@ export interface MokuroPageCanvasProps {
   containerClassName?: string;
   containerStyle?: CSSProperties;
   eager?: boolean;
+  dictionaryConfig?: DictionaryConfig | null;
   onOpenLookup: (payload: MokuroLookupTrigger) => void;
 }
 
@@ -44,11 +53,16 @@ export function MokuroPageCanvas({
   containerClassName = "",
   containerStyle,
   eager = false,
+  dictionaryConfig = null,
   onOpenLookup,
 }: MokuroPageCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const blockRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const lastHoverScanRef = useRef<{ key: string; at: number }>({
+    key: "",
+    at: 0,
+  });
   const [renderedWidth, setRenderedWidth] = useState(0);
   const [naturalSize, setNaturalSize] = useState({
     width: page.width,
@@ -199,6 +213,33 @@ export function MokuroPageCanvas({
                 data-display-mode={mokuroDisplayMode}
                 data-highlighted={isHighlighted ? "true" : "false"}
                 onMouseEnter={() => setHoveredBlockIndex(block.blockIndex)}
+                onMouseMove={(e) => {
+                  const enabled = dictionaryConfig ? dictionaryConfig.enabled : true;
+                  if (!enabled) return;
+                  const triggerMode = dictionaryConfig?.triggerMode ?? "shift_hover";
+                  if (!matchesDictionaryHoverTrigger(triggerMode, e)) return;
+                  const now = Date.now();
+                  if (now - lastHoverScanRef.current.at < 120) return;
+                  const scanLength = dictionaryConfig?.scanLength ?? 16;
+                  const scanned = extractTextAtPoint(
+                    e.clientX,
+                    e.clientY,
+                    scanLength,
+                    e.currentTarget,
+                  );
+                  const word =
+                    scanned?.text || block.text.trim().slice(0, scanLength);
+                  if (!word) return;
+                  const key = `${page.index}:${block.blockIndex}:${word}`;
+                  if (lastHoverScanRef.current.key === key) return;
+                  lastHoverScanRef.current = { key, at: now };
+                  onOpenLookup({
+                    word,
+                    sentence: block.text,
+                    blockIndex: block.blockIndex,
+                    pageIndex: page.index,
+                  });
+                }}
                 onMouseLeave={() =>
                   setHoveredBlockIndex((prev) =>
                     prev === block.blockIndex ? null : prev,

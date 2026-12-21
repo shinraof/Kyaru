@@ -4,6 +4,7 @@ pub mod commands;
 pub mod covers;
 pub mod csv_import;
 pub mod db;
+pub mod dictionary;
 pub mod goals;
 pub mod http_server;
 pub mod epub;
@@ -681,6 +682,11 @@ pub fn run() {
             commands::fetch_mokuro_series_detail_cmd,
             commands::resolve_mokuro_catalog_url_cmd,
             commands::import_mokuro_catalog_volume_cmd,
+            commands::get_dictionary_config_cmd,
+            commands::update_dictionary_config_cmd,
+            commands::test_dictionary_connection_cmd,
+            commands::lookup_dictionary_terms_cmd,
+            commands::mine_dictionary_entry_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kyaru");

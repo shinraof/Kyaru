@@ -5709,8 +5709,139 @@ export function createMockServices(): AppServices {
         unitTitle,
       });
     },
+    async getDictionaryConfig() {
+      return { ...mockDictionaryConfig };
+    },
+    async updateDictionaryConfig(config) {
+      mockDictionaryConfig = {
+        ...config,
+        endpoint: config.endpoint.trim() || "http://127.0.0.1:19633",
+        scanLength: Math.min(64, Math.max(4, Math.round(config.scanLength || 16))),
+      };
+      return { ...mockDictionaryConfig };
+    },
+    async testDictionaryConnection(endpoint?: string) {
+      return {
+        connected: true,
+        endpoint: endpoint?.trim() || mockDictionaryConfig.endpoint,
+        version: "0.6.0-hachidori",
+        dictionaries: [
+          { id: "jitendex", title: "Jitendex.org", revision: "2026-12" },
+          { id: "jpdb-freq", title: "JPDB v2.2", revision: "2026-11" },
+          { id: "kanjium", title: "Kanjium Pitch Accents", revision: "2024" },
+        ],
+        error: null,
+      };
+    },
+    async lookupDictionaryTerms(req) {
+      const q = req.text.trim();
+      if (!q) {
+        return { query: "", matchedLength: 0, entries: [] };
+      }
+      const seeded: Record<string, import("./types").DictionaryEntry> = {
+        製紙: {
+          headword: "製紙",
+          reading: "せいし",
+          deinflectionTrace: [],
+          tags: ["n", "vs"],
+          pitchAccents: [{ dictionary: "Kanjium", positions: [0] }],
+          frequencies: [{ dictionary: "JPDB", displayValue: "14,200" }],
+          definitions: [
+            {
+              dictionary: "Jitendex.org",
+              tags: ["noun"],
+              glosses: ["papermaking; paper manufacturing"],
+            },
+          ],
+        },
+        手加減: {
+          headword: "手加減",
+          reading: "てかげん",
+          deinflectionTrace: [],
+          tags: ["n", "vs"],
+          pitchAccents: [{ dictionary: "Kanjium", positions: [2] }],
+          frequencies: [{ dictionary: "JPDB", displayValue: "8,410" }],
+          definitions: [
+            {
+              dictionary: "Jitendex.org",
+              tags: ["noun", "suru verb"],
+              glosses: [
+                "making allowances; going easy on someone; holding back",
+                "knack; skill; tact; discretion",
+              ],
+            },
+          ],
+        },
+        羊皮紙: {
+          headword: "羊皮紙",
+          reading: "ようひし",
+          deinflectionTrace: [],
+          tags: ["n"],
+          pitchAccents: [{ dictionary: "Kanjium", positions: [3] }],
+          frequencies: [{ dictionary: "JPDB", displayValue: "18,950" }],
+          definitions: [
+            {
+              dictionary: "Jitendex.org",
+              tags: ["noun"],
+              glosses: ["parchment; vellum"],
+            },
+          ],
+        },
+      };
+      const matchedKey = Object.keys(seeded).find((k) => q.startsWith(k) || q.includes(k));
+      const entry = matchedKey
+        ? seeded[matchedKey]
+        : {
+            headword: q.slice(0, 6),
+            reading: q.slice(0, 6),
+            deinflectionTrace: [],
+            tags: ["expr"],
+            pitchAccents: [{ dictionary: "Kanjium", positions: [0] }],
+            frequencies: [{ dictionary: "JPDB", displayValue: "6,500" }],
+            definitions: [
+              {
+                dictionary: "Jitendex.org",
+                tags: ["entry"],
+                glosses: [`Hachidori dictionary entry for 「${q.slice(0, 12)}」`],
+              },
+            ],
+          };
+      return {
+        query: q,
+        matchedLength: entry.headword.length,
+        entries: [entry],
+      };
+    },
+    async mineDictionaryEntry(input) {
+      const noteId = Date.now();
+      await this.ingestMiningEvent({
+        workUid: input.workUid ?? undefined,
+        unitUid: input.unitUid ?? undefined,
+        ankiNoteId: noteId,
+        headword: input.headword,
+        reading: input.reading ?? undefined,
+        hasAudio: false,
+        hasScreenshot: Boolean(input.screenshotDataUrl),
+      });
+      return {
+        ankiNoteId: noteId,
+        deckName: input.deckName || mockDictionaryConfig.ankiDeck || "Japanese::Mining",
+        modelName: input.modelName || mockDictionaryConfig.ankiModel || "Lapis",
+        headword: input.headword,
+        hasScreenshot: Boolean(input.screenshotDataUrl),
+      };
+    },
   };
 }
+
+let mockDictionaryConfig: import("./types").DictionaryConfig = {
+  enabled: true,
+  endpoint: "http://127.0.0.1:19633",
+  scanLength: 16,
+  triggerMode: "shift_hover",
+  ankiDeck: "",
+  ankiModel: "",
+};
 
 let mockSyncConfig: import("./types").SyncConfig = {
   enabled: false,
