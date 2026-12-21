@@ -494,7 +494,20 @@ pub fn build_router_with_services(
                 post(import_uploaded_manga_handler)
                     .layer(DefaultBodyLimit::max(crate::media_assets::MAX_MANAGED_UPLOAD_BYTES)),
             )
-            .route("/api/v1/manga/import/path", post(import_local_manga_handler));
+            .route("/api/v1/manga/import/path", post(import_local_manga_handler))
+            .route("/api/v1/manga/catalog", get(fetch_mokuro_catalog_handler))
+            .route(
+                "/api/v1/manga/catalog/series",
+                get(fetch_mokuro_series_detail_handler),
+            )
+            .route(
+                "/api/v1/manga/catalog/resolve-url",
+                post(resolve_mokuro_catalog_url_handler),
+            )
+            .route(
+                "/api/v1/manga/catalog/import-volume",
+                post(import_mokuro_catalog_volume_handler),
+            );
     }
 
     router
@@ -2784,6 +2797,73 @@ async fn import_local_manga_handler(
     )
     .await?;
     Ok(Json(res).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MokuroCatalogQuery {
+    #[serde(default)]
+    base_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MokuroSeriesQuery {
+    series_title: String,
+    #[serde(default)]
+    base_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveMokuroUrlBody {
+    url: String,
+    #[serde(default)]
+    base_url: Option<String>,
+}
+
+async fn fetch_mokuro_catalog_handler(
+    Query(q): Query<MokuroCatalogQuery>,
+) -> Result<Json<crate::mokuro_catalog::MokuroCatalogIndex>, ApiError> {
+    let index = crate::mokuro_catalog::fetch_mokuro_catalog(q.base_url.as_deref()).await?;
+    Ok(Json(index))
+}
+
+async fn fetch_mokuro_series_detail_handler(
+    Query(q): Query<MokuroSeriesQuery>,
+) -> Result<Json<crate::mokuro_catalog::MokuroCatalogSeriesDetail>, ApiError> {
+    let detail =
+        crate::mokuro_catalog::fetch_mokuro_series_detail(q.base_url.as_deref(), &q.series_title)
+            .await?;
+    Ok(Json(detail))
+}
+
+async fn resolve_mokuro_catalog_url_handler(
+    Json(body): Json<ResolveMokuroUrlBody>,
+) -> Result<Json<crate::mokuro_catalog::MokuroCatalogUrlResolution>, ApiError> {
+    let res =
+        crate::mokuro_catalog::resolve_mokuro_catalog_url(&body.url, body.base_url.as_deref())?;
+    Ok(Json(res))
+}
+
+async fn import_mokuro_catalog_volume_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::mokuro_catalog::ImportMokuroCatalogVolumeInput>,
+) -> Result<Json<crate::manga::ImportedMangaResult>, ApiError> {
+    let mut res = crate::mokuro_catalog::import_mokuro_catalog_volume(
+        &state.db,
+        &state.media_assets,
+        &state.covers,
+        &state.manga_cache,
+        input,
+    )
+    .await?;
+    if state.allow_lan {
+        media_assets::sanitize_work_detail_for_lan(&mut res.work);
+        media_assets::sanitize_unit_for_lan(&mut res.unit);
+        media_assets::sanitize_media_asset_info_for_lan(&mut res.media_asset);
+    }
+    Ok(Json(res))
 }
 
 #[cfg(test)]

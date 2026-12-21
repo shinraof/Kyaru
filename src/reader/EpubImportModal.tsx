@@ -4,6 +4,7 @@ import {
   BookOpen,
   CheckCircle2,
   FolderOpen,
+  Globe,
   Images,
   Loader2,
   Sparkles,
@@ -23,6 +24,7 @@ import type {
   UnitKind,
   WorkSummary,
 } from "../services/types";
+import { MokuroCatalogPanel } from "./MokuroCatalogPanel";
 
 export interface EpubImportModalProps {
   services: AppServices;
@@ -97,6 +99,7 @@ export function EpubImportModal({
   onClose,
 }: EpubImportModalProps) {
   const isMangaMode = mode === "manga";
+  const [mangaSourceTab, setMangaSourceTab] = useState<"local" | "catalog">("local");
   const [items, setItems] = useState<QueuedImportItem[]>([]);
   const [inspecting, setInspecting] = useState(false);
   const [importing, setImporting] = useState(false);
@@ -457,25 +460,63 @@ export function EpubImportModal({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close import modal"
-            className="rounded-full p-2 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close import modal"
+              className="rounded-full p-2 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          {isMangaMode && (
+            <div className="flex items-center gap-1.5 border-b border-[var(--m3-outline-variant)] bg-[var(--m3-surface-low)] px-6 py-2.5">
+              <button
+                type="button"
+                onClick={() => setMangaSourceTab("local")}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                  mangaSourceTab === "local"
+                    ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                    : "text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)]"
+                }`}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Local Files
+              </button>
+              <button
+                type="button"
+                onClick={() => setMangaSourceTab("catalog")}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                  mangaSourceTab === "catalog"
+                    ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                    : "text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)]"
+                }`}
+              >
+                <Globe className="h-3.5 w-3.5" />
+                Mokuro Catalog
+              </button>
+            </div>
+          )}
 
         {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
-          {isMangaMode && (
-            <div className="space-y-2 rounded-2xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-low)] p-4 text-xs leading-relaxed text-[var(--m3-on-surface)]">
-              <p>
-                This reader is designed for manga processed with{" "}
-                <strong>mokuro</strong>, which extracts Japanese text from manga
-                pages for use with a popup dictionary.
-              </p>
+          {isMangaMode && mangaSourceTab === "catalog" ? (
+            <MokuroCatalogPanel
+              services={services}
+              readingWorks={readingWorks}
+              onImported={onImported}
+              onOpenReader={onOpenReader}
+            />
+          ) : (
+            <>
+              {isMangaMode && (
+                <div className="space-y-2 rounded-2xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-low)] p-4 text-xs leading-relaxed text-[var(--m3-on-surface)]">
+                  <p>
+                    This reader is designed for manga processed with{" "}
+                    <strong>mokuro</strong>, which extracts Japanese text from manga
+                    pages for use with a popup dictionary.
+                  </p>
               <p className="text-[var(--m3-on-surface-variant)]">
                 To add a volume, provide your manga images (
                 <strong>ZIP</strong>, <strong>CBZ</strong>, or{" "}
@@ -890,16 +931,20 @@ export function EpubImportModal({
               })}
             </div>
           )}
+            </>
+          )}
         </div>
 
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--m3-outline-variant)] px-6 py-4">
           <div className="text-xs text-[var(--m3-on-surface-variant)]">
-            {items.length === 0
-              ? isMangaMode
-                ? "Original archive bytes & SHA-256 hashes remain untouched for multi-device relinking"
-                : "Original EPUB bytes & SHA-256 hashes remain untouched for multi-device relinking"
-              : `${doneCount}/${items.length} imported · ${pendingCount} pending`}
+            {isMangaMode && mangaSourceTab === "catalog"
+              ? "Browse the Mokuro catalog or paste a catalog / .cbz URL to download offline."
+              : items.length === 0
+                ? isMangaMode
+                  ? "Original archive files remain untouched on disk"
+                  : "Original EPUB files remain untouched on disk"
+                : `${doneCount}/${items.length} imported · ${pendingCount} pending`}
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -908,10 +953,14 @@ export function EpubImportModal({
               onClick={onClose}
               className="rounded-full bg-[var(--m3-surface-high)] px-4 py-2 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
             >
-              {doneCount > 0 && pendingCount === 0 ? "Done" : "Cancel"}
+              {isMangaMode && mangaSourceTab === "catalog"
+                ? "Close"
+                : doneCount > 0 && pendingCount === 0
+                  ? "Done"
+                  : "Cancel"}
             </button>
 
-            {singleDoneResult && onOpenReader && (
+            {(!isMangaMode || mangaSourceTab === "local") && singleDoneResult && onOpenReader && (
               <button
                 type="button"
                 onClick={() =>
@@ -927,7 +976,7 @@ export function EpubImportModal({
               </button>
             )}
 
-            {pendingCount > 0 && (
+            {(!isMangaMode || mangaSourceTab === "local") && pendingCount > 0 && (
               <>
                 {items.length === 1 && onOpenReader && (
                   <button

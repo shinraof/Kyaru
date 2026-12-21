@@ -1490,3 +1490,45 @@ pub async fn import_local_manga_cmd(
     .await
 }
 
+#[tauri::command]
+pub async fn fetch_mokuro_catalog_cmd(
+    base_url: Option<String>,
+) -> Result<crate::mokuro_catalog::MokuroCatalogIndex, DbError> {
+    crate::mokuro_catalog::fetch_mokuro_catalog(base_url.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn fetch_mokuro_series_detail_cmd(
+    series_title: String,
+    base_url: Option<String>,
+) -> Result<crate::mokuro_catalog::MokuroCatalogSeriesDetail, DbError> {
+    crate::mokuro_catalog::fetch_mokuro_series_detail(base_url.as_deref(), &series_title).await
+}
+
+#[tauri::command]
+pub fn resolve_mokuro_catalog_url_cmd(
+    url: String,
+    base_url: Option<String>,
+) -> Result<crate::mokuro_catalog::MokuroCatalogUrlResolution, DbError> {
+    crate::mokuro_catalog::resolve_mokuro_catalog_url(&url, base_url.as_deref())
+}
+
+#[tauri::command]
+pub async fn import_mokuro_catalog_volume_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    covers: State<'_, CoverStore>,
+    manga_cache: State<'_, crate::manga::MangaCache>,
+    input: crate::mokuro_catalog::ImportMokuroCatalogVolumeInput,
+) -> Result<crate::manga::ImportedMangaResult, DbError> {
+    crate::mokuro_catalog::import_mokuro_catalog_volume(
+        db.inner(),
+        media_assets.inner(),
+        covers.inner(),
+        manga_cache.inner(),
+        input,
+    )
+    .await
+}
+
+

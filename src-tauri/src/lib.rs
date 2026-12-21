@@ -8,6 +8,7 @@ pub mod goals;
 pub mod http_server;
 pub mod epub;
 pub mod manga;
+pub mod mokuro_catalog;
 pub mod kechimochi_api;
 pub mod media_assets;
 pub mod nlp;
@@ -676,6 +677,10 @@ pub fn run() {
             commands::inspect_local_manga_cmd,
             commands::import_uploaded_manga_cmd,
             commands::import_local_manga_cmd,
+            commands::fetch_mokuro_catalog_cmd,
+            commands::fetch_mokuro_series_detail_cmd,
+            commands::resolve_mokuro_catalog_url_cmd,
+            commands::import_mokuro_catalog_volume_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kyaru");

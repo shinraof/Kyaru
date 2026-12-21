@@ -390,6 +390,12 @@ fn build_header_map(
     Ok(map)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedDownload {
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
 pub async fn fetch_public_bytes(
     url: &str,
     method: FetchMethod,
@@ -408,6 +414,196 @@ pub async fn fetch_public_text(
 ) -> Result<String, FetchError> {
     let bytes = fetch_public_bytes(url, method, body, headers, MAX_TEXT_BYTES).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Streams an SSRF-validated public HTTP(S) GET response directly to `dest_path`,
+/// enforcing `max_bytes` and computing SHA-256 incrementally without buffering
+/// the entire payload in memory. Removes `dest_path` on any error.
+pub async fn fetch_public_to_file(
+    url: &str,
+    dest_path: &std::path::Path,
+    headers: Option<HashMap<String, String>>,
+    max_bytes: u64,
+) -> Result<StreamedDownload, FetchError> {
+    fetch_to_file_with_policy(url, dest_path, headers, max_bytes, false).await
+}
+
+#[cfg(test)]
+pub(crate) async fn fetch_to_file_allow_local_for_test(
+    url: &str,
+    dest_path: &std::path::Path,
+    headers: Option<HashMap<String, String>>,
+    max_bytes: u64,
+) -> Result<StreamedDownload, FetchError> {
+    fetch_to_file_with_policy(url, dest_path, headers, max_bytes, true).await
+}
+
+async fn fetch_to_file_with_policy(
+    raw_url: &str,
+    dest_path: &std::path::Path,
+    caller_headers: Option<HashMap<String, String>>,
+    max_bytes: u64,
+    allow_non_public: bool,
+) -> Result<StreamedDownload, FetchError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let initial_url = validate_url(raw_url)?;
+    let initial_origin = (
+        initial_url.scheme().to_string(),
+        initial_url.host_str().map(str::to_string),
+        initial_url.port_or_known_default(),
+    );
+
+    let mut current_url = initial_url;
+    let client = if allow_non_public {
+        #[cfg(test)]
+        {
+            test_client()?
+        }
+        #[cfg(not(test))]
+        {
+            public_client()?
+        }
+    } else {
+        public_client()?
+    };
+
+    for hop in 0..=MAX_REDIRECTS {
+        validate_direct_ip_literal(&current_url, allow_non_public)?;
+
+        let same_origin = (
+            current_url.scheme(),
+            current_url.host_str(),
+            current_url.port_or_known_default(),
+        ) == (
+            initial_origin.0.as_str(),
+            initial_origin.1.as_deref(),
+            initial_origin.2,
+        );
+
+        let same_site_same_scheme = current_url.scheme() == initial_origin.0
+            && current_url.port_or_known_default() == initial_origin.2
+            && matches!(
+                (initial_origin.1.as_deref(), current_url.host_str()),
+                (Some(a), Some(b)) if is_same_site_subdomain(a, b)
+            );
+
+        let header_mode = if hop == 0 || same_origin {
+            HeaderForwardMode::All
+        } else if same_site_same_scheme {
+            HeaderForwardMode::CookiesOnly
+        } else {
+            HeaderForwardMode::None
+        };
+
+        let header_map = build_header_map(caller_headers.as_ref(), header_mode)?;
+        let resp = client
+            .request(Method::GET, current_url.clone())
+            .headers(header_map)
+            .send()
+            .await
+            .map_err(|e| {
+                if let Some(blocked) = find_blocked_ip_error(&e) {
+                    FetchError::BlockedAddress(blocked)
+                } else {
+                    FetchError::Network(e.to_string())
+                }
+            })?;
+
+        let status = resp.status();
+        if status.is_redirection() {
+            if hop == MAX_REDIRECTS {
+                return Err(FetchError::TooManyRedirects);
+            }
+            let loc = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    FetchError::InvalidUrl("Redirect response missing Location header".to_string())
+                })?;
+            let next_url = validate_url(
+                current_url
+                    .join(loc)
+                    .map_err(|e| FetchError::InvalidUrl(e.to_string()))?
+                    .as_str(),
+            )?;
+            current_url = next_url;
+            continue;
+        }
+
+        if !status.is_success() {
+            let mut preview_bytes = Vec::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let Ok(bytes) = chunk else { break };
+                let take = (512 - preview_bytes.len()).min(bytes.len());
+                preview_bytes.extend_from_slice(&bytes[..take]);
+                if preview_bytes.len() >= 512 {
+                    break;
+                }
+            }
+            let body_preview = String::from_utf8_lossy(&preview_bytes).into_owned();
+            return Err(FetchError::HttpStatus {
+                status: status.as_u16(),
+                body_preview,
+            });
+        }
+
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes {
+                return Err(FetchError::PayloadTooLarge {
+                    limit: max_bytes as usize,
+                });
+            }
+        }
+
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::File::create(dest_path)?;
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        let mut stream = resp.bytes_stream();
+
+        while let Some(chunk) = stream.next().await {
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(dest_path);
+                    return Err(FetchError::Network(e.to_string()));
+                }
+            };
+            total = total.saturating_add(bytes.len() as u64);
+            if total > max_bytes {
+                drop(file);
+                let _ = std::fs::remove_file(dest_path);
+                return Err(FetchError::PayloadTooLarge {
+                    limit: max_bytes as usize,
+                });
+            }
+            if let Err(e) = file.write_all(&bytes) {
+                drop(file);
+                let _ = std::fs::remove_file(dest_path);
+                return Err(FetchError::Io(e));
+            }
+            hasher.update(&bytes);
+        }
+        if let Err(e) = file.flush() {
+            drop(file);
+            let _ = std::fs::remove_file(dest_path);
+            return Err(FetchError::Io(e));
+        }
+
+        return Ok(StreamedDownload {
+            size_bytes: total,
+            sha256: format!("{:x}", hasher.finalize()),
+        });
+    }
+
+    Err(FetchError::TooManyRedirects)
 }
 
 async fn fetch_with_policy(

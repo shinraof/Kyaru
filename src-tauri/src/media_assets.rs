@@ -399,6 +399,66 @@ impl MediaAssetStore {
         ))
     }
 
+    pub fn temp_staging_path(&self, ext: &str) -> PathBuf {
+        let clean_ext = ext
+            .trim()
+            .trim_start_matches('.')
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>();
+        let safe_ext = if clean_ext.is_empty() {
+            "bin".to_string()
+        } else {
+            clean_ext.to_ascii_lowercase()
+        };
+        self.dir
+            .join(format!(".tmp-dl-{}.{safe_ext}", Uuid::new_v4()))
+    }
+
+    pub fn commit_staged_file(
+        &self,
+        file_name: &str,
+        temp_path: &Path,
+        sha_hex: &str,
+        size_bytes: u64,
+    ) -> Result<(String, String, &'static str, u64), DbError> {
+        if size_bytes == 0 {
+            let _ = std::fs::remove_file(temp_path);
+            return Err(DbError::Validation(
+                "Downloaded media file cannot be empty".to_string(),
+            ));
+        }
+        if size_bytes > MAX_MANAGED_UPLOAD_BYTES as u64 {
+            let _ = std::fs::remove_file(temp_path);
+            return Err(DbError::Validation(format!(
+                "Downloaded media file exceeds {} MiB limit",
+                MAX_MANAGED_UPLOAD_BYTES / (1024 * 1024)
+            )));
+        }
+
+        let (_, ext, mime) = infer_asset_kind_and_mime(file_name).ok_or_else(|| {
+            let _ = std::fs::remove_file(temp_path);
+            DbError::Validation(format!(
+                "Unsupported media file type for '{}'",
+                file_name.trim()
+            ))
+        })?;
+
+        let target = self.dir.join(format!("{sha_hex}.{ext}"));
+        if target.exists() {
+            let _ = std::fs::remove_file(temp_path);
+        } else {
+            std::fs::rename(temp_path, &target)?;
+        }
+
+        Ok((
+            format!("{MANAGED_URI_PREFIX}{sha_hex}.{ext}"),
+            sha_hex.to_string(),
+            mime,
+            size_bytes,
+        ))
+    }
+
     pub fn resolve_managed_path(&self, uri: &str) -> Result<PathBuf, DbError> {
         let (sha, ext) = parse_managed_uri(uri).ok_or_else(|| {
             DbError::Validation("Invalid managed media asset URI".to_string())

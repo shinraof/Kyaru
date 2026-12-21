@@ -895,5 +895,49 @@ export function createWebServices(baseUrl = ""): AppServices {
       }
       return res;
     },
+    fetchMokuroCatalog(baseUrlArg?: string) {
+      const params = new URLSearchParams();
+      if (baseUrlArg && baseUrlArg.trim()) {
+        params.set("baseUrl", baseUrlArg.trim());
+      }
+      const qs = params.toString();
+      return requestJson(api(`/manga/catalog${qs ? `?${qs}` : ""}`));
+    },
+    fetchMokuroSeriesDetail(seriesTitle: string, baseUrlArg?: string) {
+      const params = new URLSearchParams({ seriesTitle });
+      if (baseUrlArg && baseUrlArg.trim()) {
+        params.set("baseUrl", baseUrlArg.trim());
+      }
+      return requestJson(api(`/manga/catalog/series?${params.toString()}`));
+    },
+    resolveMokuroCatalogUrl(url: string, baseUrlArg?: string) {
+      return requestJson(api("/manga/catalog/resolve-url"), {
+        method: "POST",
+        body: JSON.stringify({ url, baseUrl: baseUrlArg ?? null }),
+      });
+    },
+    async importMokuroCatalogVolume(input) {
+      const res = await requestJson<ImportedMangaResult>(
+        api("/manga/catalog/import-volume"),
+        {
+          method: "POST",
+          body: JSON.stringify(input),
+        },
+      );
+      if (baseUrl) {
+        return {
+          ...res,
+          manifest: {
+            ...res.manifest,
+            pages: res.manifest.pages.map((p) =>
+              p.imageUrl.startsWith("/api/v1/")
+                ? { ...p, imageUrl: `${baseUrl}${p.imageUrl}` }
+                : p,
+            ),
+          },
+        };
+      }
+      return res;
+    },
   };
 }

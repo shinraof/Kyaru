@@ -5550,6 +5550,165 @@ export function createMockServices(): AppServices {
         createdUnit: true,
       };
     },
+    async fetchMokuroCatalog(baseUrlArg?: string) {
+      const normalized = (baseUrlArg?.trim() || "https://mokuro.moe").replace(/\/+$/, "").replace(/\/catalog$/, "");
+      const series = [
+        {
+          seriesTitle: "Yotsubato!",
+          nativeTitle: "よつばと!",
+          romajiTitle: "Yotsuba to!",
+          englishTitle: "Yotsuba&!",
+          synonyms: ["よつばと", "Yotsuba"],
+          tag: null,
+          genres: ["Comedy", "Slice of Life"],
+          anilistId: 30104,
+          malId: 104,
+          updatedAt: "2026-11-18T12:00:00Z",
+          coverUrl: null,
+        },
+        {
+          seriesTitle: "Sousou no Frieren",
+          nativeTitle: "葬送のフリーレン",
+          romajiTitle: "Sousou no Frieren",
+          englishTitle: "Frieren: Beyond Journey's End",
+          synonyms: ["フリーレン"],
+          tag: "HD Scan",
+          genres: ["Adventure", "Drama", "Fantasy"],
+          anilistId: 118586,
+          malId: 126287,
+          updatedAt: "2026-12-01T08:30:00Z",
+          coverUrl: null,
+        },
+        {
+          seriesTitle: "Bocchi the Rock! (Colored)",
+          nativeTitle: "ぼっち・ざ・ろっく!",
+          romajiTitle: "Bocchi the Rock!",
+          englishTitle: "Bocchi the Rock!",
+          synonyms: ["ぼざろ"],
+          tag: "Colored",
+          genres: ["Comedy", "Music", "Slice of Life"],
+          anilistId: 109003,
+          malId: 118568,
+          updatedAt: "2026-10-22T15:10:00Z",
+          coverUrl: null,
+        },
+      ];
+      const counts = new Map<string, number>();
+      for (const s of series) {
+        for (const g of s.genres) {
+          counts.set(g, (counts.get(g) ?? 0) + 1);
+        }
+      }
+      const genreCounts = Array.from(counts.entries())
+        .map(([name, count]) => ({ name, count }))
+        .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+      return {
+        baseUrl: normalized,
+        fetchedAtMs: Date.now(),
+        totalSeries: series.length,
+        tags: ["Colored", "HD Scan"],
+        genreCounts,
+        series,
+      };
+    },
+    async fetchMokuroSeriesDetail(seriesTitle: string, baseUrlArg?: string) {
+      const normalized = (baseUrlArg?.trim() || "https://mokuro.moe").replace(/\/+$/, "").replace(/\/catalog$/, "");
+      const catalog = await this.fetchMokuroCatalog(normalized);
+      const found = catalog.series.find(
+        (s) => s.seriesTitle.toLowerCase() === seriesTitle.trim().toLowerCase(),
+      );
+      const effectiveSeries = found?.seriesTitle ?? seriesTitle.trim();
+      const encSeries = encodeURIComponent(effectiveSeries);
+      const volNumbers = [1, 2, 3];
+      return {
+        baseUrl: normalized,
+        seriesTitle: effectiveSeries,
+        displayTitle: found?.nativeTitle ?? found?.romajiTitle ?? effectiveSeries,
+        nativeTitle: found?.nativeTitle ?? null,
+        romajiTitle: found?.romajiTitle ?? null,
+        englishTitle: found?.englishTitle ?? null,
+        tag: found?.tag ?? null,
+        anilistId: found?.anilistId ?? null,
+        malId: found?.malId ?? null,
+        volumes: volNumbers.map((n) => {
+          const pad = String(n).padStart(2, "0");
+          const volumeTitle = `${effectiveSeries} ${pad}`;
+          const encVol = encodeURIComponent(volumeTitle);
+          return {
+            volumeTitle,
+            numberLabel: String(n),
+            mokuroModified: 1733000000 + n * 86400,
+            cbzUrl: `${normalized}/mokuro-reader/${encSeries}/${encVol}.cbz`,
+            mokuroUrl: `${normalized}/mokuro-reader/${encSeries}/${encVol}.mokuro`,
+          };
+        }),
+      };
+    },
+    async resolveMokuroCatalogUrl(url: string, baseUrlArg?: string) {
+      const trimmed = url.trim();
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw new Error("Invalid URL");
+      }
+      if (parsed.hostname.toLowerCase() === "reader.mokuro.app") {
+        const fragQuery = parsed.hash.includes("?") ? parsed.hash.split("?")[1] : "";
+        const cbz = new URLSearchParams(fragQuery).get("cbz") ?? parsed.searchParams.get("cbz");
+        if (!cbz) throw new Error("reader.mokuro.app link missing ?cbz= parameter");
+        return this.resolveMokuroCatalogUrl(decodeURIComponent(cbz), baseUrlArg);
+      }
+      const cleanPath = parsed.pathname.replace(/\/+$/, "");
+      if (cleanPath.endsWith("/catalog") && parsed.hash.length > 1) {
+        return {
+          kind: "series",
+          baseUrl: `${parsed.origin}${cleanPath.slice(0, -"/catalog".length)}`,
+          seriesTitle: decodeURIComponent(parsed.hash.slice(1)),
+        };
+      }
+      const segments = parsed.pathname.split("/").filter(Boolean).map((s) => decodeURIComponent(s));
+      const last = segments[segments.length - 1] ?? "";
+      if (/\.(cbz|zip)$/i.test(last)) {
+        const stem = last.replace(/\.(cbz|zip)$/i, "");
+        const numMatch = stem.match(/(\d+(?:\.\d+)?)$/);
+        return {
+          kind: "directCbz",
+          cbzUrl: parsed.toString(),
+          mokuroUrl: /\.cbz$/i.test(last)
+            ? `${parsed.origin}${parsed.pathname.slice(0, -4)}.mokuro`
+            : null,
+          fileName: last,
+          suggestedWorkTitle: numMatch ? stem.slice(0, numMatch.index).trim() || stem : stem,
+          suggestedNumberLabel: numMatch ? String(Number(numMatch[1])) : "",
+        };
+      }
+      const mrIdx = segments.indexOf("mokuro-reader");
+      if (mrIdx >= 0 && segments[mrIdx + 1] && segments[mrIdx + 1] !== "catalog.json") {
+        const prefix = mrIdx > 0 ? `/${segments.slice(0, mrIdx).join("/")}` : "";
+        return {
+          kind: "series",
+          baseUrl: `${parsed.origin}${prefix}`,
+          seriesTitle: segments[mrIdx + 1],
+        };
+      }
+      throw new Error(
+        "Unsupported URL. Paste a mokuro.moe/catalog#<series> link, reader.mokuro.app link, or direct .cbz URL.",
+      );
+    },
+    async importMokuroCatalogVolume(input) {
+      const workTitle = input.workTitle?.trim() || input.seriesTitle?.trim() || "Catalog Manga";
+      const numberLabel = input.numberLabel?.trim() || "1";
+      const unitTitle = input.unitTitle?.trim() || input.volumeTitle?.trim() || `${workTitle} ${numberLabel}`;
+      return this.importLocalMangaPath(`/catalog/${unitTitle}.cbz`, {
+        workUid: input.workUid ?? undefined,
+        workTitle,
+        subcategory: input.subcategory ?? "Manga",
+        language: input.language ?? "Japanese",
+        unitKind: "volume",
+        numberLabel,
+        unitTitle,
+      });
+    },
   };
 }
 

@@ -339,6 +339,26 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.importLocalMangaPath(localPath, target);
       }),
+    fetchMokuroCatalog: (baseUrl) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.fetchMokuroCatalog(baseUrl);
+      }),
+    fetchMokuroSeriesDetail: (seriesTitle, baseUrl) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.fetchMokuroSeriesDetail(seriesTitle, baseUrl);
+      }),
+    resolveMokuroCatalogUrl: (url, baseUrl) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.resolveMokuroCatalogUrl(url, baseUrl);
+      }),
+    importMokuroCatalogVolume: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.importMokuroCatalogVolume(input);
+      }),
   };
 }
 

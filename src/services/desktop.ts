@@ -661,5 +661,25 @@ export function createDesktopServices(): AppServices {
         target: target ?? null,
       });
     },
+    fetchMokuroCatalog(baseUrl?: string) {
+      return invoke("fetch_mokuro_catalog_cmd", {
+        baseUrl: baseUrl ?? null,
+      });
+    },
+    fetchMokuroSeriesDetail(seriesTitle: string, baseUrl?: string) {
+      return invoke("fetch_mokuro_series_detail_cmd", {
+        seriesTitle,
+        baseUrl: baseUrl ?? null,
+      });
+    },
+    resolveMokuroCatalogUrl(url: string, baseUrl?: string) {
+      return invoke("resolve_mokuro_catalog_url_cmd", {
+        url,
+        baseUrl: baseUrl ?? null,
+      });
+    },
+    importMokuroCatalogVolume(input) {
+      return invoke("import_mokuro_catalog_volume_cmd", { input });
+    },
   };
 }

@@ -611,6 +611,18 @@ export interface AppServices {
     localPath: string,
     target?: ImportMangaTargetInput,
   ): Promise<ImportedMangaResult>;
+  fetchMokuroCatalog(baseUrl?: string): Promise<MokuroCatalogIndex>;
+  fetchMokuroSeriesDetail(
+    seriesTitle: string,
+    baseUrl?: string,
+  ): Promise<MokuroCatalogSeriesDetail>;
+  resolveMokuroCatalogUrl(
+    url: string,
+    baseUrl?: string,
+  ): Promise<MokuroCatalogUrlResolution>;
+  importMokuroCatalogVolume(
+    input: ImportMokuroCatalogVolumeInput,
+  ): Promise<ImportedMangaResult>;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -1786,3 +1798,85 @@ export interface BookshelfWork {
   boundUnitCount: number;
   units: BookshelfUnit[];
 }
+
+export interface MokuroCatalogGenreCount {
+  name: string;
+  count: number;
+}
+
+export interface MokuroCatalogSeries {
+  seriesTitle: string;
+  nativeTitle: string | null;
+  romajiTitle: string | null;
+  englishTitle: string | null;
+  synonyms: string[];
+  tag: string | null;
+  genres: string[];
+  anilistId: number | null;
+  malId: number | null;
+  updatedAt: string | null;
+  coverUrl: string | null;
+}
+
+export interface MokuroCatalogIndex {
+  baseUrl: string;
+  fetchedAtMs: number;
+  totalSeries: number;
+  tags: string[];
+  genreCounts: MokuroCatalogGenreCount[];
+  series: MokuroCatalogSeries[];
+}
+
+export interface MokuroCatalogVolume {
+  volumeTitle: string;
+  numberLabel: string;
+  mokuroModified: number | null;
+  cbzUrl: string;
+  mokuroUrl: string;
+}
+
+export interface MokuroCatalogSeriesDetail {
+  baseUrl: string;
+  seriesTitle: string;
+  displayTitle: string;
+  nativeTitle: string | null;
+  romajiTitle: string | null;
+  englishTitle: string | null;
+  tag: string | null;
+  anilistId: number | null;
+  malId: number | null;
+  volumes: MokuroCatalogVolume[];
+}
+
+export type MokuroCatalogUrlResolution =
+  | {
+      kind: "series";
+      baseUrl: string;
+      seriesTitle: string;
+    }
+  | {
+      kind: "directCbz";
+      cbzUrl: string;
+      mokuroUrl: string | null;
+      fileName: string;
+      suggestedWorkTitle: string;
+      suggestedNumberLabel: string;
+    };
+
+export interface ImportMokuroCatalogVolumeInput {
+  baseUrl?: string | null;
+  seriesTitle?: string | null;
+  volumeTitle?: string | null;
+  cbzUrl: string;
+  mokuroUrl?: string | null;
+  workUid?: string | null;
+  workTitle?: string | null;
+  workVariant?: string | null;
+  subcategory?: string | null;
+  language?: string | null;
+  numberLabel?: string | null;
+  unitTitle?: string | null;
+  anilistId?: number | null;
+  malId?: number | null;
+}
+

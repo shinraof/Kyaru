@@ -145,6 +145,8 @@ pub struct ImportMangaTargetInput {
     #[serde(default)]
     pub work_title: Option<String>,
     #[serde(default)]
+    pub work_variant: Option<String>,
+    #[serde(default)]
     pub subcategory: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
@@ -156,6 +158,8 @@ pub struct ImportMangaTargetInput {
     pub unit_title: Option<String>,
     #[serde(default)]
     pub sort_index: Option<i64>,
+    #[serde(default)]
+    pub extra_data: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1609,36 +1613,82 @@ async fn finish_manga_import(
         .map(ToString::to_string);
     let explicit_sort = target.sort_index;
 
+    let final_work_variant = target
+        .work_variant
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let initial_extra_data = target.extra_data.unwrap_or_default();
+
     let (work_detail, unit, created_work, created_unit) = db
         .write(DbPriority::High, move |conn| {
             let mut created_work = false;
             let resolved_work = if let Some(uid) = work_uid_opt.as_deref() {
                 get_work_detail(conn, uid)?
-            } else if let Some((existing_uid, _)) =
-                match_existing_reading_work_conn(conn, &final_work_title, &strip_opts_db)?
-            {
-                get_work_detail(conn, &existing_uid)?
+            } else if final_work_variant.is_empty() {
+                if let Some((existing_uid, _)) =
+                    match_existing_reading_work_conn(conn, &final_work_title, &strip_opts_db)?
+                {
+                    get_work_detail(conn, &existing_uid)?
+                } else {
+                    created_work = true;
+                    create_work(
+                        conn,
+                        &device_id,
+                        CreateWorkInput {
+                            title: final_work_title.clone(),
+                            variant: String::new(),
+                            category: MediaCategory::Reading,
+                            subcategory: final_subcategory.clone(),
+                            status: WorkStatus::Active,
+                            tracking_status: TrackingStatus::Ongoing,
+                            language: final_language.clone(),
+                            description: String::new(),
+                            cover_blob_sha256: cover_sha.clone(),
+                            character_count_target: 0,
+                            unit_count_target: 0,
+                            extra_data: initial_extra_data.clone(),
+                            tag_uids: Vec::new(),
+                        },
+                    )?
+                }
             } else {
-                created_work = true;
-                create_work(
-                    conn,
-                    &device_id,
-                    CreateWorkInput {
-                        title: final_work_title.clone(),
-                        variant: String::new(),
-                        category: MediaCategory::Reading,
-                        subcategory: final_subcategory.clone(),
-                        status: WorkStatus::Active,
-                        tracking_status: TrackingStatus::Ongoing,
-                        language: final_language.clone(),
-                        description: String::new(),
-                        cover_blob_sha256: cover_sha.clone(),
-                        character_count_target: 0,
-                        unit_count_target: 0,
-                        extra_data: BTreeMap::new(),
-                        tag_uids: Vec::new(),
-                    },
-                )?
+                let existing_variant_uid: Option<String> = conn
+                    .query_row(
+                        "SELECT uid FROM works
+                         WHERE category = 'Reading'
+                           AND lower(trim(title)) = lower(trim(?1))
+                           AND lower(trim(variant)) = lower(trim(?2))
+                         LIMIT 1",
+                        params![final_work_title, final_work_variant],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if let Some(uid) = existing_variant_uid {
+                    get_work_detail(conn, &uid)?
+                } else {
+                    created_work = true;
+                    create_work(
+                        conn,
+                        &device_id,
+                        CreateWorkInput {
+                            title: final_work_title.clone(),
+                            variant: final_work_variant.clone(),
+                            category: MediaCategory::Reading,
+                            subcategory: final_subcategory.clone(),
+                            status: WorkStatus::Active,
+                            tracking_status: TrackingStatus::Ongoing,
+                            language: final_language.clone(),
+                            description: String::new(),
+                            cover_blob_sha256: cover_sha.clone(),
+                            character_count_target: 0,
+                            unit_count_target: 0,
+                            extra_data: initial_extra_data.clone(),
+                            tag_uids: Vec::new(),
+                        },
+                    )?
+                }
             };
 
             if resolved_work.work.cover_blob_sha256.is_none() {
@@ -1875,6 +1925,98 @@ pub async fn import_local_manga(
         target,
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn import_staged_managed_manga(
+    db: &DbHandle,
+    media_store: &MediaAssetStore,
+    cover_store: &CoverStore,
+    manga_cache: &MangaCache,
+    file_name: &str,
+    managed_uri: String,
+    sha256: String,
+    mokuro_sidecar: Option<(String, Vec<u8>)>,
+    target: ImportMangaTargetInput,
+) -> Result<ImportedMangaResult, DbError> {
+    let clean_name = validate_manga_upload_file_name(file_name)?;
+    let strip_options = db.read(|conn| Ok(epub_strip_options_from_conn(conn))).await?;
+    let backing_path = media_store.resolve_managed_path(&managed_uri)?;
+    let managed_dir = media_store.dir().to_path_buf();
+    let opts_clone = strip_options.clone();
+
+    let (attached_mokuro_uri, attached_mokuro_path) = if let Some((m_name, m_bytes)) = mokuro_sidecar {
+        let store_clone = media_store.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = parse_mokuro_file_bytes(&m_bytes)?;
+            let safe_name = if m_name.to_ascii_lowercase().ends_with(".mokuro") {
+                m_name
+            } else {
+                format!("{m_name}.mokuro")
+            };
+            let (m_uri, _, _, _) = store_clone.store_uploaded_bytes(&safe_name, &m_bytes)?;
+            let m_path = store_clone.resolve_managed_path(&m_uri)?;
+            Ok::<_, DbError>((Some(m_uri), Some(m_path)))
+        })
+        .await
+        .map_err(|e| DbError::Io(std::io::Error::other(e.to_string())))??
+    } else {
+        (None, None)
+    };
+
+    let with_cover = tokio::task::spawn_blocking(move || {
+        parse_manga_from_disk(
+            &backing_path,
+            attached_mokuro_path.as_deref(),
+            Some(&managed_dir),
+            "importing",
+            &opts_clone,
+            true,
+        )
+    })
+    .await
+    .map_err(|e| DbError::Io(std::io::Error::other(e.to_string())))??;
+
+    let mut result = finish_manga_import(
+        MangaImportServices {
+            db,
+            media_store,
+            cover_store,
+            manga_cache,
+        },
+        &clean_name,
+        ImportedMangaSource::Uploaded {
+            managed_uri,
+            sha256,
+        },
+        with_cover,
+        strip_options,
+        target,
+    )
+    .await?;
+
+    if let Some(m_uri) = attached_mokuro_uri {
+        let unit_uid = result.unit.uid.clone();
+        let device_id = db.device_id().to_string();
+        let total_chars_backfill = result.manifest.total_chars as i64;
+        let updated_unit = db
+            .write(DbPriority::High, move |conn| {
+                set_unit_mokuro_uri_conn(
+                    conn,
+                    &device_id,
+                    &unit_uid,
+                    Some(m_uri),
+                    total_chars_backfill,
+                )
+            })
+            .await?;
+        manga_cache.invalidate_unit(&updated_unit.uid);
+        result.unit = updated_unit;
+        let work_uid = result.work.work.uid.clone();
+        result.work = db.read(move |conn| get_work_detail(conn, &work_uid)).await?;
+    }
+
+    Ok(result)
 }
 
 fn set_unit_mokuro_uri_conn(
