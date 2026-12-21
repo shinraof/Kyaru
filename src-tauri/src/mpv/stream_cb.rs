@@ -212,7 +212,9 @@ where
     pub fn size(&self) -> i64 {
         self.size as i64
     }
+}
 
+impl<S> StreamHandle<S> {
     /// Cancels the currently active read/seek operation (safe to call from any thread).
     pub fn cancel(&self) {
         if let Ok(tok) = self.op_cancel.lock() {
