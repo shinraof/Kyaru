@@ -180,7 +180,7 @@ export function VideoImportModal({
             }`}
           >
             <Youtube className="h-3.5 w-3.5" />
-            YouTube URL (yt-dlp)
+            YouTube URL
           </button>
           <button
             type="button"
