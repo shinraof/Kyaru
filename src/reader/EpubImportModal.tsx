@@ -3,7 +3,6 @@ import {
   AlertCircle,
   BookOpen,
   CheckCircle2,
-  FolderOpen,
   Globe,
   Images,
   Loader2,
@@ -12,7 +11,6 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { isTauriRuntime } from "../services";
 import type {
   AppServices,
   EpubImportPreview,
@@ -103,11 +101,9 @@ export function EpubImportModal({
   const [items, setItems] = useState<QueuedImportItem[]>([]);
   const [inspecting, setInspecting] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [localPathInput, setLocalPathInput] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const desktopRuntime = useMemo(() => isTauriRuntime(), []);
 
   const readingWorks = useMemo(
     () =>
@@ -305,35 +301,6 @@ export function EpubImportModal({
     },
     [enqueueEpubPreview, enqueueMangaPreview, isMangaMode, items, services],
   );
-
-  const handleInspectLocalPath = useCallback(async () => {
-    const trimmed = localPathInput.trim();
-    if (!trimmed) return;
-    setInspecting(true);
-    setGlobalError(null);
-    try {
-      if (isMangaMode) {
-        if (!isMangaArchiveName(trimmed) && !isMokuroName(trimmed)) {
-          setGlobalError("Enter a path to a .cbz, .zip, or .mokuro file.");
-          return;
-        }
-        const preview = await services.inspectLocalMangaPath(trimmed);
-        enqueueMangaPreview("local", preview, undefined, trimmed, null);
-      } else {
-        if (!isEpubName(trimmed)) {
-          setGlobalError("Enter a path to an .epub file.");
-          return;
-        }
-        const preview = await services.inspectLocalEpubPath(trimmed);
-        enqueueEpubPreview("local", preview, undefined, trimmed);
-      }
-      setLocalPathInput("");
-    } catch (err) {
-      setGlobalError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setInspecting(false);
-    }
-  }, [enqueueEpubPreview, enqueueMangaPreview, isMangaMode, localPathInput, services]);
 
   const updateItem = useCallback(
     (id: string, patch: Partial<QueuedImportItem>) => {
@@ -628,37 +595,6 @@ export function EpubImportModal({
                 }}
               />
             </div>
-
-            {desktopRuntime && (
-              <div className="mt-2 flex w-full max-w-xl items-center gap-2">
-                <FolderOpen className="h-4 w-4 shrink-0 text-[var(--m3-on-surface-variant)]" />
-                <input
-                  type="text"
-                  value={localPathInput}
-                  onChange={(e) => setLocalPathInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      void handleInspectLocalPath();
-                    }
-                  }}
-                  placeholder={
-                    isMangaMode
-                      ? "/path/to/volume.cbz or /path/to/volume.mokuro"
-                      : "/path/to/book.epub (link local file without copying)"
-                  }
-                  className="flex-1 rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] px-3 py-1.5 text-xs text-[var(--m3-on-surface)] focus:border-[var(--m3-primary)] focus:outline-none"
-                />
-                <button
-                  type="button"
-                  disabled={!localPathInput.trim() || inspecting || importing}
-                  onClick={() => void handleInspectLocalPath()}
-                  className="rounded-xl bg-[var(--m3-surface-high)] px-3 py-1.5 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)] disabled:opacity-40 cursor-pointer"
-                >
-                  Inspect Path
-                </button>
-              </div>
-            )}
           </div>
 
           {globalError && (

@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
-  FolderOpen,
   Link2,
   Trash2,
   Upload,
@@ -32,7 +31,7 @@ export interface MediaAssetBindModalProps {
   onOpenReader?: (workUid: string, unitUid: string) => void;
 }
 
-type BindTab = "upload" | "local" | "stream";
+type BindTab = "upload" | "stream";
 
 function formatByteSize(bytes: number | null | undefined): string {
   if (bytes == null || bytes < 0) return "—";
@@ -68,14 +67,6 @@ export function MediaAssetBindModal({
   const [tab, setTab] = useState<BindTab>("upload");
   const [info, setInfo] = useState<MediaAssetInfo | null>(null);
   const [epubManifest, setEpubManifest] = useState<EpubBookManifest | null>(null);
-  const [localPath, setLocalPath] = useState(
-    unit.mediaAssetUri &&
-      !unit.mediaAssetUri.startsWith("managed://") &&
-      !unit.mediaAssetUri.startsWith("http") &&
-      !unit.mediaAssetUri.startsWith("local:///")
-      ? unit.mediaAssetUri
-      : "",
-  );
   const [streamUrl, setStreamUrl] = useState(
     unit.mediaAssetUri && /^https?:\/\//i.test(unit.mediaAssetUri)
       ? unit.mediaAssetUri
@@ -131,17 +122,20 @@ export function MediaAssetBindModal({
     unit.uid,
   ]);
 
-  const applyUpdatedInfo = (nextInfo: MediaAssetInfo) => {
-    setInfo(nextInfo);
-    onUnitUpdated(
-      {
-        uid: unit.uid,
-        mediaAssetUri: nextInfo.mediaAssetUri,
-        mediaAssetSha256: nextInfo.mediaAssetSha256,
-      },
-      nextInfo,
-    );
-  };
+  const applyUpdatedInfo = useCallback(
+    (nextInfo: MediaAssetInfo) => {
+      setInfo(nextInfo);
+      onUnitUpdated(
+        {
+          uid: unit.uid,
+          mediaAssetUri: nextInfo.mediaAssetUri,
+          mediaAssetSha256: nextInfo.mediaAssetSha256,
+        },
+        nextInfo,
+      );
+    },
+    [onUnitUpdated, unit.uid],
+  );
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -149,9 +143,19 @@ export function MediaAssetBindModal({
       .subscribeFileDrop((paths) => {
         const first = paths[0];
         if (!first) return;
-        setTab("local");
-        setLocalPath(first);
+        setBusy(true);
         setError(null);
+        services
+          .bindUnitLocalMedia(unit.uid, first)
+          .then((next) => {
+            applyUpdatedInfo(next);
+          })
+          .catch((err) => {
+            setError(err instanceof Error ? err.message : String(err));
+          })
+          .finally(() => {
+            setBusy(false);
+          });
       })
       .then((fn) => {
         unlisten = fn;
@@ -160,7 +164,7 @@ export function MediaAssetBindModal({
     return () => {
       if (unlisten) unlisten();
     };
-  }, [services]);
+  }, [applyUpdatedInfo, services, unit.uid]);
 
   const handleUploadFile = async (file: File) => {
     setBusy(true);
@@ -172,25 +176,6 @@ export function MediaAssetBindModal({
         file.name,
         new Uint8Array(buffer),
       );
-      applyUpdatedInfo(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleBindLocal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = localPath.trim();
-    if (!trimmed) {
-      setError("Enter an absolute filesystem path to a media file.");
-      return;
-    }
-    setBusy(true);
-    setError(null);
-    try {
-      const next = await services.bindUnitLocalMedia(unit.uid, trimmed);
       applyUpdatedInfo(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -364,7 +349,6 @@ export function MediaAssetBindModal({
           {(
             [
               ["upload", "Upload / Drop File", Upload],
-              ["local", "Local Path", FolderOpen],
               ["stream", "Stream URL", Link2],
             ] as const
           ).map(([id, label, Icon]) => (
@@ -410,8 +394,7 @@ export function MediaAssetBindModal({
                   void handleUploadFile(dropped);
                 }
               }}
-              onClick={() => fileInputRef.current?.click()}
-              className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 py-8 text-center transition ${
+              className={`flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 py-8 text-center transition ${
                 dragActive
                   ? "border-[var(--m3-primary)] bg-[var(--m3-primary-container)]/20"
                   : "border-[var(--m3-outline-variant)] bg-[var(--m3-surface-high)]/40 hover:border-[var(--m3-primary)]/60"
@@ -424,8 +407,17 @@ export function MediaAssetBindModal({
                   : "Drop an EPUB, Manga CBZ/PDF, Video, or Audio file here"}
               </p>
               <p className="mt-1 text-xs text-[var(--m3-on-surface-variant)]">
-                Stored under media/&lt;sha256&gt;.&lt;ext&gt; (or click to browse)
+                Stored under media/&lt;sha256&gt;.&lt;ext&gt; (drag from file manager on Desktop to link in-place)
               </p>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => fileInputRef.current?.click()}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Choose File
+              </button>
               <input
                 ref={fileInputRef}
                 type="file"
@@ -436,46 +428,11 @@ export function MediaAssetBindModal({
                   if (file) {
                     void handleUploadFile(file);
                   }
+                  e.target.value = "";
                 }}
               />
             </div>
           </div>
-        )}
-
-        {tab === "local" && (
-          <form onSubmit={handleBindLocal} className="mt-4 space-y-3">
-            <div>
-              <label className="block text-xs font-medium text-[var(--m3-on-surface-variant)]">
-                Absolute File Path (In-Place Reference)
-              </label>
-              <input
-                type="text"
-                value={localPath}
-                onChange={(e) => setLocalPath(e.target.value)}
-                placeholder="/home/user/Media/Book/Volume_01.epub"
-                className="mt-1.5 w-full rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-high)] px-3 py-2 font-mono text-xs text-[var(--m3-on-surface)] focus:border-[var(--m3-primary)] focus:outline-none"
-              />
-              <p className="mt-1.5 text-[11px] text-[var(--m3-on-surface-variant)]">
-                Keeps large files in-place without duplicating disk space. On Desktop you can also drag a file directly from your file manager onto this window. Disabled automatically over LAN.
-              </p>
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="rounded-full border border-[var(--m3-outline-variant)] px-4 py-1.5 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
-              >
-                Close
-              </button>
-              <button
-                type="submit"
-                disabled={busy}
-                className="rounded-full bg-[var(--m3-primary)] px-4 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] hover:opacity-90 cursor-pointer disabled:opacity-50"
-              >
-                {busy ? "Binding..." : "Bind Local File"}
-              </button>
-            </div>
-          </form>
         )}
 
         {tab === "stream" && (

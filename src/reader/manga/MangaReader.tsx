@@ -1301,13 +1301,6 @@ export function MangaReader({
             const next = await services.attachUnitUploadedMokuro(unit.uid, file);
             setManifest(next);
           }}
-          onAttachLocalMokuro={async (localPath) => {
-            const next = await services.attachUnitLocalMokuro(
-              unit.uid,
-              localPath,
-            );
-            setManifest(next);
-          }}
           onDetachMokuro={async () => {
             const next = await services.detachUnitMokuro(unit.uid);
             setManifest(next);

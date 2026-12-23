@@ -12,7 +12,6 @@ import {
   Trash2,
 } from "lucide-react";
 import { formatDuration } from "../../dashboard/formatters";
-import { isTauriRuntime } from "../../services";
 import type {
   LiveStatsSnapshot,
   MangaMokuroSource,
@@ -867,7 +866,6 @@ export interface MangaMediaSheetProps {
   onSelectUnit?: (unitUid: string) => void;
   onOpenBindModal?: () => void;
   onAttachUploadedMokuro: (file: File) => Promise<void>;
-  onAttachLocalMokuro: (localPath: string) => Promise<void>;
   onDetachMokuro: () => Promise<void>;
   onClose: () => void;
 }
@@ -880,13 +878,10 @@ export function MangaMediaSheet({
   onSelectUnit,
   onOpenBindModal,
   onAttachUploadedMokuro,
-  onAttachLocalMokuro,
   onDetachMokuro,
   onClose,
 }: MangaMediaSheetProps) {
-  const desktopRuntime = isTauriRuntime();
   const fileRef = useRef<HTMLInputElement>(null);
-  const [localPath, setLocalPath] = useState("");
   const [busy, setBusy] = useState(false);
   const [sidecarError, setSidecarError] = useState<string | null>(null);
 
@@ -1042,35 +1037,6 @@ export function MangaMediaSheet({
             </button>
           )}
         </div>
-
-        {desktopRuntime && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!localPath.trim()) return;
-              void runSidecarAction(async () => {
-                await onAttachLocalMokuro(localPath.trim());
-                setLocalPath("");
-              });
-            }}
-            className="flex items-center gap-2"
-          >
-            <input
-              type="text"
-              value={localPath}
-              onChange={(e) => setLocalPath(e.target.value)}
-              placeholder="/path/to/volume.mokuro"
-              className="min-w-0 flex-1 rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface-lowest)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--m3-on-surface)] focus:border-[var(--m3-primary)] focus:outline-none"
-            />
-            <button
-              type="submit"
-              disabled={busy || !localPath.trim()}
-              className="rounded-xl bg-[var(--m3-surface-high)] px-3 py-1.5 text-xs font-semibold text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)] disabled:opacity-40 cursor-pointer"
-            >
-              Link
-            </button>
-          </form>
-        )}
       </div>
 
       {onOpenBindModal && (

@@ -251,7 +251,7 @@ export function WatchView({
   };
 
   return (
-    <div className="mx-auto w-full max-w-7xl space-y-6 px-5 py-6 sm:px-8">
+    <div className="mx-auto w-full max-w-7xl space-y-5 px-5 py-6 sm:px-8">
       {/* Hidden subtitle file picker for per-episode Attach Subtitles */}
       <input
         ref={subInputRef}
@@ -265,14 +265,14 @@ export function WatchView({
         }}
       />
 
-      {/* Header */}
+      {/* Unified Header */}
       <header className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex min-w-0 items-center gap-2.5">
           {selectedShow && (
             <button
               type="button"
               onClick={() => setSelectedWorkUid(null)}
-              className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3 py-1.5 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               All Shows
@@ -292,36 +292,14 @@ export function WatchView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {!selectedShow && (
-            <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--m3-on-surface-variant)]" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Filter shows..."
-                className="w-44 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] py-1.5 pr-3 pl-8 text-xs text-[var(--m3-on-surface)] sm:w-56"
-              />
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setShowImportModal(true)}
-            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-2 text-xs font-semibold text-[var(--m3-on-primary)] shadow-sm transition hover:opacity-95 cursor-pointer"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            Import Video
-          </button>
-
           {services.torrentsSupported && (
             <button
               type="button"
               onClick={() => setShowDownloads(true)}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 py-2 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" />
-              Downloads
+              <span>Downloads</span>
               {activeDownloadCount > 0 && (
                 <span className="rounded-full bg-[var(--m3-primary)] px-1.5 text-[10px] font-bold text-[var(--m3-on-primary)]">
                   {activeDownloadCount}
@@ -335,18 +313,46 @@ export function WatchView({
               type="button"
               disabled={relinking}
               onClick={() => void handleRelinkShowFolder(selectedShow.uid)}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 py-2 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
             >
               {relinking ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <FolderSync className="h-3.5 w-3.5" />
               )}
-              Relink Folder
+              <span>Relink Folder</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => setShowImportModal(true)}
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold text-[var(--m3-on-primary)] shadow-sm transition hover:opacity-90 cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>Import Video</span>
+          </button>
         </div>
       </header>
+
+      {/* Unified Search Row */}
+      {!selectedShow && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="relative flex min-w-[200px] max-w-md flex-1 items-center">
+            <Search className="pointer-events-none absolute left-3.5 h-3.5 w-3.5 text-[var(--m3-on-surface-variant)]" />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter shows..."
+              className="h-9 w-full rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] pl-9 pr-14 text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:border-[var(--m3-primary)] focus:outline-none"
+            />
+            <span className="m3-display-num absolute right-2 rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[11px] font-medium text-[var(--m3-on-surface-variant)]">
+              {filteredShows.length}
+            </span>
+          </div>
+        </div>
+      )}
 
       {error && (
         <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
@@ -476,10 +482,10 @@ export function WatchView({
           <button
             type="button"
             onClick={() => setShowImportModal(true)}
-            className="mt-5 inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-5 py-2.5 text-xs font-semibold text-[var(--m3-on-primary)] cursor-pointer"
+            className="mt-5 inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold text-[var(--m3-on-primary)] shadow-sm transition hover:opacity-90 cursor-pointer"
           >
-            <Plus className="h-4 w-4" />
-            Import Video
+            <Plus className="h-3.5 w-3.5" />
+            <span>Import Video</span>
           </button>
         </div>
       ) : (

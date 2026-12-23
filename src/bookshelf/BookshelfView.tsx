@@ -264,7 +264,7 @@ export function BookshelfView({
 
   if (selectedSeries) {
     return (
-      <div className="mx-auto max-w-5xl space-y-5 px-4 py-5 sm:px-6">
+      <div className="mx-auto w-full max-w-7xl space-y-5 px-5 py-6 sm:px-8">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <button
             type="button"
@@ -273,9 +273,9 @@ export function BookshelfView({
               setShowRelinkBar(false);
               setRelinkNotice(null);
             }}
-            className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-4 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
           >
-            <ArrowLeft className="h-4 w-4" />
+            <ArrowLeft className="h-3.5 w-3.5" />
             <span>Bookshelf</span>
           </button>
 
@@ -286,9 +286,9 @@ export function BookshelfView({
                 setShowRelinkBar((v) => !v);
                 setRelinkNotice(null);
               }}
-              className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
             >
-              <FolderSync className="h-4 w-4" />
+              <FolderSync className="h-3.5 w-3.5" />
               <span>Relink Folder</span>
             </button>
             <button
@@ -296,12 +296,12 @@ export function BookshelfView({
               onClick={() =>
                 void openImportModal(isMangaWork(selectedSeries) ? "manga" : "novel")
               }
-              className="m3-fab inline-flex h-10 items-center gap-1.5 px-4 text-xs font-semibold cursor-pointer"
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold text-[var(--m3-on-primary)] shadow-sm transition hover:opacity-90 cursor-pointer"
             >
               {isMangaWork(selectedSeries) ? (
-                <Images className="h-4 w-4" />
+                <Images className="h-3.5 w-3.5" />
               ) : (
-                <BookOpen className="h-4 w-4" />
+                <BookOpen className="h-3.5 w-3.5" />
               )}
               <span>
                 {isMangaWork(selectedSeries) ? "Import Manga" : "Import Novel"}
@@ -509,18 +509,44 @@ export function BookshelfView({
   }
 
   return (
-    <div className="flex min-h-full flex-col">
-      {/* Unified 40px M3 Tonal Bookshelf Toolbar */}
-      <div className="sticky top-0 z-20 space-y-2.5 border-b border-[var(--m3-outline-variant)]/25 bg-[var(--m3-surface-lowest)]/95 px-4 py-3.5 backdrop-blur-md sm:px-6">
+    <div className="mx-auto w-full max-w-7xl space-y-5 px-5 py-6 sm:px-8">
+      {/* Unified Header */}
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold tracking-tight text-[var(--m3-on-surface)]">
+          Library
+        </h1>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void openImportModal("novel")}
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold text-[var(--m3-on-primary)] shadow-sm transition hover:opacity-90 cursor-pointer"
+          >
+            <BookOpen className="h-3.5 w-3.5" />
+            <span>Import Novel</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void openImportModal("manga")}
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold text-[var(--m3-on-primary)] shadow-sm transition hover:opacity-90 cursor-pointer"
+          >
+            <Images className="h-3.5 w-3.5" />
+            <span>Import Manga</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Unified Search & Controls Row */}
+      <div className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="relative flex min-w-[220px] max-w-lg flex-1 items-center">
-            <Search className="pointer-events-none absolute left-3.5 h-4 w-4 text-[var(--m3-on-surface-variant)]" />
+          <div className="relative flex min-w-[200px] max-w-md flex-1 items-center">
+            <Search className="pointer-events-none absolute left-3.5 h-3.5 w-3.5 text-[var(--m3-on-surface-variant)]" />
             <input
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search books & manga..."
-              className="h-10 w-full rounded-full bg-[var(--m3-surface-high)] pl-10 pr-20 text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:outline-none focus:ring-2 focus:ring-[var(--m3-primary)] sm:text-sm"
+              className="h-9 w-full rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] pl-9 pr-16 text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:border-[var(--m3-primary)] focus:outline-none"
             />
             <div className="absolute right-2 flex items-center gap-1">
               {searchQuery && (
@@ -528,12 +554,12 @@ export function BookshelfView({
                   type="button"
                   onClick={() => setSearchQuery("")}
                   aria-label="Clear search"
-                  className="rounded-full p-1 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
+                  className="rounded-full p-1 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
               )}
-              <span className="m3-display-num rounded-full bg-[var(--m3-surface-highest)] px-2.5 py-0.5 text-xs font-medium text-[var(--m3-on-surface-variant)]">
+              <span className="m3-display-num rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[11px] font-medium text-[var(--m3-on-surface-variant)]">
                 {filteredBooks.length}
               </span>
             </div>
@@ -541,7 +567,7 @@ export function BookshelfView({
 
           <div className="flex flex-wrap items-center gap-2">
             <div
-              className="m3-connected-group h-10 text-xs"
+              className="inline-flex h-9 items-center gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-1 text-xs"
               role="group"
               aria-label="Bookshelf sort"
             >
@@ -549,7 +575,11 @@ export function BookshelfView({
                 type="button"
                 data-active={prefs.sortBy === "recent"}
                 onClick={() => updatePrefs({ sortBy: "recent" })}
-                className="m3-connected-btn h-8 px-3 cursor-pointer"
+                className={`h-7 rounded-full px-3 font-medium transition cursor-pointer ${
+                  prefs.sortBy === "recent"
+                    ? "bg-[var(--m3-primary)] text-[var(--m3-on-primary)]"
+                    : "text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
+                }`}
               >
                 Recent
               </button>
@@ -557,14 +587,18 @@ export function BookshelfView({
                 type="button"
                 data-active={prefs.sortBy === "title"}
                 onClick={() => updatePrefs({ sortBy: "title" })}
-                className="m3-connected-btn h-8 px-3 cursor-pointer"
+                className={`h-7 rounded-full px-3 font-medium transition cursor-pointer ${
+                  prefs.sortBy === "title"
+                    ? "bg-[var(--m3-primary)] text-[var(--m3-on-primary)]"
+                    : "text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
+                }`}
               >
                 Title
               </button>
             </div>
 
             <div
-              className="hidden h-10 items-center rounded-full bg-[var(--m3-surface-high)] px-1 text-xs sm:inline-flex"
+              className="hidden h-9 items-center rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-1 text-xs sm:inline-flex"
               aria-label="Cover zoom"
             >
               <button
@@ -572,7 +606,7 @@ export function BookshelfView({
                 disabled={prefs.gridZoom <= MIN_ZOOM}
                 onClick={() => updatePrefs({ gridZoom: prefs.gridZoom - ZOOM_STEP })}
                 aria-label="Zoom out covers"
-                className="rounded-full p-1.5 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] disabled:opacity-40 cursor-pointer"
+                className="rounded-full p-1.5 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] disabled:opacity-40 cursor-pointer"
               >
                 <Minus className="h-3.5 w-3.5" />
               </button>
@@ -589,34 +623,17 @@ export function BookshelfView({
                 disabled={prefs.gridZoom >= MAX_ZOOM}
                 onClick={() => updatePrefs({ gridZoom: prefs.gridZoom + ZOOM_STEP })}
                 aria-label="Zoom in covers"
-                className="rounded-full p-1.5 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] disabled:opacity-40 cursor-pointer"
+                className="rounded-full p-1.5 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] disabled:opacity-40 cursor-pointer"
               >
                 <Plus className="h-3.5 w-3.5" />
               </button>
             </div>
-
-            <button
-              type="button"
-              onClick={() => void openImportModal("novel")}
-              className="m3-fab inline-flex h-10 items-center gap-1.5 px-3.5 text-xs font-semibold cursor-pointer"
-            >
-              <BookOpen className="h-4 w-4" />
-              <span>Import Novel</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void openImportModal("manga")}
-              className="m3-fab inline-flex h-10 items-center gap-1.5 px-3.5 text-xs font-semibold cursor-pointer"
-            >
-              <Images className="h-4 w-4" />
-              <span>Import Manga</span>
-            </button>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div
-            className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap"
+            className="flex flex-wrap items-center gap-1.5"
             role="group"
             aria-label="Format filter"
           >
@@ -631,10 +648,10 @@ export function BookshelfView({
                 key={id}
                 type="button"
                 onClick={() => updatePrefs({ formatFilter: id })}
-                className={`h-9 shrink-0 rounded-full px-3.5 font-medium transition cursor-pointer ${
+                className={`h-8 shrink-0 rounded-full px-3.5 font-medium transition cursor-pointer ${
                   prefs.formatFilter === id
                     ? "bg-[var(--m3-primary-container)] font-semibold text-[var(--m3-on-primary-container)]"
-                    : "bg-[var(--m3-surface-high)] text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
+                    : "border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
                 }`}
               >
                 {label}
@@ -643,7 +660,7 @@ export function BookshelfView({
           </div>
 
           <div
-            className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap"
+            className="flex flex-wrap items-center gap-1.5"
             role="group"
             aria-label="Bookmark filter"
           >
@@ -659,10 +676,10 @@ export function BookshelfView({
                 key={id}
                 type="button"
                 onClick={() => updatePrefs({ progressFilter: id })}
-                className={`h-9 shrink-0 rounded-full px-3.5 font-medium transition cursor-pointer ${
+                className={`h-8 shrink-0 rounded-full px-3.5 font-medium transition cursor-pointer ${
                   prefs.progressFilter === id
-                    ? "bg-[var(--m3-surface-highest)] font-semibold text-[var(--m3-on-surface)] ring-1 ring-[var(--m3-primary)]/40"
-                    : "bg-[var(--m3-surface-high)] text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
+                    ? "bg-[var(--m3-primary-container)] font-semibold text-[var(--m3-on-primary-container)]"
+                    : "border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
                 }`}
               >
                 {label}
@@ -673,13 +690,13 @@ export function BookshelfView({
       </div>
 
       {error && (
-        <div className="mx-4 mt-4 rounded-2xl bg-[var(--m3-error)]/15 px-4 py-2.5 text-xs text-[var(--m3-error)] sm:mx-6">
+        <div className="rounded-2xl bg-[var(--m3-error)]/15 px-4 py-2.5 text-xs text-[var(--m3-error)]">
           {error}
         </div>
       )}
 
       {/* 2:3 Poster Bookshelf Grid */}
-      <div className="flex-1 px-4 py-6 sm:px-6">
+      <div className="flex-1 pt-1">
         {loading ? (
           <div className="py-12 text-center text-sm text-[var(--m3-on-surface-variant)]">
             Loading bookshelf...
@@ -701,17 +718,17 @@ export function BookshelfView({
               <button
                 type="button"
                 onClick={() => void openImportModal("novel")}
-                className="m3-fab inline-flex h-10 items-center gap-1.5 px-4 text-xs font-semibold cursor-pointer"
+                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold text-[var(--m3-on-primary)] shadow-sm transition hover:opacity-90 cursor-pointer"
               >
-                <BookOpen className="h-4 w-4" />
+                <BookOpen className="h-3.5 w-3.5" />
                 <span>Import Novel</span>
               </button>
               <button
                 type="button"
                 onClick={() => void openImportModal("manga")}
-                className="m3-fab inline-flex h-10 items-center gap-1.5 px-4 text-xs font-semibold cursor-pointer"
+                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold text-[var(--m3-on-primary)] shadow-sm transition hover:opacity-90 cursor-pointer"
               >
-                <Images className="h-4 w-4" />
+                <Images className="h-3.5 w-3.5" />
                 <span>Import Manga</span>
               </button>
             </div>
