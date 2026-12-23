@@ -293,6 +293,7 @@ jobs:
       - name: Generate checksums and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG_NAME: ${{ inputs.tag_name }}
@@ -357,13 +358,14 @@ jobs:
           EOF
 
           RELEASE_TITLE="Kyaru ${TAG_NAME} (Linux AppImage + Android arm64 APK)"
-          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+          if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
               "${APPIMAGE_FILE}" \
               "${APK_FILE}" \
               release-artifacts/SHA256SUMS.txt \
               --clobber
-            EDIT_ARGS=(--title "${RELEASE_TITLE}" --notes-file "${NOTES_FILE}")
+            EDIT_ARGS=(--repo "${GITHUB_REPOSITORY}" --title "${RELEASE_TITLE}" --notes-file "${NOTES_FILE}")
             if [ "${IS_PRERELEASE}" = "true" ]; then
               EDIT_ARGS+=(--prerelease)
             else
@@ -372,6 +374,7 @@ jobs:
             gh release edit "${TAG_NAME}" "${EDIT_ARGS[@]}"
           else
             CREATE_ARGS=(
+              --repo "${GITHUB_REPOSITORY}"
               --target "${GITHUB_SHA}"
               --title "${RELEASE_TITLE}"
               --notes-file "${NOTES_FILE}"
