@@ -1541,11 +1541,17 @@ pub async fn get_dictionary_config_cmd(
 #[tauri::command]
 pub async fn update_dictionary_config_cmd(
     db: State<'_, DbHandle>,
+    hachidori: State<'_, crate::hachidori::HachidoriHostController>,
     config: crate::dictionary::DictionaryConfig,
 ) -> Result<crate::dictionary::DictionaryConfig, DbError> {
     let device_id = db.device_id().to_string();
-    db.write(DbPriority::High, move |conn| config.save(conn, &device_id))
-        .await
+    let saved = db
+        .write(DbPriority::High, move |conn| config.save(conn, &device_id))
+        .await?;
+    if crate::hachidori::installed_extension_version(hachidori.root_dir()).is_some() {
+        hachidori.start_or_restart(saved.embedded_port).await;
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -2036,4 +2042,61 @@ pub async fn browse_anki_note_cmd(
     note_id: i64,
 ) -> Result<(), DbError> {
     crate::dictionary::browse_anki_note(db.inner(), note_id).await
+}
+
+#[tauri::command]
+pub async fn get_embedded_hachidori_status_cmd(
+    db: State<'_, DbHandle>,
+    hachidori: State<'_, crate::hachidori::HachidoriHostController>,
+) -> Result<crate::hachidori::EmbeddedHachidoriStatus, DbError> {
+    let port = db
+        .read(crate::dictionary::DictionaryConfig::load)
+        .await?
+        .embedded_port;
+    Ok(hachidori.status(port, false))
+}
+
+#[tauri::command]
+pub async fn install_embedded_hachidori_cmd(
+    db: State<'_, DbHandle>,
+    hachidori: State<'_, crate::hachidori::HachidoriHostController>,
+) -> Result<crate::hachidori::EmbeddedHachidoriStatus, DbError> {
+    crate::hachidori::install_from_official_release(hachidori.root_dir()).await?;
+    let port = db
+        .read(crate::dictionary::DictionaryConfig::load)
+        .await?
+        .embedded_port;
+    hachidori.start_or_restart(port).await;
+    Ok(hachidori.status(port, false))
+}
+
+#[tauri::command]
+pub async fn import_embedded_hachidori_zip_cmd(
+    db: State<'_, DbHandle>,
+    hachidori: State<'_, crate::hachidori::HachidoriHostController>,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<crate::hachidori::EmbeddedHachidoriStatus, DbError> {
+    let _ = file_name;
+    crate::hachidori::install_from_zip_bytes(hachidori.root_dir(), &bytes).await?;
+    let port = db
+        .read(crate::dictionary::DictionaryConfig::load)
+        .await?
+        .embedded_port;
+    hachidori.start_or_restart(port).await;
+    Ok(hachidori.status(port, false))
+}
+
+#[tauri::command]
+pub async fn uninstall_embedded_hachidori_cmd(
+    db: State<'_, DbHandle>,
+    hachidori: State<'_, crate::hachidori::HachidoriHostController>,
+) -> Result<crate::hachidori::EmbeddedHachidoriStatus, DbError> {
+    hachidori.stop().await;
+    crate::hachidori::uninstall_extension(hachidori.root_dir())?;
+    let port = db
+        .read(crate::dictionary::DictionaryConfig::load)
+        .await?
+        .embedded_port;
+    Ok(hachidori.status(port, false))
 }

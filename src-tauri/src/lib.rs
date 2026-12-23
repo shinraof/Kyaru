@@ -6,6 +6,7 @@ pub mod csv_import;
 pub mod db;
 pub mod dictionary;
 pub mod goals;
+pub mod hachidori;
 pub mod http_server;
 pub mod epub;
 pub mod manga;
@@ -699,12 +700,12 @@ pub fn run() {
                 torrents_boot.resume_on_startup().await;
             });
 
-            app.manage(db);
+            app.manage(db.clone());
             app.manage(covers);
             app.manage(media_assets);
             app.manage(epub_cache);
             app.manage(manga_cache);
-            app.manage(telemetry);
+            app.manage(telemetry.clone());
             app.manage(sync);
             let mut mpv_resource_dirs = Vec::new();
             if let Ok(res_dir) = app.path().resource_dir() {
@@ -730,9 +731,30 @@ pub fn run() {
                 }
             });
 
+            let hachidori = crate::hachidori::HachidoriHostController::new(
+                app_data_dir.join("hachidori"),
+                db.clone(),
+                telemetry.clone(),
+            );
+            let hachidori_boot = hachidori.clone();
+            let db_hachidori_boot = db.clone();
+            tauri::async_runtime::spawn(async move {
+                if crate::hachidori::installed_extension_version(hachidori_boot.root_dir())
+                    .is_some()
+                {
+                    let port = db_hachidori_boot
+                        .read(crate::dictionary::DictionaryConfig::load)
+                        .await
+                        .map(|c| c.embedded_port)
+                        .unwrap_or(crate::dictionary::DEFAULT_EMBEDDED_HACHIDORI_PORT);
+                    hachidori_boot.start_or_restart(port).await;
+                }
+            });
+
             app.manage(http_server);
             app.manage(torrents);
             app.manage(native_video);
+            app.manage(hachidori);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -871,6 +893,10 @@ pub fn run() {
             commands::capture_cue_avif_cmd,
             commands::update_last_anki_card_cmd,
             commands::browse_anki_note_cmd,
+            commands::get_embedded_hachidori_status_cmd,
+            commands::install_embedded_hachidori_cmd,
+            commands::import_embedded_hachidori_zip_cmd,
+            commands::uninstall_embedded_hachidori_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Kyaru")

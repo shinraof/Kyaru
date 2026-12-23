@@ -695,6 +695,14 @@ export interface AppServices {
     input: UpdateLastAnkiCardInput,
   ): Promise<UpdateLastAnkiCardResult>;
   browseAnkiNote(noteId: number): Promise<void>;
+  // Embedded Hachidori (hoshidicts Wasm) runtime lifecycle
+  getEmbeddedHachidoriStatus(): Promise<EmbeddedHachidoriStatus>;
+  installEmbeddedHachidori(): Promise<EmbeddedHachidoriStatus>;
+  importEmbeddedHachidoriZip(
+    fileName: string,
+    bytes: number[],
+  ): Promise<EmbeddedHachidoriStatus>;
+  uninstallEmbeddedHachidori(): Promise<EmbeddedHachidoriStatus>;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -1960,13 +1968,49 @@ export type DictionaryTriggerMode =
   | "hover"
   | "click";
 
+export type DictionaryMode = "embedded" | "relay";
+
 export interface DictionaryConfig {
   enabled: boolean;
+  mode: DictionaryMode;
+  embeddedPort: number;
   endpoint: string;
   scanLength: number;
   triggerMode: DictionaryTriggerMode;
   ankiDeck: string;
   ankiModel: string;
+}
+
+export interface EmbeddedHachidoriStatus {
+  installed: boolean;
+  version: string | null;
+  pinnedVersion: string;
+  running: boolean;
+  origin: string | null;
+  hostUrl: string | null;
+  settingsUrl: string | null;
+  port: number;
+  extDir: string | null;
+  lastError: string | null;
+}
+
+export interface EmbeddedHachidoriEngineDictionary {
+  id: string;
+  title: string;
+  revision: string | null;
+  enabled: boolean;
+  termCount: number;
+}
+
+export interface EmbeddedHachidoriEngineStatus {
+  ready: boolean;
+  loading: boolean;
+  dictionaryCount: number;
+  storageBackend: string | null;
+  threaded: boolean | null;
+  version: string | null;
+  dictionaries: EmbeddedHachidoriEngineDictionary[];
+  error: string | null;
 }
 
 export interface DictionaryPackageInfo {

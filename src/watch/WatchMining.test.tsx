@@ -216,9 +216,11 @@ describe("VideoPlayer Watch mining & Update Last Card", () => {
       }),
       getDictionaryConfig: vi.fn().mockResolvedValue({
         enabled: true,
+        mode: "relay" as const,
+        embeddedPort: 19638,
+        endpoint: "http://127.0.0.1:19633",
         triggerMode: "shift_hover" as const,
         scanLength: 16,
-        ankiConnectUrl: "http://127.0.0.1:8765",
         ankiDeck: "Mining",
         ankiModel: "Lapis",
       }),

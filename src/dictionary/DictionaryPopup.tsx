@@ -14,6 +14,7 @@ import type {
   DictionaryLookupResponse,
   DictionaryMineResult,
 } from "../services/types";
+import { useHachidoriRuntime } from "./embeddedRuntime";
 
 export interface DictionaryPopupAnchor {
   x: number;
@@ -66,6 +67,12 @@ export function DictionaryPopup({
   recordTelemetry = true,
   inline = false,
 }: DictionaryPopupProps) {
+  const embedded = useHachidoriRuntime();
+  const useEmbedded = Boolean(embedded?.isEmbeddedMode);
+  const embeddedInstalled = Boolean(embedded?.hostStatus?.installed);
+  const embeddedScanLength = embedded?.config?.scanLength;
+  const embeddedLookupTerms = embedded?.lookupTerms;
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<DictionaryLookupResponse | null>(null);
@@ -78,7 +85,7 @@ export function DictionaryPopup({
   const topEntryRef = useRef<DictionaryEntry | null>(null);
   const popupRef = useRef<HTMLDivElement | null>(null);
 
-  // Fetch lookup from Hachidori Relay / Yomitan API
+  // Fetch lookup from Embedded Hachidori (hoshidicts Wasm) or Hachidori Relay / Yomitan API
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -98,24 +105,7 @@ export function DictionaryPopup({
         .catch(() => {});
     }
 
-    void services
-      .lookupDictionaryTerms({ text: context.query })
-      .then((res) => {
-        if (!cancelled) {
-          setResult(res);
-          topEntryRef.current = res.entries[0] ?? null;
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-
-    return () => {
+    const cleanupTelemetry = () => {
       cancelled = true;
       if (recordTelemetry) {
         const dwellMs = Math.max(0, Date.now() - openedAtRef.current);
@@ -141,6 +131,51 @@ export function DictionaryPopup({
           .catch(() => {});
       }
     };
+
+    if (useEmbedded) {
+      if (!embeddedInstalled || !embeddedLookupTerms) {
+        setError(
+          "Embedded Hachidori is not installed yet. Open Settings → Hachidori to install it (or switch to External Relay).",
+        );
+        setLoading(false);
+        return cleanupTelemetry;
+      }
+
+      void embeddedLookupTerms(context.query, embeddedScanLength)
+        .then((res) => {
+          if (!cancelled) {
+            setResult(res);
+            topEntryRef.current = res.entries[0] ?? null;
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setError(err instanceof Error ? err.message : String(err));
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    } else {
+      void services
+        .lookupDictionaryTerms({ text: context.query })
+        .then((res) => {
+          if (!cancelled) {
+            setResult(res);
+            topEntryRef.current = res.entries[0] ?? null;
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setError(err instanceof Error ? err.message : String(err));
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }
+
+    return cleanupTelemetry;
   }, [
     services,
     context.query,
@@ -148,6 +183,10 @@ export function DictionaryPopup({
     context.workUid,
     context.unitUid,
     recordTelemetry,
+    useEmbedded,
+    embeddedInstalled,
+    embeddedScanLength,
+    embeddedLookupTerms,
   ]);
 
   // Dismiss on Escape or click outside (floating mode only)
@@ -274,17 +313,23 @@ export function DictionaryPopup({
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-8 text-[var(--m3-on-surface-variant)]">
             <Loader2 className="h-4 w-4 animate-spin text-[var(--m3-primary)]" />
-            Looking up via Hachidori Relay...
+            {useEmbedded
+              ? "Looking up via Embedded Hachidori (hoshidicts Wasm)..."
+              : "Looking up via Hachidori Relay..."}
           </div>
         ) : error ? (
           <div className="space-y-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-[11px] text-amber-200">
             <div className="flex items-center gap-1.5 font-semibold">
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-              Hachidori Relay / Yomitan API unreachable
+              {useEmbedded
+                ? "Embedded Hachidori (hoshidicts Wasm) unavailable"
+                : "Hachidori Relay / Yomitan API unreachable"}
             </div>
             <p className="text-[var(--m3-on-surface-variant)]">{error}</p>
             <p className="text-[10px] text-[var(--m3-on-surface-variant)]">
-              Make sure Anki is open with the Hachidori Relay add-on (or Yomitan API) running, or configure the endpoint in Settings → Reader &amp; Import.
+              {useEmbedded
+                ? "Open Settings → Hachidori to install the embedded runtime, import a Yomitan dictionary (.zip), or switch to External Relay."
+                : "Make sure Anki is open with the Hachidori Relay add-on (or Yomitan API) running, or configure the endpoint in Settings → Hachidori."}
             </p>
           </div>
         ) : !result || result.entries.length === 0 ? (

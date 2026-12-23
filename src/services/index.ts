@@ -556,6 +556,26 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.browseAnkiNote(noteId);
       }),
+    getEmbeddedHachidoriStatus: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getEmbeddedHachidoriStatus();
+      }),
+    installEmbeddedHachidori: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.installEmbeddedHachidori();
+      }),
+    importEmbeddedHachidoriZip: (fileName, bytes) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.importEmbeddedHachidoriZip(fileName, bytes);
+      }),
+    uninstallEmbeddedHachidori: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.uninstallEmbeddedHachidori();
+      }),
   };
 }
 

@@ -64,6 +64,8 @@ pub(crate) struct AppState {
     pub(crate) manga_cache: crate::manga::MangaCache,
     pub(crate) telemetry: TelemetryRuntime,
     pub(crate) sync: crate::sync::SyncController,
+    pub(crate) hachidori_root: std::path::PathBuf,
+    pub(crate) hachidori_token: String,
     pub(crate) http_client: reqwest::Client,
     pub(crate) scope: ApiScope,
     pub(crate) allow_lan: bool,
@@ -253,6 +255,13 @@ pub fn build_router_with_services(
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap_or_default();
+    let hachidori_root = db
+        .path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| FsPath::new("."))
+        .join("hachidori");
+    let hachidori_token = crate::hachidori::new_session_token();
     let state = AppState {
         db,
         covers,
@@ -261,6 +270,8 @@ pub fn build_router_with_services(
         manga_cache: crate::manga::MangaCache::new(),
         telemetry,
         sync,
+        hachidori_root: hachidori_root.clone(),
+        hachidori_token: hachidori_token.clone(),
         http_client,
         scope: opts.scope,
         allow_lan: opts.allow_lan,
@@ -578,6 +589,33 @@ pub fn build_router_with_services(
             .route(
                 "/api/v1/video/youtube/import",
                 post(import_youtube_video_handler),
+            )
+            .route(
+                "/api/v1/dictionary/embedded/status",
+                get(get_embedded_hachidori_status_handler),
+            )
+            .route(
+                "/api/v1/dictionary/embedded/install",
+                post(install_embedded_hachidori_handler),
+            )
+            .route(
+                "/api/v1/dictionary/embedded/import-zip",
+                post(import_embedded_hachidori_zip_handler)
+                    .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            )
+            .route(
+                "/api/v1/dictionary/embedded",
+                delete(uninstall_embedded_hachidori_handler),
+            )
+            .nest_service(
+                "/hachidori",
+                crate::hachidori::build_hachidori_router(
+                    crate::hachidori::ext_dir_for(&state.hachidori_root),
+                    state.db.clone(),
+                    state.telemetry.clone(),
+                    state.hachidori_token.clone(),
+                    "/hachidori".to_string(),
+                ),
             );
     }
 
@@ -1083,7 +1121,10 @@ async fn anki_proxy(
     Json(body): Json<serde_json::Value>,
 ) -> Result<Response, ApiError> {
     let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
-    if state.scope == ApiScope::Automation && !SAFE_ANKI_ACTIONS.contains(&action) {
+    if state.scope == ApiScope::Automation
+        && !SAFE_ANKI_ACTIONS.contains(&action)
+        && !crate::hachidori::is_safe_anki_action_payload(&body)
+    {
         return Ok((
             StatusCode::FORBIDDEN,
             Json(ErrorBody {
@@ -2971,6 +3012,91 @@ async fn update_dictionary_config_handler(
         .write(DbPriority::High, move |conn| config.save(conn, &device_id))
         .await?;
     Ok(Json(saved))
+}
+
+fn web_embedded_hachidori_status(
+    state: &AppState,
+    port: u16,
+) -> crate::hachidori::EmbeddedHachidoriStatus {
+    let version = crate::hachidori::installed_extension_version(&state.hachidori_root);
+    let installed = version.is_some();
+    let ext_dir = if state.allow_lan || !installed {
+        None
+    } else {
+        Some(
+            crate::hachidori::ext_dir_for(&state.hachidori_root)
+                .to_string_lossy()
+                .to_string(),
+        )
+    };
+    crate::hachidori::EmbeddedHachidoriStatus {
+        installed,
+        version,
+        pinned_version: crate::hachidori::HACHIDORI_VERSION.to_string(),
+        running: installed,
+        origin: None,
+        host_url: installed.then(|| "/hachidori/__kyaru_host.html".to_string()),
+        settings_url: installed.then(|| "/hachidori/settings.html".to_string()),
+        port,
+        ext_dir,
+        last_error: None,
+    }
+}
+
+async fn get_embedded_hachidori_status_handler(
+    State(state): State<AppState>,
+) -> Result<Json<crate::hachidori::EmbeddedHachidoriStatus>, ApiError> {
+    let port = state
+        .db
+        .read(crate::dictionary::DictionaryConfig::load)
+        .await?
+        .embedded_port;
+    Ok(Json(web_embedded_hachidori_status(&state, port)))
+}
+
+async fn install_embedded_hachidori_handler(
+    State(state): State<AppState>,
+) -> Result<Json<crate::hachidori::EmbeddedHachidoriStatus>, ApiError> {
+    crate::hachidori::install_from_official_release(&state.hachidori_root).await?;
+    let port = state
+        .db
+        .read(crate::dictionary::DictionaryConfig::load)
+        .await?
+        .embedded_port;
+    Ok(Json(web_embedded_hachidori_status(&state, port)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportEmbeddedHachidoriZipPayload {
+    #[allow(dead_code)]
+    file_name: String,
+    bytes: Vec<u8>,
+}
+
+async fn import_embedded_hachidori_zip_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<ImportEmbeddedHachidoriZipPayload>,
+) -> Result<Json<crate::hachidori::EmbeddedHachidoriStatus>, ApiError> {
+    crate::hachidori::install_from_zip_bytes(&state.hachidori_root, &payload.bytes).await?;
+    let port = state
+        .db
+        .read(crate::dictionary::DictionaryConfig::load)
+        .await?
+        .embedded_port;
+    Ok(Json(web_embedded_hachidori_status(&state, port)))
+}
+
+async fn uninstall_embedded_hachidori_handler(
+    State(state): State<AppState>,
+) -> Result<Json<crate::hachidori::EmbeddedHachidoriStatus>, ApiError> {
+    crate::hachidori::uninstall_extension(&state.hachidori_root)?;
+    let port = state
+        .db
+        .read(crate::dictionary::DictionaryConfig::load)
+        .await?
+        .embedded_port;
+    Ok(Json(web_embedded_hachidori_status(&state, port)))
 }
 
 async fn test_dictionary_connection_handler(
@@ -5827,5 +5953,157 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(auto_put.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn embedded_hachidori_routes_enforce_scope_and_import_zip() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+
+        let full_app = build_router_with_options(
+            db.clone(),
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Full,
+            },
+        );
+        let auto_app = build_router_with_options(
+            db,
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Automation,
+            },
+        );
+
+        // Automation scope must not expose embedded Hachidori management routes
+        let auto_status = auto_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/dictionary/embedded/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_status.status(), StatusCode::NOT_FOUND);
+
+        let auto_install = auto_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/dictionary/embedded/install")
+                    .header("x-kyaru-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_install.status(), StatusCode::NOT_FOUND);
+
+        // Full scope initially reports uninstalled
+        let status_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/dictionary/embedded/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: serde_json::Value = serde_json::from_slice(
+            &status_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(status_json["installed"], false);
+
+        // Import synthetic Hachidori ZIP
+        let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+        {
+            let mut zw = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            for (name, data) in [
+                ("manifest.json", br#"{"name":"Hachidori","version":"0.6.0"}"#.as_slice()),
+                ("background.js", b"// bg".as_slice()),
+                ("offscreen.html", b"<html><head></head><body></body></html>".as_slice()),
+                ("vendor/hoshidicts.wasm", b"\0asm\x01\0\0\0".as_slice()),
+                ("vendor/hoshidicts.mjs", b"export default {};".as_slice()),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let zip_bytes = cursor.into_inner();
+        let import_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/dictionary/embedded/import-zip")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "fileName": "hachidori.zip",
+                            "bytes": zip_bytes,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(import_resp.status(), StatusCode::OK);
+        let imported_json: serde_json::Value = serde_json::from_slice(
+            &import_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(imported_json["installed"], true);
+        assert_eq!(imported_json["version"], "0.6.0");
+        assert_eq!(imported_json["hostUrl"], "/hachidori/__kyaru_host.html");
+
+        // Nested /hachidori route serves injected HTML shim
+        let host_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/hachidori/offscreen.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(host_resp.status(), StatusCode::OK);
+        let host_html = String::from_utf8(
+            host_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(host_html.contains("/hachidori/__kyaru_shim.js"));
+
+        // Uninstall cleans up
+        let del_resp = full_app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/dictionary/embedded")
+                    .header("x-kyaru-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_json: serde_json::Value = serde_json::from_slice(
+            &del_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(del_json["installed"], false);
     }
 }

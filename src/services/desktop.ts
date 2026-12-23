@@ -816,5 +816,17 @@ export function createDesktopServices(): AppServices {
     browseAnkiNote(noteId) {
       return invoke("browse_anki_note_cmd", { noteId });
     },
+    getEmbeddedHachidoriStatus() {
+      return invoke("get_embedded_hachidori_status_cmd");
+    },
+    installEmbeddedHachidori() {
+      return invoke("install_embedded_hachidori_cmd");
+    },
+    importEmbeddedHachidoriZip(fileName, bytes) {
+      return invoke("import_embedded_hachidori_zip_cmd", { fileName, bytes });
+    },
+    uninstallEmbeddedHachidori() {
+      return invoke("uninstall_embedded_hachidori_cmd");
+    },
   };
 }

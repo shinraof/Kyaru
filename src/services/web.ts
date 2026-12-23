@@ -1091,6 +1091,53 @@ export function createWebServices(baseUrl = ""): AppServices {
         }),
       });
     },
+    async getEmbeddedHachidoriStatus() {
+      const s = await requestJson<import("./types").EmbeddedHachidoriStatus>(
+        api("/dictionary/embedded/status"),
+      );
+      return resolveWebHachidoriUrls(s, baseUrl);
+    },
+    async installEmbeddedHachidori() {
+      const s = await requestJson<import("./types").EmbeddedHachidoriStatus>(
+        api("/dictionary/embedded/install"),
+        { method: "POST" },
+      );
+      return resolveWebHachidoriUrls(s, baseUrl);
+    },
+    async importEmbeddedHachidoriZip(fileName, bytes) {
+      const s = await requestJson<import("./types").EmbeddedHachidoriStatus>(
+        api("/dictionary/embedded/import-zip"),
+        {
+          method: "POST",
+          body: JSON.stringify({ fileName, bytes }),
+        },
+      );
+      return resolveWebHachidoriUrls(s, baseUrl);
+    },
+    async uninstallEmbeddedHachidori() {
+      const s = await requestJson<import("./types").EmbeddedHachidoriStatus>(
+        api("/dictionary/embedded"),
+        { method: "DELETE" },
+      );
+      return resolveWebHachidoriUrls(s, baseUrl);
+    },
+  };
+}
+
+function resolveWebHachidoriUrls(
+  status: import("./types").EmbeddedHachidoriStatus,
+  baseUrl: string,
+): import("./types").EmbeddedHachidoriStatus {
+  const prefix = baseUrl.replace(/\/+$/, "");
+  const resolveRel = (u: string | null) => {
+    if (!u) return null;
+    if (/^https?:\/\//i.test(u)) return u;
+    return `${prefix}${u.startsWith("/") ? u : `/${u}`}`;
+  };
+  return {
+    ...status,
+    hostUrl: resolveRel(status.hostUrl),
+    settingsUrl: resolveRel(status.settingsUrl),
   };
 }
 

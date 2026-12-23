@@ -13,6 +13,7 @@ use crate::db::priority_writer::DbHandle;
 use crate::telemetry::runtime::{MiningEventInput, TelemetryRuntime};
 
 pub const DEFAULT_DICTIONARY_ENDPOINT: &str = "http://127.0.0.1:19633";
+pub const DEFAULT_EMBEDDED_HACHIDORI_PORT: u16 = 19638;
 const DICTIONARY_CONFIG_SETTING_KEY: &str = "dictionary_config_v1";
 
 fn loopback_client() -> Result<&'static reqwest::Client, DbError> {
@@ -71,10 +72,22 @@ pub fn validate_dictionary_endpoint(raw: &str) -> Result<String, DbError> {
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
+fn default_dictionary_mode() -> String {
+    "relay".to_string()
+}
+
+fn default_embedded_port() -> u16 {
+    DEFAULT_EMBEDDED_HACHIDORI_PORT
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DictionaryConfig {
     pub enabled: bool,
+    #[serde(default = "default_dictionary_mode")]
+    pub mode: String,
+    #[serde(default = "default_embedded_port")]
+    pub embedded_port: u16,
     pub endpoint: String,
     pub scan_length: usize,
     pub trigger_mode: String,
@@ -88,12 +101,29 @@ impl Default for DictionaryConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            mode: default_dictionary_mode(),
+            embedded_port: default_embedded_port(),
             endpoint: DEFAULT_DICTIONARY_ENDPOINT.to_string(),
             scan_length: 16,
             trigger_mode: "shift_hover".to_string(),
             anki_deck: String::new(),
             anki_model: String::new(),
         }
+    }
+}
+
+fn normalize_dictionary_mode(mode: &str) -> String {
+    match mode.trim() {
+        "embedded" => "embedded".to_string(),
+        _ => "relay".to_string(),
+    }
+}
+
+fn normalize_embedded_port(port: u16) -> u16 {
+    if port == 0 {
+        DEFAULT_EMBEDDED_HACHIDORI_PORT
+    } else {
+        port.clamp(1024, 65535)
     }
 }
 
@@ -116,16 +146,26 @@ impl DictionaryConfig {
         let mut cfg = raw
             .and_then(|s| serde_json::from_str::<DictionaryConfig>(&s).ok())
             .unwrap_or_default();
+        cfg.mode = normalize_dictionary_mode(&cfg.mode);
+        cfg.embedded_port = normalize_embedded_port(cfg.embedded_port);
         cfg.scan_length = cfg.scan_length.clamp(4, 64);
         cfg.trigger_mode = normalize_trigger_mode(&cfg.trigger_mode);
         Ok(cfg)
     }
 
     pub fn save(&self, conn: &Connection, device_id: &str) -> Result<Self, DbError> {
-        let endpoint = validate_dictionary_endpoint(&self.endpoint)?;
+        let mode = normalize_dictionary_mode(&self.mode);
+        let embedded_port = normalize_embedded_port(self.embedded_port);
+        let endpoint = if mode == "embedded" && self.endpoint.trim().is_empty() {
+            DEFAULT_DICTIONARY_ENDPOINT.to_string()
+        } else {
+            validate_dictionary_endpoint(&self.endpoint)?
+        };
         let trigger_mode = normalize_trigger_mode(&self.trigger_mode);
         let sanitized = Self {
             enabled: self.enabled,
+            mode,
+            embedded_port,
             endpoint,
             scan_length: self.scan_length.clamp(4, 64),
             trigger_mode,
@@ -1581,5 +1621,69 @@ mod tests {
         assert!(recorded.iter().any(|(a, _)| a == "storeMediaFile"));
         assert!(recorded.iter().any(|(a, _)| a == "updateNoteFields"));
         server.abort();
+    }
+
+    #[test]
+    fn dictionary_config_persists_mode_and_embedded_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+        let dev = db.device_id().to_string();
+
+        // Legacy JSON missing mode/embeddedPort should deserialize cleanly with defaults.
+        let legacy_json = json!({
+            "enabled": true,
+            "endpoint": "http://127.0.0.1:19633",
+            "scanLength": 18,
+            "triggerMode": "alt_hover",
+            "ankiDeck": "Mining",
+            "ankiModel": "Lapis"
+        })
+        .to_string();
+        let loaded_legacy = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async {
+                db.write(crate::db::DbPriority::High, move |conn| {
+                    conn.execute(
+                        "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
+                         VALUES (?1, ?2, 1, ?3)",
+                        params![DICTIONARY_CONFIG_SETTING_KEY, legacy_json, dev],
+                    )?;
+                    DictionaryConfig::load(conn)
+                })
+                .await
+            })
+            .unwrap();
+        assert_eq!(loaded_legacy.mode, "relay");
+        assert_eq!(loaded_legacy.embedded_port, DEFAULT_EMBEDDED_HACHIDORI_PORT);
+        assert_eq!(loaded_legacy.scan_length, 18);
+        assert_eq!(loaded_legacy.trigger_mode, "alt_hover");
+
+        // Saving embedded mode with empty endpoint and out-of-range port sanitizes cleanly.
+        let dev2 = db.device_id().to_string();
+        let saved = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async {
+                db.write(crate::db::DbPriority::High, move |conn| {
+                    let cfg = DictionaryConfig {
+                        enabled: true,
+                        mode: "embedded".to_string(),
+                        embedded_port: 80,
+                        endpoint: "   ".to_string(),
+                        scan_length: 20,
+                        trigger_mode: "hover".to_string(),
+                        anki_deck: "Deck".to_string(),
+                        anki_model: "Model".to_string(),
+                    };
+                    cfg.save(conn, &dev2)?;
+                    DictionaryConfig::load(conn)
+                })
+                .await
+            })
+            .unwrap();
+        assert_eq!(saved.mode, "embedded");
+        assert_eq!(saved.embedded_port, 1024);
+        assert_eq!(saved.endpoint, DEFAULT_DICTIONARY_ENDPOINT);
+        assert_eq!(saved.scan_length, 20);
+        assert_eq!(saved.trigger_mode, "hover");
     }
 }

@@ -6601,6 +6601,57 @@ export function createMockServices(): AppServices {
     async browseAnkiNote() {
       // No-op in browser mock
     },
+    async getEmbeddedHachidoriStatus() {
+      return { ...mockEmbeddedHachidoriStatus, port: mockDictionaryConfig.embeddedPort };
+    },
+    async installEmbeddedHachidori() {
+      mockEmbeddedHachidoriStatus = {
+        installed: true,
+        version: "0.6.0",
+        pinnedVersion: "0.6.0",
+        running: true,
+        origin: `http://127.0.0.1:${mockDictionaryConfig.embeddedPort}`,
+        hostUrl: `http://127.0.0.1:${mockDictionaryConfig.embeddedPort}/__kyaru_host.html`,
+        settingsUrl: `http://127.0.0.1:${mockDictionaryConfig.embeddedPort}/settings.html`,
+        port: mockDictionaryConfig.embeddedPort,
+        extDir: "/mock/hachidori/ext",
+        lastError: null,
+      };
+      return { ...mockEmbeddedHachidoriStatus };
+    },
+    async importEmbeddedHachidoriZip(_fileName, bytes) {
+      if (!bytes || bytes.length === 0) {
+        throw new Error("Hachidori ZIP archive is empty");
+      }
+      mockEmbeddedHachidoriStatus = {
+        installed: true,
+        version: "0.6.0",
+        pinnedVersion: "0.6.0",
+        running: true,
+        origin: `http://127.0.0.1:${mockDictionaryConfig.embeddedPort}`,
+        hostUrl: `http://127.0.0.1:${mockDictionaryConfig.embeddedPort}/__kyaru_host.html`,
+        settingsUrl: `http://127.0.0.1:${mockDictionaryConfig.embeddedPort}/settings.html`,
+        port: mockDictionaryConfig.embeddedPort,
+        extDir: "/mock/hachidori/ext",
+        lastError: null,
+      };
+      return { ...mockEmbeddedHachidoriStatus };
+    },
+    async uninstallEmbeddedHachidori() {
+      mockEmbeddedHachidoriStatus = {
+        installed: false,
+        version: null,
+        pinnedVersion: "0.6.0",
+        running: false,
+        origin: null,
+        hostUrl: null,
+        settingsUrl: null,
+        port: mockDictionaryConfig.embeddedPort,
+        extDir: null,
+        lastError: null,
+      };
+      return { ...mockEmbeddedHachidoriStatus };
+    },
   };
 }
 
@@ -6652,11 +6703,26 @@ const mockSubtitlesByUnit = new Map<
 
 let mockDictionaryConfig: import("./types").DictionaryConfig = {
   enabled: true,
+  mode: "relay",
+  embeddedPort: 19638,
   endpoint: "http://127.0.0.1:19633",
   scanLength: 16,
   triggerMode: "shift_hover",
   ankiDeck: "",
   ankiModel: "",
+};
+
+let mockEmbeddedHachidoriStatus: import("./types").EmbeddedHachidoriStatus = {
+  installed: false,
+  version: null,
+  pinnedVersion: "0.6.0",
+  running: false,
+  origin: null,
+  hostUrl: null,
+  settingsUrl: null,
+  port: 19638,
+  extDir: null,
+  lastError: null,
 };
 
 let mockSyncConfig: import("./types").SyncConfig = {

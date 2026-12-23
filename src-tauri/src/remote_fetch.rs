@@ -15,6 +15,7 @@ use url::{Host, Url};
 
 pub const MAX_TEXT_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_BINARY_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_DICTIONARY_ARCHIVE_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Kyaru/0.1 Safari/537.36";
@@ -426,6 +427,88 @@ pub async fn fetch_public_to_file(
     max_bytes: u64,
 ) -> Result<StreamedDownload, FetchError> {
     fetch_to_file_with_policy(url, dest_path, headers, max_bytes, false).await
+}
+
+/// Issues an SSRF-hardened public `https://` GET request, validates every
+/// redirect hop stays on `https://` and resolves to public IPs, and returns
+/// the live streaming `reqwest::Response` along with the final resolved URL.
+pub async fn fetch_public_stream_https(raw_url: &str) -> Result<(reqwest::Response, String), FetchError> {
+    let initial_url = validate_url(raw_url)?;
+    if initial_url.scheme() != "https" {
+        return Err(FetchError::InvalidUrl(
+            "HTTPS is required for dictionary downloads".to_string(),
+        ));
+    }
+
+    let mut current_url = initial_url;
+    let client = public_client()?;
+
+    for hop in 0..=MAX_REDIRECTS {
+        validate_direct_ip_literal(&current_url, false)?;
+
+        let header_map = build_header_map(None, HeaderForwardMode::None)?;
+        let resp = client
+            .request(Method::GET, current_url.clone())
+            .headers(header_map)
+            .send()
+            .await
+            .map_err(|e| {
+                if let Some(blocked) = find_blocked_ip_error(&e) {
+                    FetchError::BlockedAddress(blocked)
+                } else {
+                    FetchError::Network(e.to_string())
+                }
+            })?;
+
+        let status = resp.status();
+        if status.is_redirection() {
+            if hop == MAX_REDIRECTS {
+                return Err(FetchError::TooManyRedirects);
+            }
+            let loc = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    FetchError::InvalidUrl("Redirect response missing Location header".to_string())
+                })?;
+            let next_url = validate_url(
+                current_url
+                    .join(loc)
+                    .map_err(|e| FetchError::InvalidUrl(e.to_string()))?
+                    .as_str(),
+            )?;
+            if next_url.scheme() != "https" {
+                return Err(FetchError::InvalidUrl(
+                    "HTTPS is required for dictionary downloads".to_string(),
+                ));
+            }
+            current_url = next_url;
+            continue;
+        }
+
+        if !status.is_success() {
+            let mut preview_bytes = Vec::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let Ok(bytes) = chunk else { break };
+                let take = (512 - preview_bytes.len()).min(bytes.len());
+                preview_bytes.extend_from_slice(&bytes[..take]);
+                if preview_bytes.len() >= 512 {
+                    break;
+                }
+            }
+            let body_preview = String::from_utf8_lossy(&preview_bytes).into_owned();
+            return Err(FetchError::HttpStatus {
+                status: status.as_u16(),
+                body_preview,
+            });
+        }
+
+        return Ok((resp, current_url.to_string()));
+    }
+
+    Err(FetchError::TooManyRedirects)
 }
 
 #[cfg(test)]

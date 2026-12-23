@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type FocusEvent,
   type FormEvent,
@@ -16,6 +17,7 @@ import {
   Cloud,
   Copy,
   Download,
+  HardDrive,
   Loader2,
   Moon,
   Palette,
@@ -26,8 +28,10 @@ import {
   Sun,
   Tag,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
+import { useHachidoriRuntime } from "../dictionary/embeddedRuntime";
 import {
   cleanEpubTitle,
   SAMPLE_TAGGED_EPUB_TITLE,
@@ -35,8 +39,10 @@ import {
 import type {
   AppServices,
   DictionaryConfig,
+  DictionaryMode,
   DictionaryStatus,
   DictionaryTriggerMode,
+  EmbeddedHachidoriStatus,
   HttpServerStatus,
   SyncStatus,
   TelemetryConfig,
@@ -129,6 +135,7 @@ export function TelemetrySettingsModal({
   onSaved,
 }: TelemetrySettingsModalProps) {
   const { themeId, setTheme, systemPalette } = useTheme();
+  const embedded = useHachidoriRuntime();
   const [activeTab, setActiveTab] = useState<SettingsTab>("appearance");
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [cfg, setCfg] = useState<TelemetryConfig | null>(null);
@@ -142,6 +149,17 @@ export function TelemetrySettingsModal({
   const [dictCfg, setDictCfg] = useState<DictionaryConfig | null>(null);
   const [dictStatus, setDictStatus] = useState<DictionaryStatus | null>(null);
   const [testingDict, setTestingDict] = useState(false);
+  const [embeddedStatus, setEmbeddedStatus] = useState<EmbeddedHachidoriStatus | null>(null);
+  const [embeddedPortInput, setEmbeddedPortInput] = useState("19638");
+  const [installingEmbedded, setInstallingEmbedded] = useState(false);
+  const [importingExtZip, setImportingExtZip] = useState(false);
+  const [importingYomitanZip, setImportingYomitanZip] = useState(false);
+  const [uninstallingEmbedded, setUninstallingEmbedded] = useState(false);
+  const [embeddedNotice, setEmbeddedNotice] = useState<string | null>(null);
+  const [embeddedError, setEmbeddedError] = useState<string | null>(null);
+  const [showHachidoriSettingsFrame, setShowHachidoriSettingsFrame] = useState(false);
+  const extZipInputRef = useRef<HTMLInputElement | null>(null);
+  const yomitanZipInputRef = useRef<HTMLInputElement | null>(null);
   const [gsmPrefs, setGsmPrefs] = useState<GsmPrefs>(() => loadGsmPrefs());
   const [copiedUrl, setCopiedUrl] = useState(false);
 
@@ -214,7 +232,16 @@ export function TelemetrySettingsModal({
     void services
       .getDictionaryConfig()
       .then((d) => {
-        if (!cancelled) setDictCfg(d);
+        if (!cancelled) {
+          setDictCfg(d);
+          setEmbeddedPortInput(String(d.embeddedPort ?? 19638));
+        }
+      })
+      .catch(() => {});
+    void services
+      .getEmbeddedHachidoriStatus()
+      .then((st) => {
+        if (!cancelled) setEmbeddedStatus(st);
       })
       .catch(() => {});
     void services
@@ -229,6 +256,100 @@ export function TelemetrySettingsModal({
       cancelled = true;
     };
   }, [services]);
+
+  const persistEmbeddedModeIfNeeded = async () => {
+    if (!dictCfg) return;
+    const parsedPort = Number.parseInt(embeddedPortInput, 10);
+    const embeddedPort = Number.isFinite(parsedPort)
+      ? Math.min(65535, Math.max(1024, parsedPort))
+      : dictCfg.embeddedPort || 19638;
+    const nextDict: DictionaryConfig = {
+      ...dictCfg,
+      mode: "embedded",
+      enabled: true,
+      embeddedPort,
+    };
+    const saved = await services.updateDictionaryConfig(nextDict);
+    setDictCfg(saved);
+    setEmbeddedPortInput(String(saved.embeddedPort ?? embeddedPort));
+  };
+
+  const handleInstallEmbedded = async () => {
+    setInstallingEmbedded(true);
+    setEmbeddedNotice(null);
+    setEmbeddedError(null);
+    try {
+      const next = await services.installEmbeddedHachidori();
+      setEmbeddedStatus(next);
+      await persistEmbeddedModeIfNeeded();
+      await embedded?.refreshRuntime();
+      setEmbeddedNotice(
+        `Installed Embedded Hachidori v${next.version ?? next.pinnedVersion}.`,
+      );
+      onSaved?.();
+    } catch (err) {
+      setEmbeddedError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstallingEmbedded(false);
+    }
+  };
+
+  const handleImportExtZip = async (file: File) => {
+    setImportingExtZip(true);
+    setEmbeddedNotice(null);
+    setEmbeddedError(null);
+    try {
+      const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+      const next = await services.importEmbeddedHachidoriZip(file.name, bytes);
+      setEmbeddedStatus(next);
+      await persistEmbeddedModeIfNeeded();
+      await embedded?.refreshRuntime();
+      setEmbeddedNotice(
+        `Imported Embedded Hachidori v${next.version ?? next.pinnedVersion} from ${file.name}.`,
+      );
+      onSaved?.();
+    } catch (err) {
+      setEmbeddedError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingExtZip(false);
+    }
+  };
+
+  const handleImportYomitanZip = async (file: File) => {
+    setImportingYomitanZip(true);
+    setEmbeddedNotice(null);
+    setEmbeddedError(null);
+    try {
+      if (!embedded) {
+        throw new Error("Embedded Hachidori runtime provider is unavailable.");
+      }
+      await embedded.importDictionaryFile(file);
+      await embedded.refreshRuntime();
+      setEmbeddedNotice(`Imported dictionary archive: ${file.name}`);
+    } catch (err) {
+      setEmbeddedError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingYomitanZip(false);
+    }
+  };
+
+  const handleUninstallEmbedded = async () => {
+    setUninstallingEmbedded(true);
+    setEmbeddedNotice(null);
+    setEmbeddedError(null);
+    try {
+      const next = await services.uninstallEmbeddedHachidori();
+      setShowHachidoriSettingsFrame(false);
+      setEmbeddedStatus(next);
+      await embedded?.refreshRuntime();
+      setEmbeddedNotice("Removed embedded Hachidori runtime.");
+      onSaved?.();
+    } catch (err) {
+      setEmbeddedError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUninstallingEmbedded(false);
+    }
+  };
 
   const handleTestDictionary = async () => {
     if (!dictCfg) return;
@@ -358,8 +479,19 @@ export function TelemetrySettingsModal({
       saveGsmPrefs(gsmPrefs);
       const res = await services.updateTelemetryConfig(nextCfg);
       if (dictCfg) {
-        const savedDict = await services.updateDictionaryConfig(dictCfg);
+        const parsedEmbeddedPort = Number.parseInt(embeddedPortInput, 10);
+        const embeddedPort = Number.isFinite(parsedEmbeddedPort)
+          ? Math.min(65535, Math.max(1024, parsedEmbeddedPort))
+          : dictCfg.embeddedPort || 19638;
+        const savedDict = await services.updateDictionaryConfig({
+          ...dictCfg,
+          embeddedPort,
+        });
         setDictCfg(savedDict);
+        setEmbeddedPortInput(String(savedDict.embeddedPort ?? embeddedPort));
+        const st = await services.getEmbeddedHachidoriStatus().catch(() => null);
+        if (st) setEmbeddedStatus(st);
+        await embedded?.refreshRuntime();
       }
       setCfg(res.config);
       syncDraftsFromConfig(res.config);
@@ -1101,28 +1233,50 @@ export function TelemetrySettingsModal({
               {/* Hachidori Tab */}
               {activeTab === "hachidori" && dictCfg && (
                 <div className="space-y-4">
-                  {/* Relay Connection */}
+                  {/* Shared Enable & Runtime Mode */}
                   <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
                         <Search className="h-4 w-4 text-[var(--accent)]" />
-                        Hachidori Relay / Popup Dictionary
+                        Hachidori Popup Dictionary
                       </div>
-                      <button
-                        type="button"
-                        disabled={testingDict}
-                        onClick={() => void handleTestDictionary()}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                      <div
+                        className="inline-flex rounded-full border border-[var(--border-subtle)] bg-[var(--surface-0)] p-0.5 text-[11px]"
+                        role="group"
+                        aria-label="Hachidori runtime mode"
                       >
-                        {testingDict && <Loader2 className="h-3 w-3 animate-spin" />}
-                        Test Connection
-                      </button>
+                        {(
+                          [
+                            { id: "embedded", label: "Embedded (In-App Wasm)" },
+                            { id: "relay", label: "External Relay / Yomitan API" },
+                          ] as Array<{ id: DictionaryMode; label: string }>
+                        ).map((opt) => {
+                          const active = dictCfg.mode === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() =>
+                                setDictCfg({ ...dictCfg, mode: opt.id })
+                              }
+                              className={`rounded-full px-3 py-1 font-medium transition cursor-pointer ${
+                                active
+                                  ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
 
                     <label
                       className="flex cursor-pointer items-center gap-2"
                       {...tipHandlers(
-                        "Enables Kyaru's unified Hachidori popup dictionary inside the EPUB Reader, Manga Reader, and Stats → Vocab.",
+                        "Enables Kyaru's unified Hachidori popup dictionary inside the EPUB Reader, Manga Reader, Watch Player, and Stats → Vocab.",
                       )}
                     >
                       <input
@@ -1134,52 +1288,274 @@ export function TelemetrySettingsModal({
                         className="accent-[var(--accent)]"
                       />
                       <span className="font-medium text-[var(--text-primary)]">
-                        Enable Hachidori Relay / Yomitan API popup dictionary
+                        Enable Hachidori popup dictionary
                       </span>
                     </label>
-
-                    <label
-                      className="block"
-                      {...tipHandlers(
-                        "Local loopback address of Hachidori Relay (Anki add-on) or Yomitan API. Default is http://127.0.0.1:19633.",
-                      )}
-                    >
-                      <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                        Hachidori / Yomitan API Endpoint
-                      </span>
-                      <input
-                        type="text"
-                        value={dictCfg.endpoint}
-                        onChange={(e) =>
-                          setDictCfg({ ...dictCfg, endpoint: e.target.value })
-                        }
-                        placeholder="http://127.0.0.1:19633"
-                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-                      />
-                    </label>
-
-                    {dictStatus && (
-                      <div
-                        className={`rounded-xl border px-3 py-2 text-[11px] ${
-                          dictStatus.connected
-                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                            : "border-amber-500/40 bg-amber-500/10 text-amber-200"
-                        }`}
-                      >
-                        {dictStatus.connected ? (
-                          <div>
-                            Connected to{" "}
-                            <strong>{dictStatus.version ?? "Hachidori / Yomitan API"}</strong>
-                            {dictStatus.dictionaries.length > 0
-                              ? ` · ${dictStatus.dictionaries.length} dictionaries (${dictStatus.dictionaries.map((d) => d.title).slice(0, 4).join(", ")})`
-                              : ""}
-                          </div>
-                        ) : (
-                          <div>{dictStatus.error ?? "Not connected"}</div>
-                        )}
-                      </div>
-                    )}
                   </div>
+
+                  {/* Embedded Wasm Runtime */}
+                  {dictCfg.mode === "embedded" && (
+                    <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                          <HardDrive className="h-4 w-4 text-[var(--accent)]" />
+                          Embedded Hachidori Runtime
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                              embeddedStatus?.installed
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : "bg-amber-500/15 text-amber-200"
+                            }`}
+                          >
+                            {embeddedStatus?.installed
+                              ? `Installed v${embeddedStatus.version ?? embeddedStatus.pinnedVersion}`
+                              : "Not installed"}
+                          </span>
+                          {embedded?.engineStatus && (
+                            <span className="rounded-full bg-[var(--surface-2)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                              {embedded.engineStatus.storageBackend ?? "OPFS/IDBFS"} ·{" "}
+                              {embedded.engineStatus.threaded ? "Threaded" : "Worker"} ·{" "}
+                              {embedded.engineStatus.dictionaryCount} dict(s)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <input
+                        ref={extZipInputRef}
+                        type="file"
+                        accept=".zip"
+                        className="hidden"
+                        aria-label="Import Hachidori extension zip"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = "";
+                          if (file) void handleImportExtZip(file);
+                        }}
+                      />
+                      <input
+                        ref={yomitanZipInputRef}
+                        type="file"
+                        accept=".zip"
+                        className="hidden"
+                        aria-label="Import Yomitan dictionary zip"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = "";
+                          if (file) void handleImportYomitanZip(file);
+                        }}
+                      />
+
+                      {!embeddedStatus?.installed ? (
+                        <div className="space-y-2.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={installingEmbedded || importingExtZip}
+                              onClick={() => void handleInstallEmbedded()}
+                              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--m3-on-primary)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                            >
+                              {installingEmbedded ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Download className="h-3.5 w-3.5" />
+                              )}
+                              Install Hachidori {embeddedStatus?.pinnedVersion ?? "0.6.0"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={installingEmbedded || importingExtZip}
+                              onClick={() => extZipInputRef.current?.click()}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                            >
+                              {importingExtZip ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Upload className="h-3.5 w-3.5" />
+                              )}
+                              Import Local .zip
+                            </button>
+                          </div>
+                          <p className="text-[11px] text-[var(--text-muted)]">
+                            Hachidori is GPLv3 and is downloaded on-demand, unmodified, into Kyaru&apos;s data directory — no extension binaries are bundled in Kyaru.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setShowHachidoriSettingsFrame((prev) => !prev)
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--m3-on-primary)] hover:opacity-90 cursor-pointer"
+                            >
+                              {showHachidoriSettingsFrame
+                                ? "Hide Hachidori Settings"
+                                : "Open Hachidori Settings"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!embedded?.iframeReady || importingYomitanZip}
+                              onClick={() => yomitanZipInputRef.current?.click()}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                            >
+                              {importingYomitanZip ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Upload className="h-3.5 w-3.5" />
+                              )}
+                              Import Yomitan Dictionary (.zip)
+                            </button>
+                            <button
+                              type="button"
+                              disabled={importingExtZip || installingEmbedded}
+                              onClick={() => extZipInputRef.current?.click()}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                            >
+                              {importingExtZip ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Upload className="h-3.5 w-3.5" />
+                              )}
+                              Reinstall .zip
+                            </button>
+                            <button
+                              type="button"
+                              disabled={uninstallingEmbedded}
+                              onClick={() => void handleUninstallEmbedded()}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer"
+                            >
+                              {uninstallingEmbedded ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-3.5 w-3.5" />
+                              )}
+                              Remove Embedded Runtime
+                            </button>
+                          </div>
+
+                          {embedded?.engineStatus?.dictionaries &&
+                            embedded.engineStatus.dictionaries.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {embedded.engineStatus.dictionaries.map((d) => (
+                                  <span
+                                    key={d.id || d.title}
+                                    className="rounded-full bg-[var(--surface-2)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]"
+                                  >
+                                    {d.title} · {d.termCount.toLocaleString()} terms
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                          {showHachidoriSettingsFrame && embeddedStatus.settingsUrl && (
+                            <iframe
+                              src={embeddedStatus.settingsUrl}
+                              title="Hachidori Settings"
+                              className="h-[560px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-0)]"
+                            />
+                          )}
+                        </div>
+                      )}
+
+                      <label
+                        className="block max-w-xs"
+                        {...tipHandlers(
+                          "Stable loopback port for hosting the embedded Hachidori runtime (desktop). Keeping this port unchanged preserves OPFS/IDBFS dictionaries across restarts.",
+                        )}
+                      >
+                        <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                          Embedded Loopback Port
+                        </span>
+                        <input
+                          type="number"
+                          min={1024}
+                          max={65535}
+                          value={embeddedPortInput}
+                          onChange={(e) => setEmbeddedPortInput(e.target.value)}
+                          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                        />
+                      </label>
+
+                      {embeddedNotice && (
+                        <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-300">
+                          {embeddedNotice}
+                        </div>
+                      )}
+
+                      {(embeddedError || embeddedStatus?.lastError) && (
+                        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300">
+                          {embeddedError ?? embeddedStatus?.lastError}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Relay Connection */}
+                  {dictCfg.mode === "relay" && (
+                    <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                          <Server className="h-4 w-4 text-[var(--accent)]" />
+                          External Relay / Yomitan API
+                        </div>
+                        <button
+                          type="button"
+                          disabled={testingDict}
+                          onClick={() => void handleTestDictionary()}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                        >
+                          {testingDict && <Loader2 className="h-3 w-3 animate-spin" />}
+                          Test Connection
+                        </button>
+                      </div>
+
+                      <label
+                        className="block"
+                        {...tipHandlers(
+                          "Local loopback address of Hachidori Relay (Anki add-on) or Yomitan API. Default is http://127.0.0.1:19633.",
+                        )}
+                      >
+                        <span className="mb-1 block font-medium text-[var(--text-secondary)]">
+                          Hachidori / Yomitan API Endpoint
+                        </span>
+                        <input
+                          type="text"
+                          value={dictCfg.endpoint}
+                          onChange={(e) =>
+                            setDictCfg({ ...dictCfg, endpoint: e.target.value })
+                          }
+                          placeholder="http://127.0.0.1:19633"
+                          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                        />
+                      </label>
+
+                      {dictStatus && (
+                        <div
+                          className={`rounded-xl border px-3 py-2 text-[11px] ${
+                            dictStatus.connected
+                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                              : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                          }`}
+                        >
+                          {dictStatus.connected ? (
+                            <div>
+                              Connected to{" "}
+                              <strong>{dictStatus.version ?? "Hachidori / Yomitan API"}</strong>
+                              {dictStatus.dictionaries.length > 0
+                                ? ` · ${dictStatus.dictionaries.length} dictionaries (${dictStatus.dictionaries.map((d) => d.title).slice(0, 4).join(", ")})`
+                                : ""}
+                            </div>
+                          ) : (
+                            <div>{dictStatus.error ?? "Not connected"}</div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Lookup Behavior */}
                   <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">

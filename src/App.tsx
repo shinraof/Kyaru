@@ -11,6 +11,7 @@ import {
 import { BookshelfView } from "./bookshelf/BookshelfView";
 import { KyaruLogo } from "./components/KyaruLogo";
 import { LogoStudioModal } from "./components/LogoStudioModal";
+import { HachidoriRuntimeProvider } from "./dictionary/embeddedRuntime";
 import { formatDuration } from "./dashboard/formatters";
 import { StatsView, type StatsTabId } from "./dashboard/StatsView";
 import { initServices } from "./services";
@@ -38,7 +39,9 @@ export default function App() {
   const services = useMemo(() => initServices(), []);
   return (
     <ThemeProvider services={services}>
-      <AppShell services={services} />
+      <HachidoriRuntimeProvider services={services}>
+        <AppShell services={services} />
+      </HachidoriRuntimeProvider>
     </ThemeProvider>
   );
 }
