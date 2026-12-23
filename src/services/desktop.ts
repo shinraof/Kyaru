@@ -240,7 +240,13 @@ export function createDesktopServices(): AppServices {
     },
     async setWindowTitle(viewLabel?: string): Promise<void> {
       const formatted = formatWindowTitle(viewLabel);
-      await getCurrentWindow().setTitle(formatted);
+      try {
+        await getCurrentWindow().setTitle(formatted);
+      } catch {
+        if (typeof document !== "undefined") {
+          document.title = formatted;
+        }
+      }
     },
     getLinguisticsSnapshot(req) {
       return invoke("get_linguistics_snapshot_cmd", { req: req ?? {} });
