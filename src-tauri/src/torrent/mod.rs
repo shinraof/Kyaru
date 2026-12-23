@@ -14,6 +14,8 @@
 
 pub mod episodes;
 pub mod nyaa;
+#[cfg(test)]
+mod e2e_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
@@ -303,6 +305,7 @@ struct PendingTorrent {
     name: String,
     /// `(relative_path, len, is_padding)` — 1:1 indexed with `librqbit`'s `file_id`.
     files: Vec<(String, u64, bool)>,
+    seen_peers: Vec<std::net::SocketAddr>,
     inserted_at: i64,
 }
 
@@ -541,6 +544,7 @@ impl TorrentController {
                         torrent_bytes: r.torrent_bytes.to_vec(),
                         name,
                         files,
+                        seen_peers: r.seen_peers,
                         inserted_at: now_ms(),
                     },
                 )
@@ -569,6 +573,7 @@ impl TorrentController {
                         torrent_bytes: bytes,
                         name,
                         files,
+                        seen_peers: Vec::new(),
                         inserted_at: now_ms(),
                     },
                 )
@@ -597,7 +602,7 @@ impl TorrentController {
 
     pub async fn import(&self, input: ImportTorrentInput) -> Result<ImportTorrentResult, DbError> {
         let info_hash = input.info_hash.trim().to_ascii_lowercase();
-        let (torrent_bytes, name, files) = {
+        let (torrent_bytes, name, files, seen_peers) = {
             let map = self
                 .inner
                 .pending
@@ -606,7 +611,12 @@ impl TorrentController {
             let p = map.get(&info_hash).ok_or_else(|| {
                 DbError::Validation("Torrent not inspected yet (inspect it again)".into())
             })?;
-            (p.torrent_bytes.clone(), p.name.clone(), p.files.clone())
+            (
+                p.torrent_bytes.clone(),
+                p.name.clone(),
+                p.files.clone(),
+                p.seen_peers.clone(),
+            )
         };
 
         // Mask padding entries with empty paths so episode heuristics ignore them
@@ -706,6 +716,7 @@ impl TorrentController {
                 Some(AddTorrentOptions {
                     only_files: Some(requested_indices.clone()),
                     overwrite: true,
+                    initial_peers: (!seen_peers.is_empty()).then_some(seen_peers),
                     ..Default::default()
                 }),
             )

@@ -6191,10 +6191,15 @@ export function createMockServices(): AppServices {
     },
     async resolveUnitVideoStream(unitUid) {
       const u = units.get(unitUid);
+      const trimmed = u?.mediaAssetUri?.trim() ?? "";
+      const streamUrl =
+        trimmed && !/^(https?|blob|data):/i.test(trimmed)
+          ? (mockMediaBlobs.get(unitUid)?.objectUrl ?? trimmed)
+          : trimmed;
       return {
         unitUid,
-        streamUrl: u?.mediaAssetUri || "",
-        isExternal: Boolean(u?.mediaAssetUri?.startsWith("http")),
+        streamUrl,
+        isExternal: /^https?:\/\//i.test(streamUrl),
       };
     },
     torrentsSupported: true,

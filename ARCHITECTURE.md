@@ -2,7 +2,7 @@
 
 > **Phase 1 Scope:** Local-first Japanese immersion statistics engine, two-level media library, metadata enrichment, morphological tokenization (`lindera`), word-level lookup ledger, local AnkiConnect mirror, goals & projections, GSM-compatible Local HTTP telemetry API, and pluggable 3-way multi-device sync.
 >
-> **Phase 2 Readiness:** Built-in EPUB reader, Manga/Mokuro archive viewer, and Anime video/subtitle player attach directly to `units` and emit live events into Phase 1's internal telemetry bus with zero schema rework.
+> **Phase 2 Status (M6–M8c Implemented):** Built-in EPUB reader, Manga/Mokuro viewer + Catalog, Watch tab (`libmpv` native GPU underlay + HTML5 fallback, `yt-dlp` YouTube import, Desktop-only zero-seeding `librqbit` torrents + Nyaa search, Watch subtitle intelligence & mining), Hachidori Relay + zero-fork embedded Wasm runtime, and Hoshi-Reader-Android progress adapters all attach directly to `units` and emit live events into Phase 1's internal telemetry bus with zero schema rework.
 
 ---
 
@@ -16,12 +16,13 @@ Kyaru is designed as a single local-first desktop application (with a clean hexa
    * Tracks immersion across **Prose** (`Novel`, `WebNovel`, `NonFiction`, `Visual Novel`), **Manga**, **Audiovisual** (`Anime`, `Movie`, `Drama`, `Audio`), and **Interactive** (`Videogame`) modalities.
    * Collects both **coarse session logs** (manual entries, CSV imports, Kechimochi/GSM sync) and **fine-grained event telemetry** (timestamped lines/pages/playback spans, explicit breaks, word-level dictionary lookups, and Anki mining events).
    * Runs a background Rust Japanese morphological tokenizer (`lindera`) and maintains a local AnkiConnect SQLite mirror for offline Kanji Grids, vocabulary novelty curves, lookup leech detection, and retention analytics.
-2. **Phase 2 (Integrated Media Consumption — M6–M8a Complete, M8b+ Planned):**
-   * **M6 (Media Asset Binding, Range Streaming & Reader Shell):** `MediaAssetStore` manages `in-place` local disk references (with streaming 64 KiB SHA-256 hashing), content-addressed `managed://<sha256>.<ext>` blobs, `http(s)://` stream URLs, and folder SHA-256/number relinking. `kyaru-media://` and `/api/v1/units/{uid}/media` serve RFC 7233 `206 Partial Content` streams (LAN-safe with local path redaction). `units.reader_progress_json` stores Hoshi-aligned EPUB/Manga/Playback state driving Dashboard **Continue Immersion** and `ReaderShell` (playable HTML5 Audio/Video + live heartbeats/breaks).
-   * **M7 (Clean-Room Hoshi-Compatible EPUB Reader Engine):** `src-tauri/src/epub.rs` and `src/reader/epub/*` deliver a clean-room EPUB 2/3 engine maintaining 100% schema compatibility with `HoshiEpubProgress` (`bookmark`, 5-color `highlights` with `textFurigana` & `note`, `sasayaki`, and appearance prefs) for future interoperability with **Hoshi-Reader-Android** (`HuangAntimony/Hoshi-Reader-Android`) via M5 3-way sync. Supports non-destructive publisher/imprint/store bonus tag stripping on import/open, single/batch direct EPUB import (`EpubImportModal`), `vertical-rl` / `horizontal-tb` paginated & continuous views, full-text search, and live high-water-mark `kyaru:epub` telemetry.
-   * **M8a (Interactive Manga / Mokuro Archive Viewer):** `src-tauri/src/manga.rs` and `src/reader/manga/*` deliver `.cbz`/`.zip`/`.mokuro`/legacy `_ocr/*.json` archive viewing with ZIP traversal/symlink/size caps, `Attached > Sibling > Embedded > None` OCR resolution, `kyaru-media://localhost/manga/<unitUid>/<pageIndex>` and `/api/v1/units/{uid}/manga*` + `/api/v1/manga/import/*` delivery (with `allow_lan = true` `403 FORBIDDEN` guards and `mokuroAssetUri` preservation on `PUT /api/v1/units/{uid}/progress`), unified `EpubImportModal` auto-pairing, RTL/LTR spread/single/long-strip reading, selectable Mokuro OCR overlays, full-text OCR search, and high-water-mark `kyaru:manga` telemetry (`pages/hour` + OCR `chars/hour`).
-   * **M8b+ `libmpv` & Hachidori (Planned):** Single-window embedded `libmpv` (`mpv_render_context`) Anime player (with HTML5 `<video>` Web fallback) bound directly to `units`, **Hachidori** (`bee-san/hachidori`, powered by `hoshidicts` Wasm) for unified popup dictionary lookups and Anki card mining, and Android target adapters for Hoshi EPUB progress.
-   * Instead of bolting analytics onto players later, Phase 2 readers/players and the dictionary bridge emit the exact same `ReadingEvent`, `BreakEvent`, `LookupEvent`, and `MiningEvent` payloads directly into Rust's `LiveSessionTracker` and `TelemetryIngestor`.
+2. **Phase 2 (Integrated Media Consumption — M6–M8c Implemented):**
+   * **M6 (Media Asset Binding, Range Streaming & Reader Shell):** `MediaAssetStore` manages `in-place` local disk references (with streaming 64 KiB SHA-256 hashing), content-addressed `managed://<sha256>.<ext>` blobs, `http(s)://` stream URLs, and folder SHA-256/number relinking. `kyaru-media://` and `/api/v1/units/{uid}/media` serve RFC 7233 `206 Partial Content` streams (LAN-safe with local path redaction). `units.reader_progress_json` stores Hoshi-aligned EPUB/Manga/Playback state driving Dashboard **Continue Immersion** and `ReaderShell`.
+   * **M7 (Clean-Room Hoshi-Compatible EPUB Reader Engine):** `src-tauri/src/epub.rs` and `src/reader/epub/*` deliver a clean-room EPUB 2/3 engine maintaining 100% schema compatibility with `HoshiEpubProgress` (`bookmark`, 5-color `highlights` with `textFurigana` & `note`, `sasayaki`, and appearance prefs). Supports non-destructive publisher/imprint/store bonus tag stripping on import/open, single/batch direct EPUB import (`EpubImportModal`), `vertical-rl` / `horizontal-tb` paginated & continuous views, full-text search, and live high-water-mark `kyaru:epub` telemetry.
+   * **M8a (Interactive Manga / Mokuro Archive Viewer & Mokuro Catalog):** `src-tauri/src/manga.rs`, `src-tauri/src/mokuro_catalog.rs`, `src/reader/MokuroCatalogPanel.tsx`, and `src/reader/manga/*` deliver `.cbz`/`.zip`/`.mokuro`/legacy `_ocr/*.json` archive viewing with ZIP traversal/symlink/size caps, `Attached > Sibling > Embedded > None` OCR resolution, `kyaru-media://localhost/manga/<unitUid>/<pageIndex>` and `/api/v1/units/{uid}/manga*` + `/api/v1/manga/import/*` delivery (with `allow_lan = true` `403 FORBIDDEN` guards and `mokuroAssetUri` preservation), `mokuro.moe` / WebDAV catalog browsing and direct `.cbz`/`.mokuro` URL resolution inside `Import Manga`, RTL/LTR spread/single/long-strip reading, selectable Mokuro OCR overlays, full-text OCR search, and high-water-mark `kyaru:manga` telemetry.
+   * **M8b (Watch Tab, `yt-dlp`, `librqbit` Torrents, `libmpv` Native Underlay & Watch Mining):** Dedicated `WatchView` tab with `VideoImportModal` (local video/subtitles, YouTube `yt-dlp` inspect/stream/download, and Desktop-only zero-seeding `librqbit` + Nyaa.si RSS search with live `kyaru-media://` / `kyaru-torrent://` streaming), single-window `libmpv` (`mpv_render_context`) GPU underlay with HTML5 `<video>` fallback via `useVideoEngine`, embedded MKV text subtitle extraction (`matroska-demuxer`), audio track switching, `lindera` UTF-16 transcript annotations, `@tanstack/react-virtual` transcript sidebar, SubMiner `ffmpeg` cue audio & WebP/Animated AVIF capture, and GSM-style **Update Last Card** (`Shift+M`).
+   * **M8c (Unified Hachidori Dictionary & Hoshi-Reader-Android Progress Adapters):** **Hachidori** (`dictionary.rs`, `hachidori.rs`, `hachidori_shims/`) runs in Relay mode (`127.0.0.1:19633`) or zero-fork embedded Wasm mode (`19638` with response-time `chrome.*`/fetch-relay shims), powering `DictionaryPopup` across EPUB/Manga/Watch; `hoshi_android.rs` + `HoshiAndroidSyncPanel.tsx` sync `UnitReaderProgress` and sessions with **Hoshi-Reader-Android** via Google Drive (`Hoshi Reader/state/`, `drive.file` scope), Local/Syncthing folders, and `.hoshi`/`.zip`/`ttu` backup archives.
+   * All Phase 2 readers/players and the dictionary bridge emit the exact same `ReadingEvent`, `BreakEvent`, `LookupEvent`, and `MiningEvent` payloads directly into Rust's `LiveSessionTracker` and `TelemetryIngestor`.
 
 ### 1.2 Architectural Lineage (GSM vs. Kechimochi vs. Kyaru)
 
@@ -55,7 +56,7 @@ flowchart TD
 
     DB --> Combiner["Hybrid Query Combiner (Rollups <= Yesterday + Live Today)"]
     Combiner --> Services["Hexagonal AppServices Contract (Desktop IPC / Web REST)"]
-    Services --> UI["4-Tab React UI + Settings/Sync"]
+    Services --> UI["3-Pillar React UI (Library / Watch / Stats + Settings)"]
 
     DB <-->|"3-Way Snapshot + Event Chunks"| Sync["SyncOrchestrator (Pluggable SyncTransport)"]
 ```
@@ -67,15 +68,16 @@ flowchart TD
 ### 2.1 Core Technology Stack
 
 * **Backend (`src-tauri/`):**
-  * **Framework:** Tauri v2 (`tauri`), sharing its core library crate with a standalone Axum binary (`src-tauri/src/bin/web_server.rs`) for self-hosted Web mode.
-  * **Persistence:** `rusqlite` (`bundled`, `functions`) managing a single `kyaru.db`.
-  * **Async & HTTP:** `tokio`, `axum`, `tower-http` (CORS), `reqwest` (`rustls-tls`, no system proxy on local/SSRF-guarded paths).
-  * **Japanese NLP:** `lindera` with bundled IPADIC (or UniDic) dictionary for zero-external-dependency morphological analysis.
-  * **Utilities:** `rayon` (parallel hashing/snapshot prep), `serde` / `serde_json`, `flate2` (gzipped sync snapshots & event chunks), `sha2`, `uuid` (`v4`, `v5`), `chrono` + `chrono-tz`, `image` (magic-byte sniffing), `zip`, `csv`, `tempfile`.
+  * **Framework:** Tauri v2 (`tauri` with `macos-private-api`), sharing its core library crate with a standalone Axum binary (`src-tauri/src/bin/web_server.rs`) for self-hosted Web mode.
+  * **Persistence:** `rusqlite` (`bundled`, `functions`, `backup`) managing a single `kyaru.db`.
+  * **Async & HTTP:** `tokio`, `tokio-util`, `axum` (`ws`), `tower-http` (`cors`), `reqwest` (`rustls-tls`, `stream`, no system proxy on local/SSRF-guarded paths).
+  * **Japanese NLP & Text:** `lindera` (`embed-ipadic`) for zero-external-dependency morphological analysis, `unicode-normalization` (NFC storage keys for Hoshi Android parity), `quick-xml`, `regex`.
+  * **Media, Torrents & Native Video:** `librqbit` (`9.1`, `rust-tls`, `disable-upload` so uploading/seeding is compiled out), `libloading` (dynamic runtime loading of `libmpv` v2 without compile-time linking), `matroska-demuxer` (embedded MKV text subtitle extraction), plus optional runtime binaries (`libmpv`, `ffmpeg` for MP3/Opus/Animated AVIF watch mining, `yt-dlp` for YouTube inspection/streaming/downloading).
+  * **Utilities:** `serde` / `serde_json`, `flate2`, `sha2`, `hex`, `uuid` (`v4`, `v5`), `chrono` + `chrono-tz`, `image` (`jpeg`, `png`, `webp`, `gif`), `zip` (`deflate-flate2`), `csv`, `base64`, `futures-util`, `tempfile`.
 * **Frontend (`src/`):**
   * **UI & State:** React 19, TypeScript (`strict: true`), Vite.
   * **Styling:** Tailwind CSS v4 + CSS custom-property theme tokens (`--bg-base`, `--surface-1`, `--accent`, etc.) supporting dark/light modes and custom/Noctalia palettes.
-  * **Visualization & Virtualization:** `@tanstack/react-virtual` (virtualizing 5,000+ Kanji Grid cells and large libraries), Apache ECharts or uPlot for time-series/speed charts, and custom SVG 365-day heatmaps.
+  * **Visualization & Virtualization:** `@tanstack/react-virtual` (virtualizing Kanji Grid, large libraries, and the Watch player transcript sidebar), Apache ECharts or uPlot for time-series/speed charts, and custom SVG 365-day heatmaps.
 
 ### 2.2 Hexagonal `AppServices` Contract (`src/services/types.ts`)
 
@@ -854,7 +856,7 @@ Scraped results never overwrite user data silently. The Diff-Merge modal diffs p
 
 ## 8. Local HTTP Telemetry API & GSM / Kechimochi Compatibility
 
-### 8.1 Listener Security & Configuration (`src-tauri/src/http_api.rs`)
+### 8.1 Listener Security & Configuration (`src-tauri/src/http_server.rs`, `src-tauri/src/web_api.rs`)
 
 * Disabled by default; desktop-configurable port (default `3031`), `127.0.0.1` Local vs `0.0.0.0` LAN bind, strict `Host`-header IP-class validation, explicit CORS origin allowlist, `X-Kyaru-API: 1` (or `X-Kechimochi-API: 1`) CSRF header check on non-JSON mutations, and `automation` vs `full` scopes. Every mutating request marks `SyncLifecycleStatus::Dirty`.
 
@@ -868,9 +870,10 @@ Scraped results never overwrite user data silently. The Diff-Merge modal diffs p
 | `POST /api/v1/events/break` | Record `pause`, `lookup_open`, `lookup_close`, or `window_unfocus` break boundary. |
 | `POST /api/v1/events/lookup` | Record dictionary lookup (`headword`, `reading`, `surface`, `context_sentence`, `dwell_ms`), auto-resolving `word_id`. |
 | `POST /api/v1/events/mining` | Link an `anki_note_id` to an active `reading_event_uid` / `lookup_event_uid`. |
-| `POST /api/v1/anki-proxy` | Optional local AnkiConnect relay forwarding to `127.0.0.1:8765` (dedicated loopback `reqwest::Client`) so embedded or external **Hachidori** instances automatically record `MiningEvent`s (and receive media injection in Phase 2) on `addNote` / `updateNoteFields`. |
+| `POST /api/v1/anki-proxy` | Optional local AnkiConnect relay forwarding allowlisted actions (`addNote`, `storeMediaFile`, `updateNoteFields`, `guiBrowse`, etc.) to `127.0.0.1:8765` (dedicated loopback `reqwest::Client`) while keeping destructive Anki actions blocked in automation scope. Records `MiningEvent`s and injects cue audio + WebP/Animated AVIF media for built-in mining and **Update Last Card**. |
 | `GET /api/v1/stats/live` & `WS /api/v1/ws/live` | Real-time session stats + throttled live goals stream for external overlays, mpv scripts, or Yomitan bridges. |
 | `GET/POST/PUT/DELETE /api/v1/works`, `/units`, `/sessions`, `/goals` | Full CRUD automation surface. |
+| **Phase 2 (`ApiScope::Full` only):** `/api/v1/watch/*`, `/api/v1/video/*`, `/api/v1/units/{uid}/{subtitles,video-stream,epub,manga,media}`, `/api/v1/manga/catalog*`, `/api/v1/dictionary/*`, `/hachidori/*`, `/api/v1/hoshi-android/*` | Watch shelf, subtitle annotation/extraction, cue audio/AVIF capture, `yt-dlp` YouTube inspect/import, Mokuro Catalog, Hachidori Relay + embedded runtime proxy, and Hoshi-Reader-Android adapters (with `allow_lan` `403 FORBIDDEN` guards and local path redaction). BitTorrent routes are **desktop IPC only** and are never exposed over HTTP. |
 
 ### 8.3 Drop-In Kechimochi Compatibility Shim (`/api/*`)
 
@@ -899,7 +902,7 @@ pub trait SyncTransport: Send + Sync {
 
 Two implementations ship on the `SyncTransport` trait:
 1. **`LocalFolderTransport`:** Syncs against any local/mounted folder (ideal for **Syncthing**, NAS, or rclone) using temp-file + `fsync` + atomic rename.
-2. **`GoogleDriveTransport`:** Syncs privately inside Google Drive `appDataFolder` via loopback OAuth 2.0 + PKCE (`S256`) with tokens stored strictly outside `kyaru.db` in `<app_data_dir>/sync/google_drive_auth.json` (`0o600` on Unix).
+2. **`GoogleDriveTransport`:** Syncs Kyaru state privately inside Google Drive `appDataFolder` via loopback OAuth 2.0 + PKCE (`S256`) with tokens stored strictly outside `kyaru.db` in `<app_data_dir>/sync/google_drive_auth.json` (`0o600` on Unix). Also requests `drive.file` (`DRIVE_COMBINED_SCOPES`) so `hoshi_android.rs` can read/upsert `Hoshi Reader/state/<syncKey>.json` for Hoshi-Reader-Android sync.
 
 ### 9.2 Split Aggregate Snapshot + Content-Addressed Blobs & Event Chunks
 
@@ -926,50 +929,71 @@ Two implementations ship on the `SyncTransport` trait:
 
 ### 10.1 Navigation Surfaces
 
-1. **Dashboard:** Configurable `Today` card (category & subcategory speeds, active reading vs lookup time, cards mined, streak), multi-metric 365-day Heatmap, Activity Flow chart (Day/Week/Month/Year grouped by Category, Subcategory, Tag, or Work), Hourly Speed & Weekday Rhythm cards, Quick-Log modal with per-session category override.
-2. **Library & Work/Unit Detail:** Virtualized Grid/List browser, Tag pill bar + DNF `extra_data` rule builder, multi-stage sort popover; Work Detail page with Unit (Volume/Episode) table, 6-provider Import/Refresh Diff-Merge modal, per-unit speed & lookup-density progression chart, and category/subcategory-aware completion ETA.
-3. **Vocabulary, Kanji & Anki:** Virtualized Interactive Kanji Grid, Global & Per-Work Vocabulary Novelty curves (`new_words_per_10k_chars` + bucketed decay), Lookup Frequency & **"Mining Candidates" (Lookup Leeches)** table with context sentences, Anki retention by work/tag & post-mining relookup rate.
-4. **Goals & Projections:** Daily & deadline goals with day-of-week **"Easy Days"** multipliers and 30-day rolling pace projections.
-5. **Settings, Integrations & Sync (Drawer/View):** `day_rollover_hour` & adaptive timer tuning, Theme/Noctalia palette editor, AnkiConnect mapping & sync trigger, Local HTTP API controls, 3-way multi-device sync & conflict resolution modal, ZIP Backup/Restore & OCC CSV import/export.
+1. **Library (`BookshelfView`, `"Kyaru — Bookshelf"`):** 100% stat-free bookshelf for active bound `Reading` EPUB/Manga units, owning **`Import Novel`**, **`Import Manga`** (including **Mokuro Catalog**), `MediaAssetBindModal`, `Relink Folder`, and launching `ReaderShell`.
+2. **Watch (`WatchView`, `"Kyaru — Watch"`):** Stat-free video shelf + **Continue Watching** owning **`Import Video`** (Local files/subtitles, YouTube `yt-dlp` inspect/stream/download, and Desktop-only zero-seeding BitTorrent + Nyaa search), Downloads drawer, `Relink Folder`, and launching `VideoPlayer` inside `ReaderShell`.
+3. **Stats (`StatsView`, `"Kyaru — Stats"`):** 6-tab analytics workspace in order — `Overview | Media | Goals | Vocab | Sentences | Anki Stats` (with Kanji Grid & Novelty folded into `Vocab`). **Stats → Media** embeds `LibraryView` + `WorkDetailView` across all 4 categories with manual `Add Work`, 6-provider Import/Refresh Diff-Merge modal, per-work `Log Session`, speed overrides, and telemetry (zero Reader/Watch import/bind/relink controls).
+4. **Settings, Integrations & Sync (Drawer/Modal):** `day_rollover_hour` & adaptive timer tuning, Theme/Noctalia palette editor, AnkiConnect mapping & sync trigger, Local HTTP API controls, Hachidori Dictionary mode (Relay vs Embedded Wasm runtime), Watch Mining & Audio Timing settings, 3-way multi-device sync + conflict resolution + **Hoshi-Reader-Android** progress adapters, ZIP Backup/Restore & OCC CSV import/export.
 
-### 10.2 Proposed Repository Structure (`/mnt/Meiya/Kyaru`)
+### 10.2 Repository Structure
 
 ```text
-/mnt/Meiya/Kyaru/
+Kyaru/
+├── AGENTS.md
 ├── ARCHITECTURE.md
+├── docs/
 ├── package.json
 ├── tsconfig.json
 ├── vite.config.ts
 ├── src/
 │   ├── main.tsx
 │   ├── App.tsx
-│   ├── services/
-│   │   ├── types.ts              # AppServices contract
-│   │   ├── index.ts              # Runtime adapter selector
-│   │   ├── desktop.ts            # Tauri invoke/events adapter
-│   │   └── web.ts                # REST/WS adapter for web_server
-│   ├── importers/                # Jiten, AniList, VNDB, Bookmeter, Backloggd, DMM + Diff-Merge modal
-│   ├── library/                  # Virtualized Grid/List, Tag/extra_data DNF filter, multi-stage sort, Work/Unit detail
-│   ├── dashboard/                # Today card, Heatmaps, Activity Flow, Hourly/Weekday rhythm, Quick-Log
-│   ├── linguistics/              # Kanji Grid, Vocab Novelty, Lookup Leeches, Anki Analytics
+│   ├── bookshelf/                # Stat-free Reading bookshelf (EPUB/Manga, Import, Bind, Relink)
+│   ├── components/               # Shared UI components (logo, modals)
+│   ├── dashboard/                # 6-tab StatsView, Today card, Heatmaps, Activity Flow
+│   ├── dictionary/               # Hachidori DictionaryPopup, Relay & embedded Wasm runtime bridge
 │   ├── goals/                    # Daily/Deadline Goals, Easy Days, 30-day Projections
-│   └── settings/                 # Rollover/Theme, HTTP API, AnkiConnect, Sync & Conflict UI, CSV/Backups
+│   ├── importers/                # Jiten, AniList, VNDB, Bookmeter, Backloggd, DMM + Diff-Merge modal
+│   ├── library/                  # Stats -> Media catalog (LibraryView) & WorkDetailView
+│   ├── linguistics/              # Kanji Grid, Vocab Novelty, Sentences, Lookup Leeches, Anki Analytics
+│   ├── reader/                   # ReaderShell, BindModal, EpubImportModal, MokuroCatalogPanel, epub/*, manga/*
+│   ├── services/                 # AppServices contract (types, index, desktop, web, mock, mockEpub, mockManga)
+│   ├── settings/                 # Telemetry/Anki/HTTP/Theme/SyncSettingsPanel & HoshiAndroidSyncPanel
+│   ├── theme/                    # Material 3 Expressive + Noctalia palette engine
+│   └── watch/                    # WatchView, VideoImportModal, TorrentImportPanel/Drawer, VideoPlayer, useVideoEngine, VirtualizedTranscriptSidebar
 └── src-tauri/
     ├── Cargo.toml
     ├── tauri.conf.json
     └── src/
-        ├── lib.rs
+        ├── lib.rs                # Tauri setup, kyaru-media:// protocol & command registration
         ├── main.rs
+        ├── commands.rs           # Tauri IPC handlers
         ├── bin/web_server.rs     # Standalone Axum server
+        ├── web_api.rs            # /api/v1/* Axum router & handlers
+        ├── http_server.rs        # HTTP listener lifecycle & host/CSRF/scope security
+        ├── kechimochi_api.rs     # Drop-in Kechimochi /api/* compat shim
         ├── db/                   # WAL priority writer, schema/migrations, models
         ├── telemetry/            # LiveSessionTracker, adaptive speed, dual time, rollups
-        ├── nlp/                  # Background lindera tokenizer, kanji/vocab novelty
+        ├── nlp/                  # Background lindera tokenizer (with UTF-16 spans), kanji/vocab/sentences
         ├── anki/                 # AnkiConnect client & SQLite mirror sync
-        ├── http_api.rs           # /api/v1/* + Kechimochi /api/* compat shim
-        ├── remote_fetch.rs       # DNS-pinned SSRF-hardened fetch proxy & cover store
+        ├── goals/                # Goal & Easy Day projections
+        ├── covers.rs             # Content-addressed cover store
+        ├── remote_fetch.rs       # DNS-pinned SSRF-hardened fetch proxy
         ├── csv_import.rs         # Two-phase OCC CSV analyze/apply
         ├── backup.rs             # Atomic ZIP backup & staged restore
-        └── sync/                 # SyncTransport (LocalFolderTransport, GoogleDriveTransport), snapshot, 3-way merge, orchestrator
+        ├── media_assets.rs       # Asset binding, managed blobs, relinking, Hoshi progress types
+        ├── epub.rs               # Clean-room Hoshi-compatible EPUB 2/3 parser & sanitizer
+        ├── manga.rs              # CBZ/ZIP/Mokuro archive engine
+        ├── mokuro_catalog.rs     # mokuro.moe / WebDAV catalog & direct URL resolver
+        ├── video.rs              # Watch shelf, subtitles (SRT/VTT/ASS) & yt-dlp YouTube helpers
+        ├── watch_mining.rs       # Subtitle token annotations, SubMiner timing, safe ffmpeg MP3/Opus/AVIF
+        ├── dictionary.rs         # Hachidori Relay bridge & dictionary mining
+        ├── hachidori.rs          # Zero-fork embedded Hachidori archive installer & loopback shim proxy
+        ├── hachidori_shims/      # Response-injected chrome.* & fetch-relay JS shims
+        ├── hoshi_android.rs      # Hoshi-Reader-Android Drive/Local/Archive sync adapters
+        ├── mpv/                  # Dynamic libmpv FFI, cross-platform GPU underlay, stream_cb, matroska-demuxer
+        ├── torrent/              # Desktop-only zero-seeding librqbit controller, episodes & Nyaa RSS
+        ├── sync/                 # SyncTransport (LocalFolder, GoogleDrive), snapshot, 3-way merge, orchestrator
+        └── theme.rs              # Host/Noctalia palette reader
 ```
 
 ### 10.3 5-Milestone Implementation & Verification Roadmap
@@ -982,25 +1006,31 @@ Two implementations ship on the `SyncTransport` trait:
 | **4. NLP, Lookups, Anki & Goals** | Background `lindera` worker, `word_stats_cache` triggers, `lookup_events` & leech/relookup queries, AnkiConnect mirror, Vocab/Kanji/Anki tab, Goals + Easy Days + 30d Projections tab. | Tokenization accuracy & trigger consistency tests, leech-ranking & relookup SQL tests, goal projection math tests. |
 | **5. Pluggable 3-Way Sync & Backups** | `SyncTransport` (`LocalFolderTransport` + `GoogleDriveTransport`), split snapshot + event-chunk 3-way merge, `DuplicateWorkIdentity` & conflict UI, `__sync_apply_commit_marker` recovery, ZIP backup & OCC CSV. | `proptest` 3-way merge commutativity/convergence tests, simulated crash-recovery tests, OCC `review_token` staleness tests. |
 
-### 10.4 Phase 2 Consumption Architecture (M6–M8a Implemented, M8b+ `libmpv` & `Hachidori`)
+### 10.4 Phase 2 Consumption Architecture (M6–M8c Implemented)
 
 #### M6 — Media Asset Binding, Range Streaming & Reader Shell (Implemented)
 * **Hybrid Asset Storage (`media_assets.rs`):** Each `Unit` binds either an `in-place` local filesystem path (streaming 64 KiB SHA-256 hashing; >32 MiB hashed asynchronously via `DbPriority::Low`), a content-addressed managed blob (`managed://<sha256>.<ext>` under `<app_data_dir>/media/` with reference-counted orphan pruning on delete/rebind/unbind), or a portable `http(s)://` stream URL. `relink_work_assets_in_folder` rebinds moved folders by exact SHA-256 first, then filename/title/unit number heuristics.
 * **Range-Capable Media Serving & LAN Security:** Desktop registers `kyaru-media://` via `register_asynchronous_uri_scheme_protocol` (clamping open-ended `206 Partial Content` slices to 4 MiB chunks and capping un-ranged `200 OK` responses at 256 MiB); HTTP `/api/v1/units/{uid}/media` streams async 64 KiB chunks via `Body::from_stream` with full RFC 7233 `200`/`206`/`416` semantics. Under `allow_lan = true`, local `bind-path` and `relink-folder` return `403 FORBIDDEN` and local paths are redacted to `local:///<basename>`.
 * **Hoshi-Aligned Typed Progress (`units.reader_progress_json`):** Persists `{ schemaVersion: 1, activeSurface, percentComplete, updatedAt, lastOpenedAt, epub, manga, playback }` alongside unknown extension keys. `epub` stores Hoshi-compatible `bookmark: { chapterIndex, progress, characterCount }`, 5-color `highlights` (`yellow | green | blue | pink | purple`, plus optional `textFurigana` & `note`), appearance settings, and `sasayaki: { lastPosition, delay, rate, volume, audioPath }`.
-* **M6 `ReaderShell` & Dashboard Continue Immersion:** `DashboardView` surfaces Continue Immersion cards (`GET /api/v1/reader/continue`); `ReaderShell` provides unit switching, live pulse + focus-break telemetry, playable HTML5 Audio/Video with resume & 5-second `ingest_heartbeat` sync, Manga page controls, and direct `ReadingEvent` ingestion.
+* **M6 `ReaderShell` & Dashboard Continue Immersion:** `DashboardView` surfaces Continue Immersion cards (`GET /api/v1/reader/continue`); `ReaderShell` provides unit switching, live pulse + focus-break telemetry, playable HTML5 Audio/Video with resume & heartbeat sync, Manga page controls, and direct `ReadingEvent` ingestion.
 
 #### M7 — Clean-Room Hoshi-Compatible EPUB Reader Engine (Implemented)
 * **Backend EPUB 2/3 Package, Sanitization & Direct Import (`src-tauri/src/epub.rs`):** Unpacks EPUB ZIP archives using existing workspace crates (`zip`, `quick-xml`, `regex`) with path-traversal rejection, symlink rejection, and decompression/entry size caps (`EpubCache` LRU-8 keyed by `(unit_uid, path, mtime, len, strip_options)`). Parses OPF `<dc:publisher>`, `calibre:series` / EPUB 3 `belongs-to-collection`, `<nav epub:type="toc">`, and EPUB 2 `.ncx` hierarchies (stripping `<rt>`/`<rp>` furigana from labels), non-destructively strips common bracketed publisher/imprint/store bonus tags (`clean_epub_title` with `TelemetryConfig` toggle + custom regex/literal patterns, preserving raw EPUB bytes & `media_asset_sha256`), extracts covers into `CoverStore`, backfills empty `unit.title` / `0` `character_count` on bind, resolves `#fragment` offsets, counts Hoshi/ttu countable characters excluding furigana and `\u3000`, sanitizes chapter XHTML (`<script>`/event/dangerous-scheme stripping + asset URI rewriting) and scopes styles under `.kyaru-epub-content`, and indexes chapter plain text for full-text search.
-* **Dual Delivery & Import (`kyaru-media://localhost/epub/*`, `/api/v1/units/{uid}/epub/*`, `/api/v1/epub/import/*`, & Browser Mock ZIP Engine):** Exposes `open_unit_epub`, `load_unit_epub_chapter`, `search_unit_epub`, `get_unit_epub_resource_url`, and single/batch EPUB inspect & import (`inspectUploadedEpubFile`, `inspectLocalEpubPath`, `importUploadedEpubFile`, `importLocalEpubPath`) across `AppServices` (`desktop.ts`, `web.ts`, `index.ts`, plus `mockEpub.ts` supporting both a seeded Bookworm demo book and browser `DecompressionStream("deflate-raw")` unboxing for uploaded `.epub` files), with LAN `403 FORBIDDEN` guards on local-path endpoints.
-* **`HoshiEpubReader` UI & Live Telemetry (`src/reader/epub/`, `src/reader/EpubImportModal.tsx`):** Provides Collection **Import EPUB** single/batch import with cleaned title/tag diff preview, and renders `vertical-rl` (`rtl` navigation) and `horizontal-tb` (`ltr` navigation) layouts in both CSS Multi-Column `paginated` and `continuous` scroll modes with paper/sepia/night/oled/auto themes, Mincho/Gothic fonts, furigana visibility toggles, TOC/Highlights/Search drawers, `#fragment` TOC/anchor jumps, clean-room DOM highlight wrapping (`epubDomEngine.ts`), lookup break + lookup ledger emission, and high-water-mark `ReadingEvent` (`source: "kyaru:epub"`) ingestion inside a full-width toggleable `ReaderShell` workspace.
+* **Dual Delivery & Import (`kyaru-media://localhost/epub/*`, `/api/v1/units/{uid}/epub/*`, `/api/v1/epub/import/*`, & Browser Mock ZIP Engine):** Exposes `open_unit_epub`, `load_unit_epub_chapter`, `search_unit_epub`, `get_unit_epub_resource_url`, and single/batch EPUB inspect & import across `AppServices` (`desktop.ts`, `web.ts`, `index.ts`, plus `mockEpub.ts` supporting both a seeded Bookworm demo book and browser `DecompressionStream("deflate-raw")` unboxing for uploaded `.epub` files), with LAN `403 FORBIDDEN` guards on local-path endpoints.
+* **`HoshiEpubReader` UI & Live Telemetry (`src/reader/epub/`, `src/reader/EpubImportModal.tsx`):** Provides single/batch import with cleaned title/tag diff preview, and renders `vertical-rl` (`rtl` navigation) and `horizontal-tb` (`ltr` navigation) layouts in both CSS Multi-Column `paginated` and `continuous` scroll modes with paper/sepia/night/oled/auto themes, Mincho/Gothic fonts, furigana visibility toggles, TOC/Highlights/Search drawers, `#fragment` TOC/anchor jumps, clean-room DOM highlight wrapping (`epubDomEngine.ts`), lookup break + lookup ledger emission, and high-water-mark `ReadingEvent` (`source: "kyaru:epub"`) ingestion inside `ReaderShell`.
 
-#### M8a — Interactive Manga / Mokuro Archive Viewer (Implemented)
+#### M8a — Interactive Manga / Mokuro Archive Viewer & Mokuro Catalog (Implemented)
 * **Backend Archive & Mokuro Engine (`src-tauri/src/manga.rs`, `src-tauri/src/media_assets.rs`):** Unpacks `.cbz`/`.zip` archives with natural page ordering, `__MACOSX`/dotfile filtering, ZIP path-traversal/symlink rejection, strict entry/image/sidecar size caps, `image::ImageReader` dimension sniffing, and LRU-8 `MangaCache`. Supports standard `.mokuro` (`v0.2.x`) and legacy `_ocr/*.json` with precedence `Attached > Sibling (in-place local files only) > Embedded > None`, plus standalone `.mokuro` (`Direct`) resolution confined to canonicalized parent/stem directories. Managed `.mokuro` sidecars survive orphan pruning via `referenced_managed_asset_uris`, and `validate_unit_reader_progress` always preserves existing `manga.mokuro_asset_uri` so `PUT /api/v1/units/{uid}/progress` cannot inject or overwrite filesystem paths.
-* **Dual Delivery, Import & Security (`kyaru-media://localhost/manga/*`, `/api/v1/units/{uid}/manga*`, `/api/v1/manga/import/*`):** Exposes manifest, page image (`nosniff`), OCR search, sidecar attach/detach, and archive inspect/import endpoints across `AppServices` (`desktop.ts`, `web.ts`, `index.ts`, plus `mockManga.ts` with a 6-page seeded `よつばと! 2` SVG+Mokuro volume and real browser ZIP unpacking). Under `allow_lan = true`, local-path endpoints return `403 FORBIDDEN` and local `mokuroAssetUri` values are redacted.
-* **`MangaReader` UI, Unified Import & Live Telemetry (`src/reader/manga/`, `src/reader/EpubImportModal.tsx`, `src/bookshelf/BookshelfView.tsx`):** `EpubImportModal` unifies `.epub`/`.cbz`/`.zip`/`.mokuro` imports with matching-stem auto-pairing and zero stats in `Library`. `MangaReader` renders inside `ReaderShell` with `Single | Spread | Long Strip`, RTL/LTR direction & smart landscape spread soloing (`mangaLayoutEngine.ts`), zoom/pan, keyboard shortcuts, image preloading, percentage-positioned selectable Mokuro OCR bubbles (`hover | always | outline` in `MokuroPageCanvas.tsx`), 5 modal bottom sheets (`MangaReaderPanels.tsx`: Pages & Search, Layout & Mokuro, Display, Statistics, Media & Sidecar), floating lookup popup (`lookup_open`/`LookupEvent`/`lookup_close`), and high-water-mark `kyaru:manga` telemetry (`pages/hour` + OCR `chars/hour`).
+* **Mokuro Catalog (`src-tauri/src/mokuro_catalog.rs`, `src/reader/MokuroCatalogPanel.tsx`):** Browses and filters `https://mokuro.moe` (or custom WebDAV catalog base URLs) with multi-select genre tag pills, resolves pasted direct `.cbz`/`.mokuro` URLs, and downloads/imports volumes via `remote_fetch.rs` into `managed://` storage inside `Import Manga`.
+* **Dual Delivery, Import & Security (`kyaru-media://localhost/manga/*`, `/api/v1/units/{uid}/manga*`, `/api/v1/manga/import/*`, `/api/v1/manga/catalog*`):** Exposes manifest, page image (`nosniff`), OCR search, sidecar attach/detach, archive inspect/import, and catalog endpoints across `AppServices` (`desktop.ts`, `web.ts`, `index.ts`, plus `mockManga.ts`). Under `allow_lan = true`, local-path endpoints return `403 FORBIDDEN` and local `mokuroAssetUri` values are redacted.
+* **`MangaReader` UI & Live Telemetry (`src/reader/manga/`, `src/reader/EpubImportModal.tsx`, `src/bookshelf/BookshelfView.tsx`):** `EpubImportModal` unifies `.epub`/`.cbz`/`.zip`/`.mokuro` imports with matching-stem auto-pairing and zero stats in `Library`. `MangaReader` renders inside `ReaderShell` with `Single | Spread | Long Strip`, RTL/LTR direction & smart landscape spread soloing (`mangaLayoutEngine.ts`), zoom/pan, keyboard shortcuts, image preloading, percentage-positioned selectable Mokuro OCR bubbles (`hover | always | outline` in `MokuroPageCanvas.tsx`), 5 modal bottom sheets (`MangaReaderPanels.tsx`), floating lookup popup (`lookup_open`/`LookupEvent`/`lookup_close`), and high-water-mark `kyaru:manga` telemetry (`pages/hour` + OCR `chars/hour`).
 
-#### M8b+ Engines & Dictionary Bridge (Planned)
-* **Future Android Hoshi Alignment:** Adapting **Hoshi-Reader-Android** (`HuangAntimony/Hoshi-Reader-Android`) on top of the exact same M5-synced `UnitReaderProgress` schema.
-* **Single-Window `libmpv` Surface:** On Desktop, `libmpv` (`mpv_render_context`) renders video directly inside Kyaru's single tiled/fullscreen Tauri window (`sub-visibility=no`) while React renders interactive subtitle cues, `lindera` + `word_stats_cache` + `word_anki_links` annotations (`i+1` lines, active Lookup Leeches, lapsed Anki cards), and a virtualized `@tanstack/react-virtual` transcript sidebar (click-to-seek, `A-B` loop, multi-cue Shift-select mining). Web mode uses HTML5 `<video>` / Jellyfin HLS behind the same `AppServices` interface, avoiding multi-window floating overlay coordinate polling on Wayland/Hyprland.
-* **Hachidori (`bee-san/hachidori`) Lookup & Mining Bridge:** Instead of building a custom dictionary parser or deinflector, Kyaru hosts unmodified **Hachidori** (`hoshidicts` Wasm + OPFS/IDBFS) inside Tauri via a lightweight WebExtension `chrome.*` polyfill / iframe shim (and supports either embedded Hachidori or the native Hachidori browser extension in `web_server` mode). Popup open/close messages emit `BreakEvent(lookup_open`/`lookup_close`) + `LookupEvent(dwell_ms)` into `TelemetryIngestor`, while routing Hachidori's AnkiConnect target through Kyaru's `/api/v1/anki-proxy` (`127.0.0.1:8765`) injects `libmpv`/`ffmpeg` cue audio + WebP screenshots and persists `MiningEvent`s with zero fork of Hachidori.
+#### M8b — Watch Tab, `yt-dlp`, `librqbit` Torrents, `libmpv` Native Underlay & Watch Mining (Implemented)
+* **Dedicated Watch Pillar (`src/watch/WatchView.tsx`, `src/watch/VideoImportModal.tsx`):** Stat-free active `Watching` shelf + **Continue Watching** row (OS window title `"Kyaru — Watch"`). `VideoImportModal` supports (1) local video + subtitle import, (2) YouTube inspect/stream/download via optional `yt-dlp` (`src-tauri/src/video.rs`) with Japanese subtitle auto-pairing (SRT/VTT rolling dedupe/ASS parser), and (3) Desktop-only BitTorrent import (`TorrentImportPanel.tsx` + `TorrentDownloadsDrawer.tsx`).
+* **Desktop-Only Zero-Seeding `librqbit` Engine & Nyaa.si Search (`src-tauri/src/torrent/`):** `TorrentController` runs a single lazily started `librqbit` (`9.1`, `disable-upload`) session with fast-resume, JSON session persistence, and DHT under `<app_data_dir>/torrents/`. Uploading is compiled out and torrents auto-pause upon completion so Kyaru never seeds. `jobs.json` and `settings.json` stay strictly device-local (excluded from sync and never exposed over Web/LAN). `torrent/nyaa.rs` fetches Nyaa.si RSS via `remote_fetch.rs` and builds magnets with public trackers; `torrent/episodes.rs` cleans release titles, detects episode numbers, masks padding entries, and auto-pairs Japanese subtitle tracks. While downloading, incomplete video files stream through `librqbit::FileStream` (prioritizing pieces under the playhead) via both `kyaru-media://localhost/unit/<uid>` (`serve_torrent_stream_range`, HTTP `206` / `200`) and `libmpv`'s custom read-only `kyaru-torrent://<info_hash>/<file_index>` (`mpv_stream_cb_add_ro` with `CancellationToken` seek/shutdown unblocking in `src-tauri/src/mpv/stream_cb.rs`). On completion, `TorrentController::tick` re-binds finalized videos (computing SHA-256) and auto-attaches paired subtitles.
+* **Single-Window Embedded `libmpv` Underlay (`src-tauri/src/mpv/`, `src/watch/useVideoEngine.ts`):** Loads `libmpv` v2 dynamically at runtime via `libloading` (zero compile-time link requirement; falls back gracefully to HTML5 `<video>` and `ReaderShell` `<audio>` served over Kyaru's lazy token-guarded loopback HTTP media server `src-tauri/src/media_stream_server.rs` to avoid WebKitGTK GStreamer's custom-scheme `FormatError`, with `KYARU_DISABLE_LIBMPV=1` available for troubleshooting). Configures `vo=libmpv`, `hwdec=auto-safe`, `sub-visibility=no`, `osc=no`, `osd-level=0`, `keep-open=yes`, and `idle=yes` so React remains the sole owner of interactive subtitles, Hachidori lookups, A-B looping, and Watching telemetry. Platform surfaces (`surface/{linux,windows,macos}.rs`) render `mpv_render_context` (`OPENGL`) behind the transparent WebView (`"transparent": true`, `macOSPrivateApi: true`, scoped `html[data-native-video-active="true"]` cutout in `src/index.css`), using `gtk::Overlay` + `gtk::Layout` + `gtk::GLArea` on Linux so tiling WM minimum size (Hyprland) never inflates. Also supports live audio track switching, pure-Rust Matroska embedded text subtitle extraction (`src-tauri/src/mpv/mkv.rs` via `matroska-demuxer`, flagging bitmap PGS/VobSub tracks as non-text and deferring extraction while a torrent is incomplete), and raw `screenshot-raw` BGRA → downscaled WebP capture.
+* **Watch Subtitle Intelligence & Mining (`src-tauri/src/watch_mining.rs`, `src/watch/VirtualizedTranscriptSidebar.tsx`, `src/watch/cueTiming.ts`):** Extends `lindera` IPADIC tokenization with UTF-16 character spans (`tokenize_with_spans`). `annotateSubtitleCues` runs a single `PRAGMA query_only = ON` SQLite lookup returning sparse inline highlights (`lapsed_anki`, `lookup_leech`, `i1_target`) rendered with semantic underlines strictly inside the `@tanstack/react-virtual` transcript sidebar (auto-follow with manual-scroll pause & "Jump to current", search, single-click seek, Shift-click multi-cue range Loop/Mine/Update Last Card). SubMiner-style cue timing (`audioPadStartMs`, `audioPadEndMs`, `subOffsetMs` compensation, overlap merge, live `sub-start`/`sub-end` fallback, start/end `±250ms` nudges) drives safe shell-free `ffmpeg` MP3/Opus audio slicing (`-map 0:a:<index>`) and optional WebP / Animated AVIF capture (graceful WebP fallback when AV1 encoding or `ffmpeg` is unavailable). Built-in mining and GSM-style **Update Last Card** (`Shift+M`) inject audio/picture via `/api/v1/anki-proxy` (`storeMediaFile`, `updateNoteFields`, `guiBrowse`), persist `MiningEvent` flags, and respect overwrite/field settings.
+
+#### M8c — Unified Hachidori Dictionary & Hoshi-Reader-Android Progress Adapters (Implemented)
+* **Hachidori Relay & Zero-Fork Embedded Wasm Runtime (`src-tauri/src/dictionary.rs`, `src-tauri/src/hachidori.rs`, `src-tauri/src/hachidori_shims/`, `src/dictionary/`):** Unmodified **Hachidori** (`hoshidicts` Wasm + OPFS/IDBFS) integrates in two modes: (1) **Relay Bridge** forwarding lookups to an external Hachidori server (`127.0.0.1:19633`), or (2) **Embedded Runtime** storing extracted extension files unmodified under `<app_data_dir>/hachidori/ext/` (installed via ZIP upload or public fetch) served over loopback HTTP (`127.0.0.1:19638`, or `/hachidori` in `web_server` under `ApiScope::Full`) with response-time injected `chrome.*` polyfill and fetch-relay JS shims (`kyaru_shim.js`, `kyaru_worker_shim.js`, `kyaru_host_bridge.js`). `DictionaryPopup` emits `lookup_open`/`LookupEvent`/`lookup_close` and routes mining through `/api/v1/anki-proxy`.
+* **Hoshi-Reader-Android Progress Adapters (`src-tauri/src/hoshi_android.rs`, `src/settings/HoshiAndroidSyncPanel.tsx`):** Translates bidirectionally (with zero schema bump) between Kyaru's `units.reader_progress_json` (`HoshiEpubProgress`) + `sessions` and **Hoshi-Reader-Android** across three targets inside **Settings → Multi-Device Sync**: (1) **Google Drive** (`Hoshi Reader/state/<syncKey>.json`, `formatVersion: 1`, `drive.file` scope), (2) **Local / Syncthing Folder** (auto-detecting `state/<syncKey>.json` or Android `Books/<folder>/` sidecars with Apple Core Foundation epoch conversion and NFC `hoshi_storage_name`), and (3) **Backup Archive** (`.hoshi`/`.zip` upload import including `ttu` `progress_*.json`/`statistics_*.json`/`audioBook_*.json`, plus Kyaru EPUB progress `.zip` export). CRDT merges preserve unknown fields, local Kyaru notes, and device-local audio settings; imported `hoshi:android` sessions use deterministic UUIDv5 IDs respecting `sync_tombstones` and invalidating/rebuilding rollups. Local-folder endpoints enforce `allow_lan = true` `403 FORBIDDEN` guards and redact `localFolderPath`.

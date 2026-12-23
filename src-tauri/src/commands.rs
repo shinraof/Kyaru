@@ -1665,6 +1665,7 @@ pub async fn import_youtube_video_cmd(
 #[tauri::command]
 pub async fn resolve_unit_video_stream_cmd(
     db: State<'_, DbHandle>,
+    media_server: State<'_, crate::media_stream_server::LocalMediaStreamServer>,
     unit_uid: String,
 ) -> Result<crate::video::ResolvedVideoStream, DbError> {
     let unit = db
@@ -1693,9 +1694,10 @@ pub async fn resolve_unit_video_stream_cmd(
             is_external: true,
         });
     }
+    let stream_url = media_server.unit_stream_url(&unit_uid).await?;
     Ok(crate::video::ResolvedVideoStream {
-        unit_uid: unit_uid.clone(),
-        stream_url: format!("kyaru-media://localhost/unit/{unit_uid}"),
+        unit_uid,
+        stream_url,
         is_external: false,
     })
 }

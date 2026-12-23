@@ -327,6 +327,20 @@ impl NativeVideoController {
     }
 
     pub fn capabilities(&self) -> VideoBackendCapabilities {
+        if std::env::var("KYARU_DISABLE_LIBMPV")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            return VideoBackendCapabilities {
+                active_backend: "html5".into(),
+                libmpv_available: false,
+                libmpv_version: None,
+                loaded_path: None,
+                surface_backend: self.inner.surface.backend_name().into(),
+                fallback_reason: Some(
+                    "Disabled via KYARU_DISABLE_LIBMPV; using HTML5 <video>".into(),
+                ),
+            };
+        }
         if !self.inner.surface.is_supported() {
             return VideoBackendCapabilities {
                 active_backend: "html5".into(),
@@ -377,6 +391,10 @@ impl NativeVideoController {
         }
 
         let lib = self.probe_libmpv().map_err(DbError::Validation)?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
+        }
         let handle = unsafe { (lib.create)() };
         if handle.is_null() {
             return Err(DbError::Validation("mpv_create returned null".into()));

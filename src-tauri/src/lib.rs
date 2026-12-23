@@ -14,6 +14,7 @@ pub mod manga;
 pub mod mokuro_catalog;
 pub mod kechimochi_api;
 pub mod media_assets;
+pub mod media_stream_server;
 pub mod nlp;
 pub mod remote_fetch;
 pub mod sync;
@@ -352,197 +353,196 @@ fn handle_kyaru_media_protocol<R: tauri::Runtime>(
     tauri::async_runtime::spawn(async move {
         let db = app_handle.state::<DbHandle>().inner().clone();
         let store = app_handle.state::<MediaAssetStore>().inner().clone();
+        let torrents = app_handle
+            .try_state::<crate::torrent::TorrentController>()
+            .map(|t| t.inner().clone());
+        let resp = serve_unit_media_protocol_request(
+            &db,
+            &store,
+            torrents.as_ref(),
+            &unit_uid,
+            range_header.as_deref(),
+            &method,
+        )
+        .await;
+        responder.respond(resp);
+    });
+}
 
-        let unit = match db.read(move |conn| get_unit_by_uid(conn, &unit_uid)).await {
-            Ok(u) => u,
-            Err(_) => {
-                responder.respond(build_protocol_response(
-                    StatusCode::NOT_FOUND,
-                    "text/plain",
-                    &[],
-                    b"Unit not found".to_vec(),
-                ));
-                return;
-            }
-        };
-
-        let Ok(Some(path)) = resolve_unit_backing_file(&unit, &store) else {
-            responder.respond(build_protocol_response(
+pub(crate) async fn serve_unit_media_protocol_request(
+    db: &DbHandle,
+    store: &MediaAssetStore,
+    torrents: Option<&crate::torrent::TorrentController>,
+    unit_uid: &str,
+    range_header: Option<&str>,
+    method: &Method,
+) -> Response<Vec<u8>> {
+    let uid_lookup = unit_uid.to_string();
+    let unit = match db.read(move |conn| get_unit_by_uid(conn, &uid_lookup)).await {
+        Ok(u) => u,
+        Err(_) => {
+            return build_protocol_response(
                 StatusCode::NOT_FOUND,
                 "text/plain",
                 &[],
-                b"No local or managed media asset bound".to_vec(),
-            ));
-            return;
-        };
-
-        // Still-downloading torrent files are served through the engine's
-        // piece-prioritising stream instead of the (sparse) file on disk.
-        if let Some(torrents) = app_handle.try_state::<crate::torrent::TorrentController>() {
-            let torrents = torrents.inner().clone();
-            if let Some((info_hash, file_index, total_len)) =
-                torrents.incomplete_stream_target(&path)
-            {
-                serve_torrent_stream_range(
-                    &torrents,
-                    &info_hash,
-                    file_index,
-                    total_len,
-                    &path,
-                    range_header.as_deref(),
-                    &method,
-                    responder,
-                )
-                .await;
-                return;
-            }
+                b"Unit not found".to_vec(),
+            );
         }
+    };
 
-        let mut file = match tokio::fs::File::open(&path).await {
-            Ok(f) => f,
-            Err(_) => {
-                responder.respond(build_protocol_response(
-                    StatusCode::NOT_FOUND,
-                    "text/plain",
-                    &[],
-                    b"Media file missing on disk".to_vec(),
-                ));
-                return;
-            }
-        };
+    let Ok(Some(path)) = resolve_unit_backing_file(&unit, store) else {
+        return build_protocol_response(
+            StatusCode::NOT_FOUND,
+            "text/plain",
+            &[],
+            b"No local or managed media asset bound".to_vec(),
+        );
+    };
 
-        let Ok(meta) = file.metadata().await else {
-            responder.respond(build_protocol_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "text/plain",
-                &[],
-                b"Failed to stat media file".to_vec(),
-            ));
-            return;
-        };
-        if !meta.is_file() {
-            responder.respond(build_protocol_response(
+    // Still-downloading torrent files are served through the engine's
+    // piece-prioritising stream instead of the (sparse) file on disk.
+    if let Some(torrents) = torrents {
+        if let Some((info_hash, file_index, total_len)) = torrents.incomplete_stream_target(&path) {
+            return serve_torrent_stream_range(
+                torrents,
+                &info_hash,
+                file_index,
+                total_len,
+                &path,
+                range_header,
+                method,
+            )
+            .await;
+        }
+    }
+
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return build_protocol_response(
                 StatusCode::NOT_FOUND,
                 "text/plain",
                 &[],
-                b"Media asset is not a regular file".to_vec(),
-            ));
-            return;
+                b"Media file missing on disk".to_vec(),
+            );
         }
+    };
 
-        let total_len = meta.len();
-        let mime = infer_mime_fallback(&path.to_string_lossy());
+    let Ok(meta) = file.metadata().await else {
+        return build_protocol_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "text/plain",
+            &[],
+            b"Failed to stat media file".to_vec(),
+        );
+    };
+    if !meta.is_file() {
+        return build_protocol_response(
+            StatusCode::NOT_FOUND,
+            "text/plain",
+            &[],
+            b"Media asset is not a regular file".to_vec(),
+        );
+    }
 
-        if let Some(raw_range) = range_header {
-            let spec = match parse_single_byte_range(&raw_range, total_len) {
-                Ok(s) => s,
-                Err(ByteRangeError::Malformed) | Err(ByteRangeError::Unsatisfiable) => {
-                    responder.respond(build_protocol_response(
-                        StatusCode::RANGE_NOT_SATISFIABLE,
-                        "text/plain",
-                        &[("Content-Range", format!("bytes */{total_len}"))],
-                        Vec::new(),
-                    ));
-                    return;
-                }
-            };
+    let total_len = meta.len();
+    let mime = infer_mime_fallback(&path.to_string_lossy());
 
-            let end_inclusive = spec
-                .end_inclusive
-                .min(spec.start.saturating_add(MAX_PROTOCOL_RANGE_CHUNK - 1))
-                .min(total_len.saturating_sub(1));
-            let chunk_len = end_inclusive.saturating_sub(spec.start).saturating_add(1);
-            let headers = [
-                (
-                    "Content-Range",
-                    format!("bytes {}-{end_inclusive}/{total_len}", spec.start),
-                ),
-                ("Content-Length", chunk_len.to_string()),
-            ];
-
-            if method == Method::HEAD {
-                responder.respond(build_protocol_response(
-                    StatusCode::PARTIAL_CONTENT,
-                    mime,
-                    &headers,
+    if let Some(raw_range) = range_header {
+        let spec = match parse_single_byte_range(raw_range, total_len) {
+            Ok(s) => s,
+            Err(ByteRangeError::Malformed) | Err(ByteRangeError::Unsatisfiable) => {
+                return build_protocol_response(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "text/plain",
+                    &[("Content-Range", format!("bytes */{total_len}"))],
                     Vec::new(),
-                ));
-                return;
+                );
             }
+        };
 
-            if file.seek(std::io::SeekFrom::Start(spec.start)).await.is_err() {
-                responder.respond(build_protocol_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "text/plain",
-                    &[],
-                    b"Seek failure".to_vec(),
-                ));
-                return;
-            }
+        let end_inclusive = spec
+            .end_inclusive
+            .min(spec.start.saturating_add(MAX_PROTOCOL_RANGE_CHUNK - 1))
+            .min(total_len.saturating_sub(1));
+        let chunk_len = end_inclusive.saturating_sub(spec.start).saturating_add(1);
+        let headers = [
+            (
+                "Content-Range",
+                format!("bytes {}-{end_inclusive}/{total_len}", spec.start),
+            ),
+            ("Content-Length", chunk_len.to_string()),
+        ];
 
-            let mut buf = vec![0u8; chunk_len as usize];
-            if file.read_exact(&mut buf).await.is_err() {
-                responder.respond(build_protocol_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "text/plain",
-                    &[],
-                    b"Read failure".to_vec(),
-                ));
-                return;
-            }
-
-            responder.respond(build_protocol_response(
+        if *method == Method::HEAD {
+            return build_protocol_response(
                 StatusCode::PARTIAL_CONTENT,
                 mime,
                 &headers,
-                buf,
-            ));
-            return;
-        }
-
-        if method == Method::HEAD {
-            responder.respond(build_protocol_response(
-                StatusCode::OK,
-                mime,
-                &[("Content-Length", total_len.to_string())],
                 Vec::new(),
-            ));
-            return;
+            );
         }
 
-        if total_len > MAX_PROTOCOL_FULL_BYTES {
-            responder.respond(build_protocol_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "text/plain",
-                &[],
-                b"Full-file protocol response exceeds 256 MiB; use Range requests".to_vec(),
-            ));
-            return;
-        }
-
-        let mut buf = Vec::with_capacity(total_len as usize);
-        if file.read_to_end(&mut buf).await.is_err() {
-            responder.respond(build_protocol_response(
+        if file.seek(std::io::SeekFrom::Start(spec.start)).await.is_err() {
+            return build_protocol_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "text/plain",
                 &[],
-                b"Failed to read media file".to_vec(),
-            ));
-            return;
+                b"Seek failure".to_vec(),
+            );
         }
 
-        responder.respond(build_protocol_response(
+        let mut buf = vec![0u8; chunk_len as usize];
+        if file.read_exact(&mut buf).await.is_err() {
+            return build_protocol_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "text/plain",
+                &[],
+                b"Read failure".to_vec(),
+            );
+        }
+
+        return build_protocol_response(StatusCode::PARTIAL_CONTENT, mime, &headers, buf);
+    }
+
+    if *method == Method::HEAD {
+        return build_protocol_response(
             StatusCode::OK,
             mime,
-            &[("Content-Length", buf.len().to_string())],
-            buf,
-        ));
-    });
+            &[("Content-Length", total_len.to_string())],
+            Vec::new(),
+        );
+    }
+
+    if total_len > MAX_PROTOCOL_FULL_BYTES {
+        return build_protocol_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "text/plain",
+            &[],
+            b"Full-file protocol response exceeds 256 MiB; use Range requests".to_vec(),
+        );
+    }
+
+    let mut buf = Vec::with_capacity(total_len as usize);
+    if file.read_to_end(&mut buf).await.is_err() {
+        return build_protocol_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "text/plain",
+            &[],
+            b"Failed to read media file".to_vec(),
+        );
+    }
+
+    build_protocol_response(
+        StatusCode::OK,
+        mime,
+        &[("Content-Length", buf.len().to_string())],
+        buf,
+    )
 }
 
 const MAX_TORRENT_STREAM_CHUNK: u64 = 2 * 1024 * 1024;
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_torrent_stream_range(
     torrents: &crate::torrent::TorrentController,
     info_hash: &str,
@@ -551,28 +551,49 @@ async fn serve_torrent_stream_range(
     path: &std::path::Path,
     range_header: Option<&str>,
     method: &Method,
-    responder: UriSchemeResponder,
-) {
+) -> Response<Vec<u8>> {
     let mime = infer_mime_fallback(&path.to_string_lossy());
     if total_len == 0 {
-        responder.respond(build_protocol_response(
+        return build_protocol_response(
             StatusCode::OK,
             mime,
-            &[("Content-Length", "0".to_string())],
+            &[
+                ("Content-Length", "0".to_string()),
+                ("Cache-Control", "no-store".to_string()),
+            ],
             Vec::new(),
-        ));
-        return;
+        );
+    }
+    if range_header.is_none() && total_len <= MAX_TORRENT_STREAM_CHUNK {
+        let headers = [
+            ("Content-Length", total_len.to_string()),
+            ("Cache-Control", "no-store".to_string()),
+        ];
+        if *method == Method::HEAD {
+            return build_protocol_response(StatusCode::OK, mime, &headers, Vec::new());
+        }
+        return match torrents
+            .read_stream_range(info_hash, file_index, 0, total_len as usize)
+            .await
+        {
+            Ok(buf) => build_protocol_response(StatusCode::OK, mime, &headers, buf),
+            Err(err) => build_protocol_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain",
+                &[],
+                err.to_string().into_bytes(),
+            ),
+        };
     }
     let spec = match parse_single_byte_range(range_header.unwrap_or("bytes=0-"), total_len) {
         Ok(s) => s,
         Err(ByteRangeError::Malformed) | Err(ByteRangeError::Unsatisfiable) => {
-            responder.respond(build_protocol_response(
+            return build_protocol_response(
                 StatusCode::RANGE_NOT_SATISFIABLE,
                 "text/plain",
                 &[("Content-Range", format!("bytes */{total_len}"))],
                 Vec::new(),
-            ));
-            return;
+            );
         }
     };
     let end_inclusive = spec
@@ -589,30 +610,19 @@ async fn serve_torrent_stream_range(
         ("Cache-Control", "no-store".to_string()),
     ];
     if *method == Method::HEAD {
-        responder.respond(build_protocol_response(
-            StatusCode::PARTIAL_CONTENT,
-            mime,
-            &headers,
-            Vec::new(),
-        ));
-        return;
+        return build_protocol_response(StatusCode::PARTIAL_CONTENT, mime, &headers, Vec::new());
     }
     match torrents
         .read_stream_range(info_hash, file_index, spec.start, chunk_len as usize)
         .await
     {
-        Ok(buf) => responder.respond(build_protocol_response(
-            StatusCode::PARTIAL_CONTENT,
-            mime,
-            &headers,
-            buf,
-        )),
-        Err(err) => responder.respond(build_protocol_response(
+        Ok(buf) => build_protocol_response(StatusCode::PARTIAL_CONTENT, mime, &headers, buf),
+        Err(err) => build_protocol_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "text/plain",
             &[],
             err.to_string().into_bytes(),
-        )),
+        ),
     }
 }
 
@@ -701,9 +711,15 @@ pub fn run() {
                 torrents_boot.resume_on_startup().await;
             });
 
+            let local_media_server = crate::media_stream_server::LocalMediaStreamServer::new(
+                db.clone(),
+                media_assets.clone(),
+                torrents.clone(),
+            );
             app.manage(db.clone());
             app.manage(covers);
             app.manage(media_assets);
+            app.manage(local_media_server);
             app.manage(epub_cache);
             app.manage(manga_cache);
             app.manage(telemetry.clone());

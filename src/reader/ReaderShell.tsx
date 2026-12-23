@@ -58,6 +58,14 @@ const HIGHLIGHT_COLORS: HoshiHighlightColor[] = [
   "purple",
 ];
 
+function formatDiagnosticStreamUrl(url: string | null): string {
+  if (!url) return "—";
+  return url.replace(
+    /^(https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/stream\/)[^/]+(\/.*)$/i,
+    "$1•••$2",
+  );
+}
+
 export function ReaderShell({
   services,
   workUid,
@@ -86,6 +94,9 @@ export function ReaderShell({
   const [isPlaying, setIsPlaying] = useState(false);
   const [mediaLoadError, setMediaLoadError] = useState<string | null>(null);
   const [initialSeekApplied, setInitialSeekApplied] = useState(false);
+  const [resolvedMediaStreamUrl, setResolvedMediaStreamUrl] = useState<string | null>(
+    null,
+  );
 
   // Hoshi highlight form state
   const [hlText, setHlText] = useState("");
@@ -131,13 +142,64 @@ export function ReaderShell({
     );
   }, [detail, assetInfo?.assetKind, unit?.mediaAssetUri]);
 
-  const streamUrl = useMemo(() => {
+  const fallbackStreamUrl = useMemo(() => {
     if (!unit) return null;
     return services.resolveUnitMediaStreamUrl(
       unit.uid,
       assetInfo?.mediaAssetUri ?? unit.mediaAssetUri,
     );
   }, [services, unit, assetInfo?.mediaAssetUri]);
+
+  const activeUnitUid = unit?.uid ?? null;
+  const activeMediaAssetUri =
+    assetInfo?.mediaAssetUri ?? unit?.mediaAssetUri ?? null;
+  const needsShellAvStream = Boolean(
+    !loading &&
+      activeUnitUid &&
+      assetInfo?.exists &&
+      (surface === "audio" || (surface === "video" && !unit?.mediaAssetUri)),
+  );
+
+  useEffect(() => {
+    if (!needsShellAvStream || !activeUnitUid) {
+      setResolvedMediaStreamUrl(null);
+      return;
+    }
+    let active = true;
+    setResolvedMediaStreamUrl(null);
+    setMediaLoadError(null);
+    void services
+      .resolveUnitVideoStream(activeUnitUid)
+      .then((res) => {
+        if (!active) return;
+        const nextUrl = res.streamUrl.trim();
+        if (nextUrl) {
+          setResolvedMediaStreamUrl(nextUrl);
+        } else {
+          setResolvedMediaStreamUrl(
+            services.resolveUnitMediaStreamUrl(activeUnitUid, activeMediaAssetUri),
+          );
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        setResolvedMediaStreamUrl(null);
+        setMediaLoadError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    needsShellAvStream,
+    services,
+    activeUnitUid,
+    activeMediaAssetUri,
+    reloadNonce,
+  ]);
+
+  const streamUrl = needsShellAvStream
+    ? resolvedMediaStreamUrl
+    : fallbackStreamUrl;
 
   const hasReadableEpub =
     surface === "epub" &&
@@ -859,135 +921,52 @@ export function ReaderShell({
 
               {/* Video / Audio Player Surface */}
               {(surface === "video" || surface === "audio") &&
-                streamUrl &&
+                (streamUrl || mediaLoadError) &&
                 assetInfo?.exists && (
                   <div className="m3-card-20 overflow-hidden border border-[var(--m3-outline-variant)] bg-black/90">
-                    {surface === "video" ? (
-                      <video
-                        ref={mediaRef}
-                        key={streamUrl}
-                        src={streamUrl}
-                        controls
-                        className="max-h-[540px] w-full bg-black"
-                        onLoadedMetadata={(e) => {
-                          const el = e.currentTarget;
-                          if (!initialSeekApplied && progress.playback) {
-                            const savedPos = progress.playback.positionSeconds;
-                            if (
-                              savedPos > 0 &&
-                              Number.isFinite(el.duration) &&
-                              savedPos < el.duration - 1
-                            ) {
-                              el.currentTime = savedPos;
-                            }
-                            if (progress.playback.playbackRate > 0) {
-                              el.playbackRate = progress.playback.playbackRate;
-                            }
-                            setInitialSeekApplied(true);
-                          }
-                          if (Number.isFinite(el.duration) && el.duration > 0) {
-                            scheduleProgressUpdate((prev) => ({
-                              ...prev,
-                              playback: {
-                                positionSeconds: el.currentTime,
-                                durationSeconds: el.duration,
-                                playbackRate: el.playbackRate,
-                                subtitleTrack: prev.playback?.subtitleTrack ?? null,
-                                audioTrack: prev.playback?.audioTrack ?? null,
-                                subtitleOffsetSeconds:
-                                  prev.playback?.subtitleOffsetSeconds ?? null,
-                              },
-                            }));
-                          }
-                        }}
-                        onPlay={() => {
-                          setIsPlaying(true);
-                          setMediaLoadError(null);
-                        }}
-                        onPause={() => {
-                          setIsPlaying(false);
-                          void services
-                            .ingestBreakEvent({ kind: "pause", workUid })
-                            .catch(() => {});
-                          void flushProgress(unitUid, { autoSetOngoing: true });
-                        }}
-                        onTimeUpdate={(e) => {
-                          const el = e.currentTarget;
-                          scheduleProgressUpdate((prev) => ({
-                            ...prev,
-                            playback: {
-                              positionSeconds: el.currentTime,
-                              durationSeconds:
-                                Number.isFinite(el.duration) && el.duration > 0
-                                  ? el.duration
-                                  : prev.playback?.durationSeconds ??
-                                    unit.durationSeconds,
-                              playbackRate: el.playbackRate,
-                              subtitleTrack: prev.playback?.subtitleTrack ?? null,
-                              audioTrack: prev.playback?.audioTrack ?? null,
-                              subtitleOffsetSeconds:
-                                prev.playback?.subtitleOffsetSeconds ?? null,
-                            },
-                          }));
-                        }}
-                        onRateChange={(e) => {
-                          const el = e.currentTarget;
-                          scheduleProgressUpdate((prev) => ({
-                            ...prev,
-                            playback: {
-                              positionSeconds: el.currentTime,
-                              durationSeconds:
-                                Number.isFinite(el.duration) && el.duration > 0
-                                  ? el.duration
-                                  : prev.playback?.durationSeconds ?? 0,
-                              playbackRate: el.playbackRate,
-                            },
-                          }));
-                        }}
-                        onError={() =>
-                          setMediaLoadError(
-                            "Browser HTML5 video could not decode this container/codec (e.g., MKV/HEVC). Embedded libmpv arrives in Milestone 10; range streaming & playback resume remain ready.",
-                          )
-                        }
-                      />
-                    ) : (
-                      <div className="bg-[var(--m3-surface-lowest)] p-6 text-[var(--m3-on-surface)]">
-                        <div className="mb-3 flex items-center justify-between">
-                          <span className="text-sm font-semibold">
-                            {assetInfo.fileName ?? unit.title}
-                          </span>
-                          <span className="text-xs text-[var(--m3-on-surface-variant)]">
-                            {formatTimestampSeconds(
-                              progress.playback?.positionSeconds ?? 0,
-                            )}{" "}
-                            /{" "}
-                            {formatTimestampSeconds(
-                              progress.playback?.durationSeconds ??
-                                unit.durationSeconds,
-                            )}
-                          </span>
-                        </div>
-                        <audio
+                    {streamUrl &&
+                      (surface === "video" ? (
+                        <video
                           ref={mediaRef}
                           key={streamUrl}
                           src={streamUrl}
                           controls
-                          className="w-full"
+                          className="max-h-[540px] w-full bg-black"
                           onLoadedMetadata={(e) => {
                             const el = e.currentTarget;
                             if (!initialSeekApplied && progress.playback) {
+                              const savedPos = progress.playback.positionSeconds;
                               if (
-                                progress.playback.positionSeconds > 0 &&
+                                savedPos > 0 &&
                                 Number.isFinite(el.duration) &&
-                                progress.playback.positionSeconds < el.duration - 1
+                                savedPos < el.duration - 1
                               ) {
-                                el.currentTime = progress.playback.positionSeconds;
+                                el.currentTime = savedPos;
                               }
-                              el.playbackRate = progress.playback.playbackRate || 1;
+                              if (progress.playback.playbackRate > 0) {
+                                el.playbackRate = progress.playback.playbackRate;
+                              }
                               setInitialSeekApplied(true);
                             }
+                            if (Number.isFinite(el.duration) && el.duration > 0) {
+                              scheduleProgressUpdate((prev) => ({
+                                ...prev,
+                                playback: {
+                                  positionSeconds: el.currentTime,
+                                  durationSeconds: el.duration,
+                                  playbackRate: el.playbackRate,
+                                  subtitleTrack: prev.playback?.subtitleTrack ?? null,
+                                  audioTrack: prev.playback?.audioTrack ?? null,
+                                  subtitleOffsetSeconds:
+                                    prev.playback?.subtitleOffsetSeconds ?? null,
+                                },
+                              }));
+                            }
                           }}
-                          onPlay={() => setIsPlaying(true)}
+                          onPlay={() => {
+                            setIsPlaying(true);
+                            setMediaLoadError(null);
+                          }}
                           onPause={() => {
                             setIsPlaying(false);
                             void services
@@ -1007,17 +986,104 @@ export function ReaderShell({
                                     : prev.playback?.durationSeconds ??
                                       unit.durationSeconds,
                                 playbackRate: el.playbackRate,
+                                subtitleTrack: prev.playback?.subtitleTrack ?? null,
+                                audioTrack: prev.playback?.audioTrack ?? null,
+                                subtitleOffsetSeconds:
+                                  prev.playback?.subtitleOffsetSeconds ?? null,
+                              },
+                            }));
+                          }}
+                          onRateChange={(e) => {
+                            const el = e.currentTarget;
+                            scheduleProgressUpdate((prev) => ({
+                              ...prev,
+                              playback: {
+                                positionSeconds: el.currentTime,
+                                durationSeconds:
+                                  Number.isFinite(el.duration) && el.duration > 0
+                                    ? el.duration
+                                    : prev.playback?.durationSeconds ?? 0,
+                                playbackRate: el.playbackRate,
                               },
                             }));
                           }}
                           onError={() =>
                             setMediaLoadError(
-                              "Audio element could not decode this stream in the current runtime.",
+                              "Browser HTML5 video could not decode this container/codec (e.g., MKV/HEVC). Embedded libmpv arrives in Milestone 10; range streaming & playback resume remain ready.",
                             )
                           }
                         />
-                      </div>
-                    )}
+                      ) : (
+                        <div className="bg-[var(--m3-surface-lowest)] p-6 text-[var(--m3-on-surface)]">
+                          <div className="mb-3 flex items-center justify-between">
+                            <span className="text-sm font-semibold">
+                              {assetInfo.fileName ?? unit.title}
+                            </span>
+                            <span className="text-xs text-[var(--m3-on-surface-variant)]">
+                              {formatTimestampSeconds(
+                                progress.playback?.positionSeconds ?? 0,
+                              )}{" "}
+                              /{" "}
+                              {formatTimestampSeconds(
+                                progress.playback?.durationSeconds ??
+                                  unit.durationSeconds,
+                              )}
+                            </span>
+                          </div>
+                          <audio
+                            ref={mediaRef}
+                            key={streamUrl}
+                            src={streamUrl}
+                            controls
+                            className="w-full"
+                            onLoadedMetadata={(e) => {
+                              const el = e.currentTarget;
+                              if (!initialSeekApplied && progress.playback) {
+                                if (
+                                  progress.playback.positionSeconds > 0 &&
+                                  Number.isFinite(el.duration) &&
+                                  progress.playback.positionSeconds < el.duration - 1
+                                ) {
+                                  el.currentTime = progress.playback.positionSeconds;
+                                }
+                                el.playbackRate = progress.playback.playbackRate || 1;
+                                setInitialSeekApplied(true);
+                              }
+                            }}
+                            onPlay={() => {
+                              setIsPlaying(true);
+                              setMediaLoadError(null);
+                            }}
+                            onPause={() => {
+                              setIsPlaying(false);
+                              void services
+                                .ingestBreakEvent({ kind: "pause", workUid })
+                                .catch(() => {});
+                              void flushProgress(unitUid, { autoSetOngoing: true });
+                            }}
+                            onTimeUpdate={(e) => {
+                              const el = e.currentTarget;
+                              scheduleProgressUpdate((prev) => ({
+                                ...prev,
+                                playback: {
+                                  positionSeconds: el.currentTime,
+                                  durationSeconds:
+                                    Number.isFinite(el.duration) && el.duration > 0
+                                      ? el.duration
+                                      : prev.playback?.durationSeconds ??
+                                        unit.durationSeconds,
+                                  playbackRate: el.playbackRate,
+                                },
+                              }));
+                            }}
+                            onError={() =>
+                              setMediaLoadError(
+                                "Audio element could not decode this stream in the current runtime.",
+                              )
+                            }
+                          />
+                        </div>
+                      ))}
                     {mediaLoadError && (
                       <div className="border-t border-[var(--m3-warning)]/40 bg-[var(--m3-secondary-container)] px-4 py-2.5 text-xs text-[var(--m3-on-secondary-container)]">
                         {mediaLoadError}
@@ -1388,7 +1454,7 @@ export function ReaderShell({
                   <div className="flex justify-between">
                     <span className="text-[var(--m3-on-surface-variant)]">Resolved Stream</span>
                     <span className="max-w-[170px] truncate font-mono text-[11px]">
-                      {streamUrl ?? "—"}
+                      {formatDiagnosticStreamUrl(streamUrl)}
                     </span>
                   </div>
                   <div className="flex justify-between">
