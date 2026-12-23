@@ -69,7 +69,7 @@ export const KYARU_THEMES: Record<
       "--m3-outline-variant": "#d5c0e2",
       "--m3-error": "#c4295b",
       "--m3-success": "#2c8a56",
-      "--m3-warning": "#c47b1b",
+      "--m3-warning": "#7c2d12",
     },
   },
   "kyaru-dark": {
@@ -301,6 +301,6 @@ export function generateM3Tokens(opts: {
     "--m3-outline-variant": hslToHex(hsl.h, 0.14, 0.78),
     "--m3-error": "#c4295b",
     "--m3-success": "#2c8a56",
-    "--m3-warning": "#c47b1b",
+    "--m3-warning": "#7c2d12",
   };
 }

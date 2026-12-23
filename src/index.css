@@ -75,7 +75,27 @@
   --m3-outline-variant: #d5c0e2;
   --m3-error: #c4295b;
   --m3-success: #2c8a56;
-  --m3-warning: #c47b1b;
+  --m3-warning: #7c2d12;
+}
+
+/* Light mode: never render unreadable yellow/amber text */
+[data-theme="kyaru-light"] .text-amber-100,
+[data-theme="kyaru-light"] .text-amber-200,
+[data-theme="kyaru-light"] .text-amber-300,
+[data-theme="kyaru-light"] .text-amber-400,
+[data-theme="kyaru-light"] .text-amber-500,
+[data-theme="kyaru-light"] [class*="text-amber-200/"],
+[data-theme="kyaru-light"] [class*="text-amber-300/"],
+[data-theme="kyaru-light"] [class*="text-amber-400/"],
+[data-theme="kyaru-light"] .text-yellow-100,
+[data-theme="kyaru-light"] .text-yellow-200,
+[data-theme="kyaru-light"] .text-yellow-300,
+[data-theme="kyaru-light"] .text-yellow-400,
+[data-theme="kyaru-light"] .text-yellow-500,
+[data-theme="kyaru-light"] [class*="text-yellow-200/"],
+[data-theme="kyaru-light"] [class*="text-yellow-300/"],
+[data-theme="kyaru-light"] [class*="text-yellow-400/"] {
+  color: var(--m3-warning) !important;
 }
 
 * {
