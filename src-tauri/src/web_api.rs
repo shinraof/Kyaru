@@ -4390,6 +4390,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ver.status(), StatusCode::OK);
+        let ver_json: serde_json::Value =
+            serde_json::from_slice(&ver.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(ver_json, serde_json::json!("http-0.3.2"));
 
         let media_resp = app
             .clone()
@@ -4411,10 +4414,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(media_resp.status(), StatusCode::CREATED);
-        let media_json: serde_json::Value =
+        let media_id_json: serde_json::Value =
             serde_json::from_slice(&media_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        let media_id = media_json["id"].as_i64().unwrap();
+        let media_id = media_id_json.as_i64().expect("POST /api/media returns bare integer id");
+        assert!(media_id > 0);
+
+        let get_media_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/media/{media_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_media_resp.status(), StatusCode::OK);
+        let media_json: serde_json::Value =
+            serde_json::from_slice(&get_media_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
         let work_uid = media_json["uid"].as_str().unwrap().to_string();
 
         // PUT /api/media/:id without gsm_sync must preserve existing gsm_sync
@@ -4440,7 +4460,11 @@ mod tests {
         let put_json: serde_json::Value =
             serde_json::from_slice(&put_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        assert_eq!(put_json["extra_data"]["gsm_sync"], "obs-frieren");
+        let put_extra_str = put_json["extra_data"]
+            .as_str()
+            .expect("extra_data must be a JSON string");
+        let put_extra_obj: serde_json::Value = serde_json::from_str(put_extra_str).unwrap();
+        assert_eq!(put_extra_obj["gsm_sync"], "obs-frieren");
 
         // Scaffold Episode 04 unit
         let unit_resp = app
@@ -4520,6 +4544,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(log_resp.status(), StatusCode::CREATED);
+        let log_id_json: serde_json::Value =
+            serde_json::from_slice(&log_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let log_id = log_id_json.as_i64().expect("POST /api/logs returns bare integer id");
+        assert!(log_id > 0);
 
         let dash_resp = app
             .oneshot(
@@ -4563,10 +4592,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(create_resp.status(), StatusCode::CREATED);
-        let created: serde_json::Value =
+        let created_id: serde_json::Value =
             serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        let media_id = created["id"].as_i64().unwrap();
+        let media_id = created_id.as_i64().expect("POST /api/media returns bare integer id");
+
+        let get_created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/media/{media_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let created: serde_json::Value =
+            serde_json::from_slice(&get_created.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
         let work_uid = created["uid"].as_str().unwrap().to_string();
 
         let check_mod = |expected: &str| {
@@ -4652,6 +4696,321 @@ mod tests {
             .collect();
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0]["characters"], 1100);
+    }
+
+    #[tokio::test]
+    async fn kechimochi_full_gsm_sync_protocol_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("gsm_roundtrip.db")).unwrap();
+        let covers = CoverStore::new(dir.path().join("covers")).unwrap();
+
+        let auto_app = build_router_with_state(
+            db.clone(),
+            covers.clone(),
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Automation,
+            },
+        );
+        let full_app = build_router_with_state(
+            db.clone(),
+            covers,
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Full,
+            },
+        );
+
+        // 1. GET /api/version returns JSON string "http-0.3.2"
+        let ver_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/version")
+                    .header("x-kechimochi-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ver_resp.status(), StatusCode::OK);
+        let ver_val: serde_json::Value =
+            serde_json::from_slice(&ver_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(ver_val.as_str(), Some("http-0.3.2"));
+
+        // 2. POST /api/media with GSM payload returns bare u64 ID
+        let gsm_extra = r#"{"VNDB ID": "v1234", "gsm_sync": "{\"key\": \"abc\", \"source\": \"src1\"}"}"#;
+        let create_body = serde_json::json!({
+            "id": serde_json::Value::Null,
+            "uid": "11111111-2222-5333-8444-555555555555",
+            "title": "Steins;Gate",
+            "variant": "",
+            "default_activity_type": "Playing",
+            "content_type": "Visual Novel",
+            "status": "Planned",
+            "tracking_status": "Not Started",
+            "language": "Japanese",
+            "description": "El Psy Kongroo",
+            "cover_image": "",
+            "extra_data": gsm_extra,
+        });
+        let create_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media")
+                    .header("x-kechimochi-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&create_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_val: serde_json::Value =
+            serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let media_id = created_val
+            .as_u64()
+            .filter(|&id| id > 0)
+            .expect("POST /api/media must return bare positive integer ID");
+
+        // 3. GET /api/media returns spaced JSON extra_data and mapped fields
+        let list_media_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/media")
+                    .header("x-kechimochi-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_media_resp.status(), StatusCode::OK);
+        let media_rows: Vec<serde_json::Value> = serde_json::from_slice(
+            &list_media_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(media_rows.len(), 1);
+        let row = &media_rows[0];
+        assert_eq!(row["id"].as_u64(), Some(media_id));
+        assert_eq!(row["uid"], "11111111-2222-5333-8444-555555555555");
+        assert_eq!(row["status"], "Planned");
+        assert_eq!(row["tracking_status"], "Not Started");
+        assert_eq!(row["default_activity_type"], "Playing");
+        assert_eq!(row["cover_image"], "");
+        assert_eq!(row["extra_data"].as_str(), Some(gsm_extra));
+
+        // 4. POST /api/covers/{id} under Automation scope returns 403 (not 405)
+        let mut png_bytes = Vec::new();
+        image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_pixel(
+            1,
+            1,
+            image::Rgba([255, 0, 0, 255]),
+        )
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+        let boundary = "gsmtestboundary";
+        let mut mp_body = Vec::new();
+        mp_body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"gsm-cover.png\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        mp_body.extend_from_slice(&png_bytes);
+        mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mp_ct = format!("multipart/form-data; boundary={boundary}");
+
+        let auto_cover_resp = auto_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/covers/{media_id}"))
+                    .header("x-kechimochi-api", "1")
+                    .header("content-type", &mp_ct)
+                    .body(Body::from(mp_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_cover_resp.status(), StatusCode::FORBIDDEN);
+
+        // 5. POST /api/covers/{id} under Full scope accepts multipart "file" part & returns { path }
+        let full_cover_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/covers/{media_id}"))
+                    .header("x-kechimochi-api", "1")
+                    .header("content-type", &mp_ct)
+                    .body(Body::from(mp_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_cover_resp.status(), StatusCode::OK);
+        let cover_json: serde_json::Value = serde_json::from_slice(
+            &full_cover_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let cover_path = cover_json["path"]
+            .as_str()
+            .expect("cover upload must return path string")
+            .to_string();
+        assert!(cover_path.starts_with("/api/v1/covers/"));
+
+        let media_after_cover = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/media/{media_id}"))
+                    .header("x-kechimochi-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let media_after_json: serde_json::Value = serde_json::from_slice(
+            &media_after_cover
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(media_after_json["cover_image"].as_str(), Some(cover_path.as_str()));
+
+        // 6. POST /api/logs returns bare u64 ID; GET /api/logs returns integer duration_minutes
+        let marker = format!("[GSM sync:{}:{}]", "a".repeat(32), "b".repeat(64));
+        let log_create_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/logs")
+                    .header("x-kechimochi-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "id": serde_json::Value::Null,
+                            "media_id": media_id,
+                            "activity_type": "Playing",
+                            "duration_minutes": 45,
+                            "characters": 3200,
+                            "date": "2026-12-20",
+                            "notes": marker,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(log_create_resp.status(), StatusCode::CREATED);
+        let log_id_val: serde_json::Value = serde_json::from_slice(
+            &log_create_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let log_id = log_id_val
+            .as_u64()
+            .filter(|&id| id > 0)
+            .expect("POST /api/logs must return bare positive integer ID");
+
+        let logs_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/logs")
+                    .header("x-kechimochi-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let logs: Vec<serde_json::Value> =
+            serde_json::from_slice(&logs_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0]["id"].as_u64(), Some(log_id));
+        assert_eq!(logs[0]["duration_minutes"].as_i64(), Some(45));
+        assert_eq!(logs[0]["characters"].as_i64(), Some(3200));
+
+        // 7. PUT /api/logs/{id} updates and returns valid JSON; DELETE returns 200 JSON null
+        let log_put_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/logs/{log_id}"))
+                    .header("x-kechimochi-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "id": log_id,
+                            "media_id": media_id,
+                            "duration_minutes": 60,
+                            "characters": 4500,
+                            "date": "2026-12-20",
+                            "notes": marker,
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(log_put_resp.status(), StatusCode::OK);
+        let log_put_json: serde_json::Value =
+            serde_json::from_slice(&log_put_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(log_put_json["duration_minutes"].as_i64(), Some(60));
+        assert_eq!(log_put_json["activity_type"], "Playing");
+        assert_eq!(log_put_json["characters"].as_i64(), Some(4500));
+
+        let log_del_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/logs/{log_id}"))
+                    .header("x-kechimochi-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(log_del_resp.status(), StatusCode::OK);
+        let del_json: serde_json::Value =
+            serde_json::from_slice(&log_del_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(del_json, serde_json::Value::Null);
+
+        let logs_after_del = full_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/logs")
+                    .header("x-kechimochi-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let remaining: Vec<serde_json::Value> = serde_json::from_slice(
+            &logs_after_del.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(remaining.is_empty());
     }
 
     #[tokio::test]
