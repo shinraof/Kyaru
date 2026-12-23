@@ -2583,6 +2583,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tower-http",
+ "unicode-normalization",
  "url",
  "uuid",
  "webkit2gtk",

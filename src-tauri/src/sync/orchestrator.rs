@@ -364,6 +364,13 @@ impl SyncController {
         self.gdrive_endpoints.clone().unwrap_or_default()
     }
 
+    pub fn google_drive_transport(&self) -> Result<GoogleDriveTransport, SyncError> {
+        GoogleDriveTransport::from_auth_path(
+            self.google_drive_auth_path(),
+            self.google_drive_endpoints(),
+        )
+    }
+
     fn build_transport(&self, cfg: &StoredSyncConfig) -> Result<Box<dyn SyncTransport>, SyncError> {
         match cfg.transport_kind {
             SyncTransportKind::Disabled => Err(SyncError::Validation(
@@ -372,10 +379,7 @@ impl SyncController {
             SyncTransportKind::LocalFolder => {
                 Ok(Box::new(LocalFolderTransport::new(&cfg.local_folder_path)?))
             }
-            SyncTransportKind::GoogleDrive => Ok(Box::new(GoogleDriveTransport::from_auth_path(
-                self.google_drive_auth_path(),
-                self.google_drive_endpoints(),
-            )?)),
+            SyncTransportKind::GoogleDrive => Ok(Box::new(self.google_drive_transport()?)),
         }
     }
 

@@ -616,6 +616,27 @@ pub fn build_router_with_services(
                     state.hachidori_token.clone(),
                     "/hachidori".to_string(),
                 ),
+            )
+            .route(
+                "/api/v1/hoshi-android/config",
+                get(get_hoshi_android_config_handler).put(update_hoshi_android_config_handler),
+            )
+            .route(
+                "/api/v1/hoshi-android/preview",
+                post(preview_hoshi_android_sync_handler),
+            )
+            .route(
+                "/api/v1/hoshi-android/sync",
+                post(run_hoshi_android_sync_handler),
+            )
+            .route(
+                "/api/v1/hoshi-android/import-archive",
+                post(import_hoshi_android_archive_handler)
+                    .layer(DefaultBodyLimit::max(96 * 1024 * 1024)),
+            )
+            .route(
+                "/api/v1/hoshi-android/export-archive",
+                post(export_hoshi_android_archive_handler),
             );
     }
 
@@ -3097,6 +3118,122 @@ async fn uninstall_embedded_hachidori_handler(
         .await?
         .embedded_port;
     Ok(Json(web_embedded_hachidori_status(&state, port)))
+}
+
+async fn get_hoshi_android_config_handler(
+    State(state): State<AppState>,
+) -> Result<Json<crate::hoshi_android::HoshiAndroidConfig>, ApiError> {
+    let mut cfg = crate::hoshi_android::get_config(&state.db).await?;
+    if state.allow_lan && !cfg.local_folder_path.is_empty() {
+        cfg.local_folder_path = "[local folder path hidden on LAN]".to_string();
+    }
+    Ok(Json(cfg))
+}
+
+async fn update_hoshi_android_config_handler(
+    State(state): State<AppState>,
+    Json(update): Json<crate::hoshi_android::HoshiAndroidConfigUpdate>,
+) -> Result<Response, ApiError> {
+    if state.allow_lan {
+        let wants_local_target = update.target_kind
+            == Some(crate::hoshi_android::HoshiAndroidTargetKind::LocalFolder);
+        let wants_local_path = update
+            .local_folder_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        if wants_local_target || wants_local_path {
+            return Ok((
+                StatusCode::FORBIDDEN,
+                Json(ErrorBody {
+                    error: "Local folder Hoshi sync configuration is disabled in LAN mode"
+                        .to_string(),
+                }),
+            )
+                .into_response());
+        }
+    }
+    let cfg = crate::hoshi_android::update_config(&state.db, update).await?;
+    Ok(Json(cfg).into_response())
+}
+
+async fn preview_hoshi_android_sync_handler(
+    State(state): State<AppState>,
+    Json(mut req): Json<crate::hoshi_android::HoshiAndroidRunRequest>,
+) -> Result<Response, ApiError> {
+    let stored = crate::hoshi_android::get_config(&state.db).await?;
+    let effective_target = req.target_kind.unwrap_or(stored.target_kind);
+    if state.allow_lan
+        && effective_target == crate::hoshi_android::HoshiAndroidTargetKind::LocalFolder
+    {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local folder Hoshi sync is disabled in LAN mode".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    req.dry_run = true;
+    let report = crate::hoshi_android::run_configured_sync(
+        &state.db,
+        &state.media_assets,
+        &state.epub_cache,
+        &state.sync,
+        req,
+    )
+    .await?;
+    Ok(Json(report).into_response())
+}
+
+async fn run_hoshi_android_sync_handler(
+    State(state): State<AppState>,
+    Json(mut req): Json<crate::hoshi_android::HoshiAndroidRunRequest>,
+) -> Result<Response, ApiError> {
+    let stored = crate::hoshi_android::get_config(&state.db).await?;
+    let effective_target = req.target_kind.unwrap_or(stored.target_kind);
+    if state.allow_lan
+        && effective_target == crate::hoshi_android::HoshiAndroidTargetKind::LocalFolder
+    {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local folder Hoshi sync is disabled in LAN mode".to_string(),
+            }),
+        )
+            .into_response());
+    }
+    req.dry_run = false;
+    let report = crate::hoshi_android::run_configured_sync(
+        &state.db,
+        &state.media_assets,
+        &state.epub_cache,
+        &state.sync,
+        req,
+    )
+    .await?;
+    Ok(Json(report).into_response())
+}
+
+async fn import_hoshi_android_archive_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::hoshi_android::ImportHoshiArchiveInput>,
+) -> Result<Json<crate::hoshi_android::HoshiAndroidSyncReport>, ApiError> {
+    let report = crate::hoshi_android::import_hoshi_android_archive(
+        &state.db,
+        &state.media_assets,
+        &state.epub_cache,
+        input,
+    )
+    .await?;
+    Ok(Json(report))
+}
+
+async fn export_hoshi_android_archive_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::hoshi_android::ExportHoshiArchiveInput>,
+) -> Result<Json<crate::hoshi_android::ExportHoshiArchiveResult>, ApiError> {
+    let res = crate::hoshi_android::export_hoshi_android_archive(&state.db, input).await?;
+    Ok(Json(res))
 }
 
 async fn test_dictionary_connection_handler(
@@ -6105,5 +6242,144 @@ mod tests {
         )
         .unwrap();
         assert_eq!(del_json["installed"], false);
+    }
+
+    #[tokio::test]
+    async fn hoshi_android_routes_enforce_scope_and_lan_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+
+        let auto_app = build_router_with_options(
+            db.clone(),
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Automation,
+            },
+        );
+        let full_app = build_router_with_options(
+            db.clone(),
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Full,
+            },
+        );
+        let lan_app = build_router_with_options(
+            db,
+            WebApiOptions {
+                allow_lan: true,
+                scope: ApiScope::Full,
+            },
+        );
+
+        // Automation scope hides all /api/v1/hoshi-android/* routes
+        let auto_resp = auto_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/hoshi-android/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_resp.status(), StatusCode::NOT_FOUND);
+
+        // Full loopback saves local_folder path
+        let save_resp = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/hoshi-android/config")
+                    .header("host", "127.0.0.1:3031")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "targetKind": "local_folder",
+                            "localFolderPath": "/home/secret/Hoshi"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+
+        // LAN mode redacts localFolderPath on GET and blocks local_folder PUT/preview/sync with 403
+        let lan_get = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/hoshi-android/config")
+                    .header("host", "192.168.1.20:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lan_get.status(), StatusCode::OK);
+        let lan_cfg: serde_json::Value =
+            serde_json::from_slice(&lan_get.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            lan_cfg["localFolderPath"],
+            "[local folder path hidden on LAN]"
+        );
+
+        for (method, uri, body) in [
+            (
+                "PUT",
+                "/api/v1/hoshi-android/config",
+                r#"{"targetKind":"local_folder","localFolderPath":"/etc"}"#,
+            ),
+            (
+                "POST",
+                "/api/v1/hoshi-android/preview",
+                r#"{"targetKind":"local_folder"}"#,
+            ),
+            (
+                "POST",
+                "/api/v1/hoshi-android/sync",
+                r#"{"targetKind":"local_folder"}"#,
+            ),
+        ] {
+            let resp = lan_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("host", "192.168.1.20:3031")
+                        .header("x-kyaru-api", "1")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Export archive succeeds on Full scope (including empty library)
+        let exp_resp = full_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/hoshi-android/export-archive")
+                    .header("host", "127.0.0.1:3031")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"includeSessions":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp_resp.status(), StatusCode::OK);
+        let exp_json: serde_json::Value =
+            serde_json::from_slice(&exp_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(exp_json["bookCount"], 0);
+        assert!(exp_json["base64Zip"].as_str().is_some_and(|s| !s.is_empty()));
     }
 }

@@ -42,6 +42,7 @@ lindera = { version = "7", features = ["embed-ipadic"] }
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls", "disable-upload"] }
 libloading = "0.9"
 matroska-demuxer = "0.8"
+unicode-normalization = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"

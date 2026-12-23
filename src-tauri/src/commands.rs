@@ -2100,3 +2100,80 @@ pub async fn uninstall_embedded_hachidori_cmd(
         .embedded_port;
     Ok(hachidori.status(port, false))
 }
+
+#[tauri::command]
+pub async fn get_hoshi_android_config_cmd(
+    db: State<'_, DbHandle>,
+) -> Result<crate::hoshi_android::HoshiAndroidConfig, DbError> {
+    crate::hoshi_android::get_config(db.inner()).await
+}
+
+#[tauri::command]
+pub async fn update_hoshi_android_config_cmd(
+    db: State<'_, DbHandle>,
+    update: crate::hoshi_android::HoshiAndroidConfigUpdate,
+) -> Result<crate::hoshi_android::HoshiAndroidConfig, DbError> {
+    crate::hoshi_android::update_config(db.inner(), update).await
+}
+
+#[tauri::command]
+pub async fn preview_hoshi_android_sync_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    sync: State<'_, crate::sync::SyncController>,
+    mut request: crate::hoshi_android::HoshiAndroidRunRequest,
+) -> Result<crate::hoshi_android::HoshiAndroidSyncReport, DbError> {
+    request.dry_run = true;
+    crate::hoshi_android::run_configured_sync(
+        db.inner(),
+        media_assets.inner(),
+        epub_cache.inner(),
+        sync.inner(),
+        request,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn run_hoshi_android_sync_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    sync: State<'_, crate::sync::SyncController>,
+    mut request: crate::hoshi_android::HoshiAndroidRunRequest,
+) -> Result<crate::hoshi_android::HoshiAndroidSyncReport, DbError> {
+    request.dry_run = false;
+    crate::hoshi_android::run_configured_sync(
+        db.inner(),
+        media_assets.inner(),
+        epub_cache.inner(),
+        sync.inner(),
+        request,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn import_hoshi_android_archive_cmd(
+    db: State<'_, DbHandle>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    epub_cache: State<'_, crate::epub::EpubCache>,
+    input: crate::hoshi_android::ImportHoshiArchiveInput,
+) -> Result<crate::hoshi_android::HoshiAndroidSyncReport, DbError> {
+    crate::hoshi_android::import_hoshi_android_archive(
+        db.inner(),
+        media_assets.inner(),
+        epub_cache.inner(),
+        input,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn export_hoshi_android_archive_cmd(
+    db: State<'_, DbHandle>,
+    input: crate::hoshi_android::ExportHoshiArchiveInput,
+) -> Result<crate::hoshi_android::ExportHoshiArchiveResult, DbError> {
+    crate::hoshi_android::export_hoshi_android_archive(db.inner(), input).await
+}

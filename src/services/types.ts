@@ -703,6 +703,23 @@ export interface AppServices {
     bytes: number[],
   ): Promise<EmbeddedHachidoriStatus>;
   uninstallEmbeddedHachidori(): Promise<EmbeddedHachidoriStatus>;
+  // Hoshi-Reader-Android EPUB progress adapters (Drive, Local/Syncthing, .hoshi/.zip)
+  getHoshiAndroidConfig(): Promise<HoshiAndroidConfig>;
+  updateHoshiAndroidConfig(
+    update: HoshiAndroidConfigUpdate,
+  ): Promise<HoshiAndroidConfig>;
+  previewHoshiAndroidSync(
+    request?: HoshiAndroidRunRequest,
+  ): Promise<HoshiAndroidSyncReport>;
+  runHoshiAndroidSync(
+    request?: HoshiAndroidRunRequest,
+  ): Promise<HoshiAndroidSyncReport>;
+  importHoshiAndroidArchive(
+    input: ImportHoshiArchiveInput,
+  ): Promise<HoshiAndroidSyncReport>;
+  exportHoshiAndroidArchive(
+    input?: ExportHoshiArchiveInput,
+  ): Promise<ExportHoshiArchiveResult>;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -1723,6 +1740,7 @@ export interface GoogleDriveAuthStatus {
   credentialSource: GoogleDriveCredentialSource;
   customClientId: string;
   hasCustomClientSecret: boolean;
+  hoshiDriveScopeGranted?: boolean;
   authFlowState: GoogleDriveAuthFlowState;
   authFlowError: string | null;
 }
@@ -2473,6 +2491,102 @@ export interface UpdateLastAnkiCardResult {
   updatedFields: string[];
   hasAudio: boolean;
   hasScreenshot: boolean;
+}
+
+export type HoshiAndroidTargetKind =
+  | "google_drive"
+  | "local_folder"
+  | "backup_archive";
+
+export type HoshiSyncDirection =
+  | "bidirectional"
+  | "pull_from_hoshi"
+  | "push_to_hoshi";
+
+export interface HoshiAndroidConfig {
+  targetKind: HoshiAndroidTargetKind;
+  direction: HoshiSyncDirection;
+  localFolderPath: string;
+  importSessions: boolean;
+  exportSessions: boolean;
+  lastSyncAtMs: number | null;
+}
+
+export interface HoshiAndroidConfigUpdate {
+  targetKind?: HoshiAndroidTargetKind;
+  direction?: HoshiSyncDirection;
+  localFolderPath?: string;
+  importSessions?: boolean;
+  exportSessions?: boolean;
+}
+
+export interface HoshiAndroidRunRequest {
+  targetKind?: HoshiAndroidTargetKind;
+  direction?: HoshiSyncDirection;
+  localFolderPath?: string;
+  importSessions?: boolean;
+  exportSessions?: boolean;
+  dryRun?: boolean;
+}
+
+export interface ImportHoshiArchiveInput {
+  fileName: string;
+  base64Bytes: string;
+  dryRun?: boolean;
+  importSessions?: boolean;
+}
+
+export interface ExportHoshiArchiveInput {
+  includeSessions?: boolean;
+}
+
+export interface ExportHoshiArchiveResult {
+  filename: string;
+  sizeBytes: number;
+  bookCount: number;
+  base64Zip: string;
+}
+
+export interface HoshiAndroidBookSyncItem {
+  syncKey: string;
+  hoshiTitle: string;
+  matched: boolean;
+  workUid: string | null;
+  workTitle: string | null;
+  unitUid: string | null;
+  unitLabel: string | null;
+  matchMethod: string | null;
+  bookmarkAction: string;
+  localCharCount: number | null;
+  remoteCharCount: number | null;
+  mergedCharCount: number | null;
+  highlightsPulled: number;
+  highlightsPushed: number;
+  sasayakiAction: string;
+  sessionsImported: number;
+  sessionsExported: number;
+  note: string | null;
+}
+
+export interface HoshiAndroidSyncReport {
+  targetKind: HoshiAndroidTargetKind;
+  direction: HoshiSyncDirection;
+  dryRun: boolean;
+  detectedLayout: string;
+  scannedHoshiBooks: number;
+  matchedBooks: number;
+  unmatchedHoshiBooks: number;
+  unitsUpdated: number;
+  remoteBooksWritten: number;
+  bookmarksPulled: number;
+  bookmarksPushed: number;
+  highlightsMerged: number;
+  sasayakiSynced: number;
+  sessionsImported: number;
+  sessionsExported: number;
+  syncedAtMs: number;
+  items: HoshiAndroidBookSyncItem[];
+  warnings: string[];
 }
 
 

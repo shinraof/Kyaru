@@ -28,6 +28,9 @@ use super::transport::{
 };
 
 pub const DRIVE_APPDATA_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
+pub const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+pub const DRIVE_COMBINED_SCOPES: &str =
+    "https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.file";
 const DEFAULT_AUTH_BASE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEFAULT_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const DEFAULT_REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
@@ -37,6 +40,9 @@ const DRIVE_FILE_FIELDS: &str =
     "id,name,size,version,md5Checksum,headRevisionId,createdTime,modifiedTime";
 const DRIVE_LIST_FIELDS: &str =
     "nextPageToken,files(id,name,size,version,md5Checksum,headRevisionId,createdTime,modifiedTime)";
+const DRIVE_ITEM_FIELDS: &str = "id,name,mimeType,md5Checksum,modifiedTime";
+const DRIVE_ITEM_LIST_FIELDS: &str =
+    "nextPageToken,files(id,name,mimeType,md5Checksum,modifiedTime)";
 const RESUMABLE_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
 const OAUTH_TIMEOUT_SECS: u64 = 300;
 const TOKEN_REFRESH_MARGIN_MS: i64 = 60_000;
@@ -95,6 +101,7 @@ pub struct GoogleDriveAuthStatus {
     pub credential_source: GoogleDriveCredentialSource,
     pub custom_client_id: String,
     pub has_custom_client_secret: bool,
+    pub hoshi_drive_scope_granted: bool,
     pub auth_flow_state: GoogleDriveAuthFlowState,
     pub auth_flow_error: Option<String>,
 }
@@ -133,6 +140,8 @@ pub struct StoredGoogleDriveAuth {
     pub custom_client_id: String,
     #[serde(default)]
     pub custom_client_secret: String,
+    #[serde(default)]
+    pub granted_scopes: Vec<String>,
 }
 
 impl StoredGoogleDriveAuth {
@@ -143,6 +152,32 @@ impl StoredGoogleDriveAuth {
     pub fn has_custom_credentials(&self) -> bool {
         !self.custom_client_id.trim().is_empty() || !self.custom_client_secret.trim().is_empty()
     }
+
+    pub fn has_hoshi_drive_scope(&self) -> bool {
+        self.granted_scopes.iter().any(|s| s == DRIVE_FILE_SCOPE)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveItemMeta {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub md5_checksum: Option<String>,
+    #[serde(default)]
+    pub modified_time: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveItemListResponse {
+    #[serde(default)]
+    next_page_token: Option<String>,
+    #[serde(default)]
+    files: Vec<DriveItemMeta>,
 }
 
 #[derive(Default)]
@@ -202,6 +237,8 @@ struct OAuthTokenResponse {
     refresh_token: Option<String>,
     #[serde(default)]
     expires_in: Option<i64>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -361,6 +398,7 @@ pub fn build_auth_status(
         credential_source,
         custom_client_id: stored.custom_client_id.clone(),
         has_custom_client_secret: !stored.custom_client_secret.trim().is_empty(),
+        hoshi_drive_scope_granted: connected && stored.has_hoshi_drive_scope(),
         auth_flow_state: runtime.flow_state,
         auth_flow_error: runtime.flow_error.clone(),
     }
@@ -667,6 +705,16 @@ async fn oauth_callback_handler(
     stored.expires_at_ms = Utc::now().timestamp_millis() + expires_in_secs * 1000;
     stored.account_email = email.or(stored.account_email);
     stored.account_name = name.or(stored.account_name);
+    if let Some(scope_str) = token_resp.scope.as_deref() {
+        let parsed: Vec<String> = scope_str
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if !parsed.is_empty() {
+            stored.granted_scopes = parsed;
+        }
+    }
 
     if let Err(e) = save_stored_auth(&state.auth_path, &stored) {
         let msg = format!("Failed to persist Google Drive credentials: {e}");
@@ -768,7 +816,7 @@ pub async fn start_auth_flow(
         .append_pair("client_id", &client_id)
         .append_pair("redirect_uri", &redirect_uri)
         .append_pair("response_type", "code")
-        .append_pair("scope", DRIVE_APPDATA_SCOPE)
+        .append_pair("scope", DRIVE_COMBINED_SCOPES)
         .append_pair("access_type", "offline")
         .append_pair("prompt", "consent")
         .append_pair("state", &state_token)
@@ -880,6 +928,7 @@ pub async fn disconnect(
     stored.expires_at_ms = 0;
     stored.account_email = None;
     stored.account_name = None;
+    stored.granted_scopes.clear();
 
     if stored.has_custom_credentials() {
         save_stored_auth(auth_path, &stored)?;
@@ -1032,6 +1081,16 @@ impl GoogleDriveTransport {
         guard.access_token = token_resp.access_token;
         if let Some(rotated) = non_empty_trimmed(token_resp.refresh_token) {
             guard.refresh_token = rotated;
+        }
+        if let Some(scope_str) = token_resp.scope.as_deref() {
+            let parsed: Vec<String> = scope_str
+                .split_whitespace()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            if !parsed.is_empty() {
+                guard.granted_scopes = parsed;
+            }
         }
         guard.expires_at_ms = Utc::now().timestamp_millis() + expires_in_secs * 1000;
         save_stored_auth(&self.auth_path, &guard)?;
@@ -1341,6 +1400,214 @@ impl GoogleDriveTransport {
             SyncError::CorruptPayload(format!("Invalid Drive resumable upload response JSON: {e}"))
         })
     }
+
+    fn map_drive_api_error(status: ReqwestStatus, bytes: &[u8], context: &str) -> SyncError {
+        let body_text = String::from_utf8_lossy(bytes);
+        if status == ReqwestStatus::FORBIDDEN
+            && (body_text.contains("insufficientPermissions")
+                || body_text.contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT"))
+        {
+            return SyncError::Validation(
+                "Google Drive token lacks drive.file permission for Hoshi Reader. Click 'Sign in with Google' in Multi-Device Sync to re-authorize."
+                    .into(),
+            );
+        }
+        let snippet: String = body_text.chars().take(240).collect();
+        SyncError::Transport(format!("{context} (HTTP {status}): {snippet}"))
+    }
+
+    /// Lists non-trashed children inside a Drive folder under `spaces=drive`.
+    pub async fn drive_list_folder_children(
+        &self,
+        parent_id: &str,
+        name_filter: Option<&str>,
+    ) -> Result<Vec<DriveItemMeta>, SyncError> {
+        let base = self.endpoints.drive_api_base.trim_end_matches('/');
+        let escaped_parent = escape_drive_query_literal(parent_id);
+        let mut query = format!("trashed = false and '{escaped_parent}' in parents");
+        if let Some(name) = name_filter {
+            let escaped_name = escape_drive_query_literal(name);
+            query.push_str(&format!(" and name = '{escaped_name}'"));
+        }
+
+        let mut all = Vec::new();
+        let mut page_token: Option<String> = None;
+
+        for _ in 0..MAX_LIST_PAGES {
+            let mut url = Url::parse(&format!("{base}/files"))
+                .map_err(|e| SyncError::Validation(format!("Invalid Drive files URL: {e}")))?;
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs
+                    .append_pair("spaces", "drive")
+                    .append_pair("pageSize", "1000")
+                    .append_pair("fields", DRIVE_ITEM_LIST_FIELDS)
+                    .append_pair("q", &query);
+                if let Some(tok) = page_token.as_deref() {
+                    pairs.append_pair("pageToken", tok);
+                }
+            }
+            let url_str = url.to_string();
+            let (status, _, bytes) = self
+                .send_authed(|c, tok| c.get(&url_str).header(AUTHORIZATION, format!("Bearer {tok}")))
+                .await?;
+            if !status.is_success() {
+                return Err(Self::map_drive_api_error(
+                    status,
+                    &bytes,
+                    "Google Drive folder list failed",
+                ));
+            }
+            let parsed: DriveItemListResponse = serde_json::from_slice(&bytes).map_err(|e| {
+                SyncError::CorruptPayload(format!("Invalid Drive folder list JSON: {e}"))
+            })?;
+            all.extend(parsed.files);
+            match parsed.next_page_token.filter(|s| !s.is_empty()) {
+                Some(tok) => page_token = Some(tok),
+                None => break,
+            }
+        }
+
+        all.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(all)
+    }
+
+    /// Finds an existing child folder by name under `parent_id`, optionally creating it.
+    pub async fn drive_find_or_create_folder(
+        &self,
+        parent_id: &str,
+        name: &str,
+        create: bool,
+    ) -> Result<Option<String>, SyncError> {
+        let children = self.drive_list_folder_children(parent_id, Some(name)).await?;
+        if let Some(folder) = children
+            .into_iter()
+            .find(|f| f.name == name && f.mime_type == "application/vnd.google-apps.folder")
+        {
+            return Ok(Some(folder.id));
+        }
+        if !create {
+            return Ok(None);
+        }
+
+        let base = self.endpoints.drive_api_base.trim_end_matches('/');
+        let mut url = Url::parse(&format!("{base}/files"))
+            .map_err(|e| SyncError::Validation(format!("Invalid Drive folder create URL: {e}")))?;
+        url.query_pairs_mut().append_pair("fields", DRIVE_ITEM_FIELDS);
+        let url_str = url.to_string();
+        let body = serde_json::json!({
+            "name": name,
+            "parents": [parent_id],
+            "mimeType": "application/vnd.google-apps.folder",
+        })
+        .to_string();
+
+        let (status, _, bytes) = self
+            .send_authed(|c, tok| {
+                c.post(&url_str)
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(body.clone())
+            })
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_drive_api_error(
+                status,
+                &bytes,
+                "Google Drive folder create failed",
+            ));
+        }
+        let created: DriveItemMeta = serde_json::from_slice(&bytes).map_err(|e| {
+            SyncError::CorruptPayload(format!("Invalid Drive folder create JSON: {e}"))
+        })?;
+        Ok(Some(created.id))
+    }
+
+    /// Downloads raw media bytes for a file ID under `spaces=drive`.
+    pub async fn drive_download_media(&self, file_id: &str) -> Result<Vec<u8>, SyncError> {
+        let base = self.endpoints.drive_api_base.trim_end_matches('/');
+        let mut url = Url::parse(&format!("{base}/files/{file_id}"))
+            .map_err(|e| SyncError::Validation(format!("Invalid Drive download URL: {e}")))?;
+        url.query_pairs_mut().append_pair("alt", "media");
+        let url_str = url.to_string();
+
+        let (status, _, bytes) = self
+            .send_authed(|c, tok| c.get(&url_str).header(AUTHORIZATION, format!("Bearer {tok}")))
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_drive_api_error(
+                status,
+                &bytes,
+                "Google Drive file download failed",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Creates or updates a JSON file inside `parent_id` via multipart/related upload.
+    pub async fn drive_upsert_json(
+        &self,
+        parent_id: &str,
+        name: &str,
+        existing_file_id: Option<&str>,
+        json_bytes: &[u8],
+    ) -> Result<DriveItemMeta, SyncError> {
+        let base = self.endpoints.drive_upload_base.trim_end_matches('/');
+        let path = match existing_file_id {
+            Some(id) => format!("{base}/files/{id}"),
+            None => format!("{base}/files"),
+        };
+        let mut url = Url::parse(&path)
+            .map_err(|e| SyncError::Validation(format!("Invalid Drive upload URL: {e}")))?;
+        url.query_pairs_mut()
+            .append_pair("uploadType", "multipart")
+            .append_pair("fields", DRIVE_ITEM_FIELDS);
+        let url_str = url.to_string();
+
+        let meta_json = match existing_file_id {
+            Some(_) => serde_json::json!({ "name": name }).to_string(),
+            None => serde_json::json!({
+                "name": name,
+                "parents": [parent_id],
+            })
+            .to_string(),
+        };
+
+        let boundary = format!("kyaru-hoshi-{}", Uuid::new_v4().simple());
+        let mut body = Vec::with_capacity(meta_json.len() + json_bytes.len() + 256);
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Type: application/json; charset=UTF-8\r\n\r\n");
+        body.extend_from_slice(meta_json.as_bytes());
+        body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Type: application/json; charset=UTF-8\r\n\r\n");
+        body.extend_from_slice(json_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let content_type = format!("multipart/related; boundary={boundary}");
+        let is_patch = existing_file_id.is_some();
+        let (status, _, bytes) = self
+            .send_authed(|c, tok| {
+                let req = if is_patch {
+                    c.patch(&url_str)
+                } else {
+                    c.post(&url_str)
+                };
+                req.header(AUTHORIZATION, format!("Bearer {tok}"))
+                    .header(CONTENT_TYPE, &content_type)
+                    .body(body.clone())
+            })
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_drive_api_error(
+                status,
+                &bytes,
+                "Google Drive JSON upsert failed",
+            ));
+        }
+        serde_json::from_slice::<DriveItemMeta>(&bytes).map_err(|e| {
+            SyncError::CorruptPayload(format!("Invalid Drive JSON upsert response: {e}"))
+        })
+    }
 }
 
 impl SyncTransport for GoogleDriveTransport {
@@ -1580,6 +1847,7 @@ pub(crate) mod test_support {
                 account_name: Some("Kyaru Tester".to_string()),
                 custom_client_id: "fake-client-id".to_string(),
                 custom_client_secret: "fake-client-secret".to_string(),
+                granted_scopes: Vec::new(),
             };
             save_stored_auth(auth_path, &st).unwrap();
         }
@@ -1704,6 +1972,7 @@ pub(crate) mod test_support {
                         "access_token": inner.valid_access_token,
                         "refresh_token": inner.valid_refresh_token,
                         "expires_in": 3600,
+                        "scope": DRIVE_COMBINED_SCOPES,
                     }),
                 )
             }
@@ -2128,7 +2397,7 @@ mod tests {
         .unwrap();
         let parsed1 = Url::parse(&started1.auth_url).unwrap();
         let params1: HashMap<String, String> = parsed1.query_pairs().into_owned().collect();
-        assert_eq!(params1.get("scope").map(String::as_str), Some(DRIVE_APPDATA_SCOPE));
+        assert_eq!(params1.get("scope").map(String::as_str), Some(DRIVE_COMBINED_SCOPES));
         assert_eq!(
             params1.get("code_challenge_method").map(String::as_str),
             Some("S256")
@@ -2175,6 +2444,7 @@ mod tests {
         let status = build_auth_status(&auth_path, &rt);
         drop(rt);
         assert!(status.connected);
+        assert!(status.hoshi_drive_scope_granted);
         assert_eq!(status.auth_flow_state, GoogleDriveAuthFlowState::Succeeded);
         assert_eq!(status.account_email.as_deref(), Some("kyaru.user@gmail.com"));
         assert_eq!(status.account_name.as_deref(), Some("Kyaru User"));
@@ -2194,6 +2464,7 @@ mod tests {
         assert_eq!(server.revoked_tokens().await, vec!["oauth-refresh-1".to_string()]);
         let after = build_auth_status(&auth_path, &*runtime.lock().await);
         assert!(!after.connected);
+        assert!(!after.hoshi_drive_scope_granted);
         assert_eq!(after.custom_client_id, "test-client");
         assert!(after.has_custom_client_secret);
     }

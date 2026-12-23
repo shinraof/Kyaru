@@ -3970,6 +3970,7 @@ export function createMockServices(): AppServices {
         accountName: "Kyaru Demo",
         tokenExpiresAtMs: Date.now() + 3_600_000,
         oauthConfigured: true,
+        hoshiDriveScopeGranted: true,
         authFlowState: "succeeded",
         authFlowError: null,
       };
@@ -3997,6 +3998,7 @@ export function createMockServices(): AppServices {
         accountEmail: null,
         accountName: null,
         tokenExpiresAtMs: null,
+        hoshiDriveScopeGranted: false,
         authFlowState: "idle",
         authFlowError: null,
       };
@@ -6652,6 +6654,155 @@ export function createMockServices(): AppServices {
       };
       return { ...mockEmbeddedHachidoriStatus };
     },
+    async getHoshiAndroidConfig() {
+      return { ...mockHoshiAndroidConfig };
+    },
+    async updateHoshiAndroidConfig(update) {
+      mockHoshiAndroidConfig = {
+        ...mockHoshiAndroidConfig,
+        ...(update.targetKind !== undefined ? { targetKind: update.targetKind } : {}),
+        ...(update.direction !== undefined ? { direction: update.direction } : {}),
+        ...(update.localFolderPath !== undefined
+          ? { localFolderPath: update.localFolderPath.trim() }
+          : {}),
+        ...(update.importSessions !== undefined
+          ? { importSessions: update.importSessions }
+          : {}),
+        ...(update.exportSessions !== undefined
+          ? { exportSessions: update.exportSessions }
+          : {}),
+      };
+      return { ...mockHoshiAndroidConfig };
+    },
+    async previewHoshiAndroidSync(request = {}) {
+      return buildMockHoshiReport({ ...request, dryRun: true });
+    },
+    async runHoshiAndroidSync(request = {}) {
+      const report = buildMockHoshiReport({ ...request, dryRun: false });
+      mockHoshiAndroidConfig = {
+        ...mockHoshiAndroidConfig,
+        lastSyncAtMs: report.syncedAtMs,
+      };
+      return report;
+    },
+    async importHoshiAndroidArchive(input) {
+      if (!input.base64Bytes || input.base64Bytes.trim().length === 0) {
+        throw new Error("Backup archive payload is empty");
+      }
+      return buildMockHoshiReport({
+        targetKind: "backup_archive",
+        direction: "pull_from_hoshi",
+        importSessions: input.importSessions ?? mockHoshiAndroidConfig.importSessions,
+        exportSessions: false,
+        dryRun: input.dryRun ?? false,
+      });
+    },
+    async exportHoshiAndroidArchive() {
+      // Minimal valid empty ZIP end-of-central-directory record ("PK\x05\x06" + 18 zero bytes)
+      const base64Zip = "UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==";
+      return {
+        filename: "kyaru-hoshi-progress-mock.zip",
+        sizeBytes: 22,
+        bookCount: 1,
+        base64Zip,
+      };
+    },
+  };
+}
+
+let mockHoshiAndroidConfig: import("./types").HoshiAndroidConfig = {
+  targetKind: "google_drive",
+  direction: "bidirectional",
+  localFolderPath: "",
+  importSessions: true,
+  exportSessions: true,
+  lastSyncAtMs: null,
+};
+
+function buildMockHoshiReport(
+  request: import("./types").HoshiAndroidRunRequest,
+): import("./types").HoshiAndroidSyncReport {
+  const targetKind = request.targetKind ?? mockHoshiAndroidConfig.targetKind;
+  const direction = request.direction ?? mockHoshiAndroidConfig.direction;
+  const importSessions =
+    request.importSessions ?? mockHoshiAndroidConfig.importSessions;
+  const exportSessions =
+    request.exportSessions ?? mockHoshiAndroidConfig.exportSessions;
+  const dryRun = Boolean(request.dryRun);
+  if (
+    targetKind === "local_folder" &&
+    !(request.localFolderPath ?? mockHoshiAndroidConfig.localFolderPath).trim()
+  ) {
+    throw new Error("Enter a local Hoshi Reader / Syncthing folder path first.");
+  }
+  const detectedLayout =
+    targetKind === "google_drive"
+      ? "google_drive_hoshi_state"
+      : targetKind === "local_folder"
+        ? "hoshi_books_dir"
+        : "hoshi_books_archive";
+  const pull = direction !== "push_to_hoshi";
+  const push = direction !== "pull_from_hoshi";
+  return {
+    targetKind,
+    direction,
+    dryRun,
+    detectedLayout,
+    scannedHoshiBooks: 2,
+    matchedBooks: 1,
+    unmatchedHoshiBooks: 1,
+    unitsUpdated: pull ? 1 : 0,
+    remoteBooksWritten: push ? 1 : 0,
+    bookmarksPulled: pull ? 1 : 0,
+    bookmarksPushed: push && !pull ? 1 : 0,
+    highlightsMerged: 2,
+    sasayakiSynced: 1,
+    sessionsImported: pull && importSessions ? 1 : 0,
+    sessionsExported: push && exportSessions ? 1 : 0,
+    syncedAtMs: Date.now(),
+    items: [
+      {
+        syncKey: "本好きの下剋上 1",
+        hoshiTitle: "Ascendance of a Bookworm Vol. 1",
+        matched: true,
+        workUid: "work-bookworm",
+        workTitle: "Ascendance of a Bookworm",
+        unitUid: "unit-bookworm-v1",
+        unitLabel: "1",
+        matchMethod: "title",
+        bookmarkAction: pull ? "pulled" : "pushed",
+        localCharCount: 42000,
+        remoteCharCount: 46500,
+        mergedCharCount: pull ? 46500 : 42000,
+        highlightsPulled: pull ? 1 : 0,
+        highlightsPushed: push ? 1 : 0,
+        sasayakiAction: pull ? "pulled" : "pushed",
+        sessionsImported: pull && importSessions ? 1 : 0,
+        sessionsExported: push && exportSessions ? 1 : 0,
+        note: null,
+      },
+      {
+        syncKey: "未登録の短編",
+        hoshiTitle: "Unmatched Short Story",
+        matched: false,
+        workUid: null,
+        workTitle: null,
+        unitUid: null,
+        unitLabel: null,
+        matchMethod: null,
+        bookmarkAction: "none",
+        localCharCount: null,
+        remoteCharCount: 3800,
+        mergedCharCount: null,
+        highlightsPulled: 0,
+        highlightsPushed: 0,
+        sasayakiAction: "none",
+        sessionsImported: 0,
+        sessionsExported: 0,
+        note: "No matching Kyaru EPUB unit found",
+      },
+    ],
+    warnings: [],
   };
 }
 

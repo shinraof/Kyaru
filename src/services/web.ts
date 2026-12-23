@@ -1121,6 +1121,39 @@ export function createWebServices(baseUrl = ""): AppServices {
       );
       return resolveWebHachidoriUrls(s, baseUrl);
     },
+    getHoshiAndroidConfig() {
+      return requestJson(api("/hoshi-android/config"));
+    },
+    updateHoshiAndroidConfig(update) {
+      return requestJson(api("/hoshi-android/config"), {
+        method: "PUT",
+        body: JSON.stringify(update),
+      });
+    },
+    previewHoshiAndroidSync(request = {}) {
+      return requestJson(api("/hoshi-android/preview"), {
+        method: "POST",
+        body: JSON.stringify({ ...request, dryRun: true }),
+      });
+    },
+    runHoshiAndroidSync(request = {}) {
+      return requestJson(api("/hoshi-android/sync"), {
+        method: "POST",
+        body: JSON.stringify({ ...request, dryRun: false }),
+      });
+    },
+    importHoshiAndroidArchive(input) {
+      return requestJson(api("/hoshi-android/import-archive"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    exportHoshiAndroidArchive(input = {}) {
+      return requestJson(api("/hoshi-android/export-archive"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
   };
 }
 

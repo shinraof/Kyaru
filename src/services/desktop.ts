@@ -828,5 +828,27 @@ export function createDesktopServices(): AppServices {
     uninstallEmbeddedHachidori() {
       return invoke("uninstall_embedded_hachidori_cmd");
     },
+    getHoshiAndroidConfig() {
+      return invoke("get_hoshi_android_config_cmd");
+    },
+    updateHoshiAndroidConfig(update) {
+      return invoke("update_hoshi_android_config_cmd", { update });
+    },
+    previewHoshiAndroidSync(request = {}) {
+      return invoke("preview_hoshi_android_sync_cmd", {
+        request: { ...request, dryRun: true },
+      });
+    },
+    runHoshiAndroidSync(request = {}) {
+      return invoke("run_hoshi_android_sync_cmd", {
+        request: { ...request, dryRun: false },
+      });
+    },
+    importHoshiAndroidArchive(input) {
+      return invoke("import_hoshi_android_archive_cmd", { input });
+    },
+    exportHoshiAndroidArchive(input = {}) {
+      return invoke("export_hoshi_android_archive_cmd", { input });
+    },
   };
 }

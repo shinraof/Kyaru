@@ -576,6 +576,36 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.uninstallEmbeddedHachidori();
       }),
+    getHoshiAndroidConfig: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getHoshiAndroidConfig();
+      }),
+    updateHoshiAndroidConfig: (update) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.updateHoshiAndroidConfig(update);
+      }),
+    previewHoshiAndroidSync: (request) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.previewHoshiAndroidSync(request);
+      }),
+    runHoshiAndroidSync: (request) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.runHoshiAndroidSync(request);
+      }),
+    importHoshiAndroidArchive: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.importHoshiAndroidArchive(input);
+      }),
+    exportHoshiAndroidArchive: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.exportHoshiAndroidArchive(input);
+      }),
   };
 }
 

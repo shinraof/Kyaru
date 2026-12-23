@@ -7,6 +7,7 @@ pub mod db;
 pub mod dictionary;
 pub mod goals;
 pub mod hachidori;
+pub mod hoshi_android;
 pub mod http_server;
 pub mod epub;
 pub mod manga;
@@ -897,6 +898,12 @@ pub fn run() {
             commands::install_embedded_hachidori_cmd,
             commands::import_embedded_hachidori_zip_cmd,
             commands::uninstall_embedded_hachidori_cmd,
+            commands::get_hoshi_android_config_cmd,
+            commands::update_hoshi_android_config_cmd,
+            commands::preview_hoshi_android_sync_cmd,
+            commands::run_hoshi_android_sync_cmd,
+            commands::import_hoshi_android_archive_cmd,
+            commands::export_hoshi_android_archive_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Kyaru")

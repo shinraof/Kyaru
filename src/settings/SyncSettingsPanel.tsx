@@ -25,6 +25,7 @@ import type {
   SyncStatus,
   SyncTransportKind,
 } from "../services/types";
+import { HoshiAndroidSyncPanel } from "./HoshiAndroidSyncPanel";
 
 interface SyncSettingsPanelProps {
   services: AppServices;
@@ -1158,6 +1159,13 @@ export function SyncSettingsPanel({
           </button>
         </div>
       </div>
+
+      {/* Hoshi-Reader-Android EPUB Progress Adapter */}
+      <HoshiAndroidSyncPanel
+        services={services}
+        googleDriveStatus={status.googleDrive}
+        onDataChanged={onDataChanged}
+      />
 
       {/* Advanced Recovery Controls */}
       <details className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
