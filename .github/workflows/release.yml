@@ -1,0 +1,387 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g. v0.1.0-test.1)"
+        required: true
+        default: "v0.1.0-test.1"
+        type: string
+      prerelease:
+        description: "Mark GitHub release as pre-release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}-${{ inputs.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux-appimage:
+    name: Build Linux AppImage (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: linux-x86_64
+
+      - name: Cache Lindera IPADIC dictionary
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lindera-cache
+          key: lindera-ipadic-${{ hashFiles('src-tauri/Cargo.lock') }}
+
+      - name: Install Linux and AppImage dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libssl-dev \
+            libxdo-dev \
+            librsvg2-dev \
+            librsvg2-bin \
+            patchelf \
+            squashfs-tools \
+            desktop-file-utils \
+            libfuse2t64 \
+            file \
+            wget \
+            jq
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Linux AppImage
+        env:
+          LINDERA_BUILD_DICTIONARY_CACHE_DIR: ${{ runner.temp }}/lindera-cache
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: |
+          set -euo pipefail
+          mkdir -p "${LINDERA_BUILD_DICTIONARY_CACHE_DIR}" release-artifacts
+          APP_VERSION="$(jq -r '.version' src-tauri/tauri.conf.json)"
+          npx tauri build --bundles appimage
+          APPIMAGE_PATH="$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' | head -n 1)"
+          if [ -z "${APPIMAGE_PATH}" ]; then
+            echo "No AppImage produced" >&2
+            exit 1
+          fi
+          OUT="release-artifacts/Kyaru_${APP_VERSION}_amd64.AppImage"
+          cp "${APPIMAGE_PATH}" "${OUT}"
+          chmod +x "${OUT}"
+          file "${OUT}"
+          ls -lh "${OUT}"
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-appimage
+          path: release-artifacts/Kyaru_*_amd64.AppImage
+          if-no-files-found: error
+
+  build-android-apk:
+    name: Build Android APK (arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      signing_mode: ${{ steps.sign.outputs.signing_mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: android-aarch64
+
+      - name: Cache Lindera IPADIC dictionary
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lindera-cache
+          key: lindera-ipadic-${{ hashFiles('src-tauri/Cargo.lock') }}
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock', 'package-lock.json') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Setup Android SDK and NDK 28.2.13676358
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "${SDKMANAGER}" ]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+          yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null 2>&1 || true
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "ndk;28.2.13676358" "build-tools;35.0.0"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "NDK_HOME=${SDK_ROOT}/ndk/28.2.13676358" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/28.2.13676358" >> "${GITHUB_ENV}"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize Android project and loopback network config
+        run: |
+          set -euo pipefail
+          npx tauri android init --ci --skip-targets-install
+          mkdir -p src-tauri/gen/android/app/src/main/res/xml
+          cat <<'EOF' > src-tauri/gen/android/app/src/main/res/xml/network_security_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+              <domain-config cleartextTrafficPermitted="true">
+                  <domain includeSubdomains="false">127.0.0.1</domain>
+                  <domain includeSubdomains="true">localhost</domain>
+              </domain-config>
+          </network-security-config>
+          EOF
+          python3 - <<'PY'
+          from pathlib import Path
+
+          manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          text = manifest.read_text(encoding="utf-8")
+          if "android:networkSecurityConfig=" not in text:
+              target = 'android:usesCleartextTraffic="${usesCleartextTraffic}"'
+              if target not in text:
+                  raise SystemExit(f"Expected attribute not found in {manifest}: {target}")
+              text = text.replace(
+                  target,
+                  'android:networkSecurityConfig="@xml/network_security_config"\n        ' + target,
+                  1,
+              )
+              manifest.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Build Android release APK (arm64-v8a)
+        env:
+          LINDERA_BUILD_DICTIONARY_CACHE_DIR: ${{ runner.temp }}/lindera-cache
+        run: |
+          set -euo pipefail
+          mkdir -p "${LINDERA_BUILD_DICTIONARY_CACHE_DIR}"
+          npx tauri android build --apk --target aarch64 --ci
+
+      - name: Zipalign, sign, and verify APK
+        id: sign
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE="${RUNNER_TEMP}/release.keystore"
+          ALIGNED="${RUNNER_TEMP}/aligned.apk"
+          trap 'rm -f "${KEYSTORE}" "${ALIGNED}"' EXIT
+
+          mkdir -p release-artifacts
+          APP_VERSION="$(jq -r '.version' src-tauri/tauri.conf.json)"
+          UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name '*-release-unsigned.apk' | head -n 1)"
+          if [ -z "${UNSIGNED_APK}" ]; then
+            echo "No unsigned release APK produced" >&2
+            exit 1
+          fi
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && \
+             [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && \
+             [ -n "${ANDROID_KEY_ALIAS}" ] && \
+             [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE}"
+            STORE_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD}"
+            SIGNING_MODE="release-signed"
+          else
+            STORE_PASS="$(openssl rand -hex 24)"
+            KEY_ALIAS="kyaru-test"
+            KEY_PASS="${STORE_PASS}"
+            keytool -genkeypair -v \
+              -keystore "${KEYSTORE}" \
+              -alias "${KEY_ALIAS}" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "${STORE_PASS}" \
+              -keypass "${KEY_PASS}" \
+              -dname "CN=Kyaru Test Release, OU=Dev, O=Kyaru, L=NA, ST=NA, C=US"
+            SIGNING_MODE="test-signed"
+          fi
+
+          export STORE_PASS KEY_PASS
+          BT="${ANDROID_HOME}/build-tools/35.0.0"
+          SIGNED_APK="release-artifacts/Kyaru_${APP_VERSION}_arm64-v8a.apk"
+          "${BT}/zipalign" -P 16 -f 4 "${UNSIGNED_APK}" "${ALIGNED}"
+          "${BT}/apksigner" sign \
+            --ks "${KEYSTORE}" \
+            --ks-key-alias "${KEY_ALIAS}" \
+            --ks-pass "env:STORE_PASS" \
+            --key-pass "env:KEY_PASS" \
+            --out "${SIGNED_APK}" \
+            "${ALIGNED}"
+
+          "${BT}/apksigner" verify --verbose "${SIGNED_APK}"
+          "${BT}/zipalign" -c -P 16 4 "${SIGNED_APK}"
+          "${BT}/aapt2" dump badging "${SIGNED_APK}" | head -n 20
+          echo "signing_mode=${SIGNING_MODE}" >> "${GITHUB_OUTPUT}"
+          ls -lh "${SIGNED_APK}"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: release-artifacts/Kyaru_*_arm64-v8a.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux-appimage, build-android-apk]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate checksums and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          SIGNING_MODE: ${{ needs.build-android-apk.outputs.signing_mode }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG_NAME="${INPUT_TAG_NAME}"
+            IS_PRERELEASE="${INPUT_PRERELEASE}"
+          else
+            TAG_NAME="${REF_NAME}"
+            if [[ "${TAG_NAME}" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          fi
+
+          if ! [[ "${TAG_NAME}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag name: ${TAG_NAME}" >&2
+            exit 1
+          fi
+
+          (
+            cd release-artifacts
+            sha256sum Kyaru_* > SHA256SUMS.txt
+          )
+
+          APPIMAGE_FILE="$(ls release-artifacts/Kyaru_*_amd64.AppImage | head -n 1)"
+          APK_FILE="$(ls release-artifacts/Kyaru_*_arm64-v8a.apk | head -n 1)"
+          APPIMAGE_NAME="$(basename "${APPIMAGE_FILE}")"
+          APK_NAME="$(basename "${APK_FILE}")"
+
+          if [ "${SIGNING_MODE}" = "release-signed" ]; then
+            SIGNING_NOTE="Signed with the repository's Android release keystore."
+          else
+            SIGNING_NOTE="Test-signed with an ephemeral keystore for sideloading. Enable **Install unknown apps** to install, and uninstall before installing a future production-signed build."
+          fi
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat <<EOF > "${NOTES_FILE}"
+          Built natively by GitHub Actions from \`${GITHUB_SHA:0:7}\`.
+
+          ### Linux (\`${APPIMAGE_NAME}\` — x86_64)
+          - Make executable and run:
+            \`\`\`bash
+            chmod +x ${APPIMAGE_NAME}
+            ./${APPIMAGE_NAME}
+            \`\`\`
+          - Dynamically detects system \`libmpv\` (\`libmpv.so.2\`) for the native GPU underlay and falls back to HTML5 \`<video>\` over Kyaru's loopback media stream server when unavailable (or with \`KYARU_DISABLE_LIBMPV=1\`).
+          - Optional system tools for full Watch functionality: \`mpv\`/\`libmpv2\`, \`ffmpeg\`, \`yt-dlp\`.
+
+          ### Android (\`${APK_NAME}\` — arm64-v8a, minSdk 24, 16 KiB aligned)
+          - ${SIGNING_NOTE}
+          - Uses a loopback-only \`network_security_config.xml\` (\`127.0.0.1\`, \`localhost\`, and \`*.localhost\`) while keeping global external cleartext HTTP disabled (\`usesCleartextTraffic="false"\`).
+
+          ### SHA-256 Checksums
+          \`\`\`text
+          $(cat release-artifacts/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          RELEASE_TITLE="Kyaru ${TAG_NAME} (Linux AppImage + Android arm64 APK)"
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" \
+              "${APPIMAGE_FILE}" \
+              "${APK_FILE}" \
+              release-artifacts/SHA256SUMS.txt \
+              --clobber
+            EDIT_ARGS=(--title "${RELEASE_TITLE}" --notes-file "${NOTES_FILE}")
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              EDIT_ARGS+=(--prerelease)
+            else
+              EDIT_ARGS+=(--prerelease=false)
+            fi
+            gh release edit "${TAG_NAME}" "${EDIT_ARGS[@]}"
+          else
+            CREATE_ARGS=(
+              --target "${GITHUB_SHA}"
+              --title "${RELEASE_TITLE}"
+              --notes-file "${NOTES_FILE}"
+            )
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${TAG_NAME}" \
+              "${APPIMAGE_FILE}" \
+              "${APK_FILE}" \
+              release-artifacts/SHA256SUMS.txt \
+              "${CREATE_ARGS[@]}"
+          fi
