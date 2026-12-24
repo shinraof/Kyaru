@@ -231,6 +231,51 @@ function extractBodyTextAndFragments(rawXhtml: string): {
   return { charCount, plainText, fragmentOffsets };
 }
 
+function lookupResourceUrl(
+  resourceUrls: Map<string, string>,
+  path: string,
+): string | undefined {
+  return resourceUrls.get(path) ?? resourceUrls.get(path.toLowerCase());
+}
+
+function getZipEntry(
+  files: Map<string, Uint8Array>,
+  path: string,
+): Uint8Array | undefined {
+  const direct = files.get(path);
+  if (direct) return direct;
+  const lower = path.toLowerCase();
+  for (const [k, v] of files.entries()) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return undefined;
+}
+
+function rewriteCssUrlsMock(
+  rawCss: string,
+  cssDir: string,
+  resourceUrls: Map<string, string>,
+): string {
+  return rawCss.replace(
+    /url\(\s*(?:'([^']*)'|"([^"]*)"|([^)\s'"]+))\s*\)/gi,
+    (...args: unknown[]) => {
+      const q1 = args[1] as string | undefined;
+      const q2 = args[2] as string | undefined;
+      const q3 = args[3] as string | undefined;
+      const raw = q1 ?? q2 ?? q3 ?? "";
+      if (/^data:image\/(png|jpeg|jpg|gif|webp|avif|bmp)/i.test(raw)) {
+        return `url('${raw}')`;
+      }
+      const res = resolveEpubHrefBrowser(cssDir, raw);
+      if (res) {
+        const mapped = lookupResourceUrl(resourceUrls, res.path);
+        if (mapped) return `url('${mapped}')`;
+      }
+      return "none";
+    },
+  );
+}
+
 function sanitizeChapterHtmlMock(
   rawXhtml: string,
   chapterDir: string,
@@ -295,7 +340,13 @@ function sanitizeChapterHtmlMock(
         el.removeAttribute(attr.name);
         continue;
       }
-      if ((name === "src" || name === "href" || name === "xlink:href") && attr.value) {
+      if (
+        (name === "src" ||
+          name === "data-src" ||
+          name === "href" ||
+          name === "xlink:href") &&
+        attr.value
+      ) {
         const val = attr.value.trim();
         const lower = val.toLowerCase();
         if (lower.startsWith("javascript:") || lower.startsWith("vbscript:")) {
@@ -303,9 +354,14 @@ function sanitizeChapterHtmlMock(
           continue;
         }
         if (lower.startsWith("data:")) {
-          const safeRaster = /^data:image\/(png|jpeg|jpg|gif|webp|avif|svg\+xml);/i.test(lower);
+          const safeRaster = /^data:image\/(png|jpeg|jpg|gif|webp|avif|bmp|svg\+xml);/i.test(lower);
           if (!safeRaster) {
             el.removeAttribute(attr.name);
+          } else if (tag === "IMAGE" && name === "xlink:href") {
+            el.removeAttribute(attr.name);
+            el.setAttribute("href", val);
+          } else if (tag === "IMG" && name === "data-src" && !el.getAttribute("src")) {
+            el.setAttribute("src", val);
           }
           continue;
         }
@@ -331,17 +387,33 @@ function sanitizeChapterHtmlMock(
         if (tag === "IMG" || tag === "IMAGE") {
           const resolved = resolveEpubHrefBrowser(chapterDir, val);
           if (resolved) {
-            const mapped = resourceUrls.get(resolved.path) ?? "";
+            const mapped = lookupResourceUrl(resourceUrls, resolved.path) ?? "";
             if (mapped) {
-              el.setAttribute(tag === "IMAGE" ? "href" : "src", mapped);
+              if (tag === "IMAGE") {
+                if (name === "xlink:href") {
+                  el.removeAttribute(attr.name);
+                }
+                el.setAttribute("href", mapped);
+              } else if (name === "src" || !el.getAttribute("src")) {
+                el.setAttribute("src", mapped);
+              }
             } else {
               el.removeAttribute(attr.name);
             }
+          } else {
+            el.removeAttribute(attr.name);
           }
         }
       }
-      if (name === "style" && attr.value.toLowerCase().includes("expression(")) {
-        el.removeAttribute("style");
+      if (name === "style") {
+        if (attr.value.toLowerCase().includes("expression(")) {
+          el.removeAttribute("style");
+        } else if (/url\(/i.test(attr.value)) {
+          el.setAttribute(
+            "style",
+            rewriteCssUrlsMock(attr.value, chapterDir, resourceUrls),
+          );
+        }
       }
     }
     for (const child of Array.from(el.children)) {
@@ -367,24 +439,7 @@ function sanitizeAndScopeCssMock(
   scopeSelector = ".kyaru-epub-content",
 ): string {
   const withoutComments = rawCss.replace(/\/\*[\s\S]*?\*\//g, "");
-  const cleanedUrl = withoutComments.replace(
-    /url\(\s*(?:'([^']*)'|"([^"]*)"|([^)\s'"]+))\s*\)/gi,
-    (...args: unknown[]) => {
-      const q1 = args[1] as string | undefined;
-      const q2 = args[2] as string | undefined;
-      const q3 = args[3] as string | undefined;
-      const raw = q1 ?? q2 ?? q3 ?? "";
-      if (/^data:image\/(png|jpeg|jpg|gif|webp)/i.test(raw)) {
-        return `url('${raw}')`;
-      }
-      const res = resolveEpubHrefBrowser(cssDir, raw);
-      if (res) {
-        const mapped = resourceUrls.get(res.path);
-        if (mapped) return `url('${mapped}')`;
-      }
-      return "none";
-    },
-  );
+  const cleanedUrl = rewriteCssUrlsMock(withoutComments, cssDir, resourceUrls);
   // Scope simple rule blocks cleanly
   return cleanedUrl.replace(
     /(^|\})\s*([^@}{][^{]*)\{([^}]*)\}/g,
@@ -727,11 +782,18 @@ function inferMimeMock(path: string): string {
       return "image/png";
     case "jpg":
     case "jpeg":
+    case "jfif":
       return "image/jpeg";
     case "gif":
       return "image/gif";
     case "webp":
       return "image/webp";
+    case "avif":
+      return "image/avif";
+    case "bmp":
+      return "image/bmp";
+    case "ico":
+      return "image/x-icon";
     case "svg":
       return "image/svg+xml";
     case "css":
@@ -803,14 +865,31 @@ export async function parseUploadedEpubInBrowser(
   const ppd = (spineEl?.getAttribute("page-progression-direction") ?? "ltr").toLowerCase();
   const direction = ppd === "rtl" ? "rtl" : "ltr";
 
+  const manifestMimeByPath = new Map<string, string>();
+  for (const item of manifestMap.values()) {
+    if (item.mediaType) {
+      const normalizedMime =
+        item.mediaType.toLowerCase() === "image/jpg" ? "image/jpeg" : item.mediaType;
+      manifestMimeByPath.set(item.href, normalizedMime);
+      manifestMimeByPath.set(item.href.toLowerCase(), normalizedMime);
+    }
+  }
+
   const resourceUrls = new Map<string, string>();
   const objectUrlsToRevoke: string[] = [];
   for (const [path, fileBytes] of files.entries()) {
-    const mime = inferMimeMock(path);
+    const extMime = inferMimeMock(path);
+    const mime =
+      extMime !== "application/octet-stream"
+        ? extMime
+        : manifestMimeByPath.get(path) ??
+          manifestMimeByPath.get(path.toLowerCase()) ??
+          "application/octet-stream";
     if (mime !== "application/octet-stream" && !mime.startsWith("text/css")) {
       if (typeof URL.createObjectURL === "function") {
         const blobUrl = URL.createObjectURL(new Blob([fileBytes as BlobPart], { type: mime }));
         resourceUrls.set(path, blobUrl);
+        resourceUrls.set(path.toLowerCase(), blobUrl);
         objectUrlsToRevoke.push(blobUrl);
       }
     }
@@ -821,9 +900,11 @@ export async function parseUploadedEpubInBrowser(
   for (const item of manifestMap.values()) {
     if (item.mediaType === "text/css" || item.href.toLowerCase().endsWith(".css")) {
       stylesheetHrefs.push(item.href);
-      const cssBytes = files.get(item.href);
+      const cssBytes = getZipEntry(files, item.href);
       if (cssBytes) {
-        stylesheetTexts.set(item.href, decoder.decode(cssBytes));
+        const cssText = decoder.decode(cssBytes);
+        stylesheetTexts.set(item.href, cssText);
+        stylesheetTexts.set(item.href.toLowerCase(), cssText);
       }
     }
   }
@@ -836,7 +917,7 @@ export async function parseUploadedEpubInBrowser(
     const idref = itemref.getAttribute("idref") ?? "";
     const item = manifestMap.get(idref);
     if (!item) continue;
-    const rawBytes = files.get(item.href);
+    const rawBytes = getZipEntry(files, item.href);
     if (!rawBytes) continue;
     const rawXhtml = decoder.decode(rawBytes);
     const { charCount, plainText, fragmentOffsets } = extractBodyTextAndFragments(rawXhtml);
@@ -849,7 +930,8 @@ export async function parseUploadedEpubInBrowser(
 
     let scopedStyles = "";
     for (const cssPath of linkedCssPaths) {
-      const cssRaw = stylesheetTexts.get(cssPath);
+      const cssRaw =
+        stylesheetTexts.get(cssPath) ?? stylesheetTexts.get(cssPath.toLowerCase());
       if (cssRaw) {
         scopedStyles += `${sanitizeAndScopeCssMock(cssRaw, parentDir(cssPath), resourceUrls)}\n`;
       }

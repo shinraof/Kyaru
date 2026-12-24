@@ -1082,11 +1082,15 @@ fn record_opf_manifest_item(pkg: &mut OpfPackage, e: &BytesStart<'_>, opf_dir: &
 
 fn is_xhtml_media_type(media_type: &str, href: &str) -> bool {
     let mt = media_type.to_ascii_lowercase();
-    if mt == "application/xhtml+xml" || mt == "text/html" {
+    if mt == "application/xhtml+xml" || mt == "text/html" || mt == "image/svg+xml" {
         return true;
     }
     let lower = href.to_ascii_lowercase();
-    mt.is_empty() && (lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm"))
+    mt.is_empty()
+        && (lower.ends_with(".xhtml")
+            || lower.ends_with(".html")
+            || lower.ends_with(".htm")
+            || lower.ends_with(".svg"))
 }
 
 fn resolve_cover_zip_path(pkg: &OpfPackage) -> Option<String> {
@@ -2205,6 +2209,10 @@ fn parse_epub_archive<R: Read + Seek>(
             if let Ok(css_raw) =
                 read_zip_entry_string(archive, &zip_index, &item.href, MAX_EPUB_ENTRY_BYTES)
             {
+                let lower_href = item.href.to_ascii_lowercase();
+                if lower_href != item.href {
+                    raw_stylesheets.entry(lower_href).or_insert_with(|| css_raw.clone());
+                }
                 raw_stylesheets.insert(item.href.clone(), css_raw);
             }
         }
@@ -3079,7 +3087,11 @@ pub async fn load_unit_epub_chapter(
             continue;
         }
         seen_css.push(css_href.clone());
-        if let Some(raw_css) = parsed.raw_stylesheets.get(&css_href) {
+        if let Some(raw_css) = parsed
+            .raw_stylesheets
+            .get(&css_href)
+            .or_else(|| parsed.raw_stylesheets.get(&css_href.to_ascii_lowercase()))
+        {
             let css_dir = parent_dir(&css_href);
             let s = sanitize_and_scope_css(raw_css, &css_dir, asset_base, scope_selector);
             if !s.is_empty() {
@@ -3130,12 +3142,28 @@ pub async fn read_unit_epub_resource(
     .await
     .map_err(|e| DbError::Validation(format!("EPUB resource read join error: {e}")))??;
 
-    let mime_type = parsed
+    let manifest_mime = parsed
         .mime_by_path
         .get(&norm)
         .or_else(|| parsed.mime_by_path.get(&norm.to_ascii_lowercase()))
-        .cloned()
-        .unwrap_or_else(|| infer_epub_mime(&norm).to_string());
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("application/octet-stream"));
+
+    let mime_type = match manifest_mime {
+        Some(m) if m.eq_ignore_ascii_case("image/jpg") => "image/jpeg".to_string(),
+        Some(m) => m.to_string(),
+        None => {
+            let ext_mime = infer_epub_mime(&norm);
+            if ext_mime != "application/octet-stream" {
+                ext_mime.to_string()
+            } else {
+                sniff_epub_image_mime(&bytes)
+                    .unwrap_or("application/octet-stream")
+                    .to_string()
+            }
+        }
+    };
 
     Ok(EpubResourcePayload { bytes, mime_type })
 }
@@ -3255,11 +3283,13 @@ fn infer_epub_mime(path: &str) -> &'static str {
         "xhtml" => "application/xhtml+xml; charset=utf-8",
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
-        "jpg" | "jpeg" => "image/jpeg",
+        "jpg" | "jpeg" | "jfif" => "image/jpeg",
         "png" => "image/png",
         "gif" => "image/gif",
         "webp" => "image/webp",
         "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
         "svg" => "image/svg+xml",
         "woff2" => "font/woff2",
         "woff" => "font/woff",
@@ -3269,6 +3299,27 @@ fn infer_epub_mime(path: &str) -> &'static str {
         "m4a" | "mp4" => "audio/mp4",
         "ogg" => "audio/ogg",
         _ => "application/octet-stream",
+    }
+}
+
+fn sniff_epub_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
+        Some("image/avif")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else {
+        None
     }
 }
 
@@ -3539,7 +3590,24 @@ fn map_allowed_tag(tag: &str) -> &str {
 }
 
 fn is_void_html_tag(tag: &str) -> bool {
-    matches!(tag, "br" | "hr" | "img" | "col" | "image")
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "image"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
 }
 
 fn write_sanitized_start_tag(
@@ -3554,7 +3622,10 @@ fn write_sanitized_start_tag(
     out.push_str(tag_name);
 
     let mut is_external_anchor = false;
-    let mut is_svg_image = tag_name == "image";
+    let is_svg_image = tag_name == "image";
+    let mut wrote_img_src = false;
+    let mut deferred_img_data_src: Option<String> = None;
+    let mut wrote_svg_image_href = false;
 
     for attr in e.attributes().flatten() {
         let full_key = full_name_lower(attr.key.as_ref().as_bytes());
@@ -3562,10 +3633,11 @@ fn write_sanitized_start_tag(
         if local_key.starts_with("on") || full_key.starts_with("xmlns:") {
             continue;
         }
-        let Ok(raw_val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
-            continue;
+        let owned_val = match attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+            Ok(v) => v.into_owned(),
+            Err(_) => decode_xml_or_html_text(&String::from_utf8_lossy(&attr.value)),
         };
-        let val = raw_val.as_ref();
+        let val = owned_val.as_str();
 
         match local_key.as_str() {
             "id" | "class" | "title" | "lang" | "dir" | "alt" | "colspan" | "rowspan"
@@ -3590,15 +3662,28 @@ fn write_sanitized_start_tag(
                 }
             }
             "src" if tag_name == "img" => {
-                if let Some(safe_url) = resolve_safe_image_url(val, chapter_dir, asset_base) {
-                    write_html_attr(out, "src", &safe_url);
+                if !wrote_img_src {
+                    if let Some(safe_url) = resolve_safe_image_url(val, chapter_dir, asset_base) {
+                        write_html_attr(out, "src", &safe_url);
+                        wrote_img_src = true;
+                    }
+                }
+            }
+            "data-src" if tag_name == "img" => {
+                if deferred_img_data_src.is_none() {
+                    deferred_img_data_src = resolve_safe_image_url(val, chapter_dir, asset_base);
                 }
             }
             "href" => {
-                if is_svg_image || tag_name == "image" {
-                    is_svg_image = true;
-                    if let Some(safe_url) = resolve_safe_image_url(val, chapter_dir, asset_base) {
-                        write_html_attr(out, "href", &safe_url);
+                if is_svg_image {
+                    if !wrote_svg_image_href {
+                        if let Some(safe_url) =
+                            resolve_safe_image_url(val, chapter_dir, asset_base)
+                        {
+                            write_html_attr(out, "href", &safe_url);
+                            write_html_attr(out, "xlink:href", &safe_url);
+                            wrote_svg_image_href = true;
+                        }
                     }
                 } else if tag_name == "a" {
                     let trimmed = val.trim();
@@ -3622,6 +3707,12 @@ fn write_sanitized_start_tag(
         }
     }
 
+    if tag_name == "img" && !wrote_img_src {
+        if let Some(safe_url) = deferred_img_data_src {
+            write_html_attr(out, "src", &safe_url);
+        }
+    }
+
     if is_external_anchor {
         write_html_attr(out, "target", "_blank");
         write_html_attr(out, "rel", "noopener noreferrer");
@@ -3629,6 +3720,7 @@ fn write_sanitized_start_tag(
 
     if tag_name == "svg" {
         write_html_attr(out, "xmlns", "http://www.w3.org/2000/svg");
+        write_html_attr(out, "xmlns:xlink", "http://www.w3.org/1999/xlink");
     }
 
     if self_close || tag_name == "image" {
@@ -3653,6 +3745,7 @@ fn resolve_safe_image_url(raw: &str, chapter_dir: &str, asset_base: &str) -> Opt
             "data:image/gif;",
             "data:image/webp;",
             "data:image/avif;",
+            "data:image/bmp;",
         ];
         if safe_prefix.iter().any(|p| lower.starts_with(p)) {
             return Some(trimmed.to_string());
@@ -4472,5 +4565,46 @@ p { text-indent: 1em; }"#,
         .await
         .expect("reopen with stripping disabled");
         assert_eq!(reopened_raw.title, "異世界食堂 第1巻【電子特典付き】");
+    }
+
+    #[test]
+    fn sanitize_chapter_xhtml_preserves_svg_images_data_src_and_handles_void_forbidden_tags() {
+        let raw = r#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:xlink="http://www.w3.org/1999/xlink">
+<body>
+  <meta name="viewport" content="width=1200,height=1700">
+  <svg viewBox="0 0 1200 1700" width="100%" height="100%">
+    <image width="1200" height="1700" xlink:href="../image/i-001.jpg"/>
+  </svg>
+  <img data-src="../image/lazy &amp; cover.png" alt="Lazy & Cover">
+</body>
+</html>"#;
+        let (html, _, _) =
+            sanitize_chapter_xhtml(raw, "item/xhtml", "kyaru-media://localhost/epub/u1");
+        assert!(html.contains(r#"xmlns:xlink="http://www.w3.org/1999/xlink""#));
+        assert!(html.contains(r#"href="kyaru-media://localhost/epub/u1/item/image/i-001.jpg""#));
+        assert!(
+            html.contains(r#"xlink:href="kyaru-media://localhost/epub/u1/item/image/i-001.jpg""#)
+        );
+        assert!(html.contains(
+            r#"src="kyaru-media://localhost/epub/u1/item/image/lazy%20%26%20cover.png""#
+        ));
+    }
+
+    #[test]
+    fn sniff_epub_image_mime_detects_common_raster_formats() {
+        assert_eq!(
+            sniff_epub_image_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_epub_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            sniff_epub_image_mime(b"RIFF\x00\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(sniff_epub_image_mime(b"plain text"), None);
     }
 }

@@ -1095,11 +1095,15 @@ async fn resolve_local_epub_for_unit(
 fn sanitize_tauri_asset_base(raw: Option<&str>, unit_uid: &str) -> String {
     if let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) {
         if (candidate.starts_with("kyaru-media://")
-            || candidate.starts_with("http://kyaru-media.localhost"))
+            || candidate.starts_with("http://kyaru-media.localhost")
+            || candidate.starts_with("https://kyaru-media.localhost"))
             && !candidate.contains('"')
             && !candidate.contains('\'')
         {
-            return candidate.trim_end_matches('/').to_string();
+            return candidate
+                .trim_end_matches('/')
+                .replace("/epub%2F", "/epub/")
+                .replace("/epub%2f", "/epub/");
         }
     }
     format!(

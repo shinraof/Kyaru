@@ -19,6 +19,7 @@ export function createAutoWebServices(options?: {
   const fetchFn = options?.fetchImpl ?? fetch;
 
   let resolvedPromise: Promise<AppServices> | null = null;
+  let resolvedBackend: AppServices | null = null;
   const resolveBackend = (): Promise<AppServices> => {
     if (!resolvedPromise) {
       resolvedPromise = (async () => {
@@ -37,7 +38,9 @@ export function createAutoWebServices(options?: {
           });
           const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
           if (res.ok && contentType.includes("application/json")) {
-            return createWebServices(baseUrl);
+            resolvedBackend = createWebServices(baseUrl);
+            rememberAutoBackend(resolvedBackend);
+            return resolvedBackend;
           }
         } catch {
           // Backend unreachable or blocked; fall back to standalone mock services.
@@ -46,7 +49,9 @@ export function createAutoWebServices(options?: {
             clearTimeout(timer);
           }
         }
-        return createMockServices();
+        resolvedBackend = createMockServices();
+        rememberAutoBackend(resolvedBackend);
+        return resolvedBackend;
       })();
     }
     return resolvedPromise;
@@ -428,8 +433,10 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.resolveUnitVideoStream(unitUid);
       }),
-    // Torrents are desktop-only; the auto web backend never supports them.
-    torrentsSupported: false,
+    // Delegate to the resolved backend: false for live web_server, true for standalone mock preview.
+    get torrentsSupported() {
+      return resolvedBackend?.torrentsSupported ?? false;
+    },
     searchNyaa: (input) =>
       resolveBackend().then((s) => {
         rememberAutoBackend(s);

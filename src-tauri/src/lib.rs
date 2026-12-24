@@ -64,16 +64,50 @@ fn build_protocol_response(
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
+fn strip_protocol_section<'a>(
+    raw_path: &'a str,
+    host: Option<&str>,
+    section: &str,
+) -> Option<&'a str> {
+    if let Some(after_slash) = raw_path.strip_prefix('/') {
+        if let Some(after_sec) = after_slash.strip_prefix(section) {
+            if let Some(rest) = after_sec
+                .strip_prefix('/')
+                .or_else(|| after_sec.strip_prefix("%2F"))
+                .or_else(|| after_sec.strip_prefix("%2f"))
+            {
+                return Some(rest);
+            }
+        }
+    }
+    if host == Some(section) {
+        return Some(raw_path.trim_start_matches('/'));
+    }
+    None
+}
+
+fn split_protocol_first_segment(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start_matches('/');
+    let mut best: Option<(usize, usize)> = None;
+    for sep in ["/", "%2F", "%2f"] {
+        if let Some(idx) = trimmed.find(sep) {
+            let is_earlier = match best {
+                None => true,
+                Some((cur, _)) => idx < cur,
+            };
+            if is_earlier {
+                best = Some((idx, sep.len()));
+            }
+        }
+    }
+    let (idx, sep_len) = best?;
+    Some((&trimmed[..idx], &trimmed[idx + sep_len..]))
+}
+
 fn extract_protocol_unit_uid(request: &Request<Vec<u8>>) -> Option<String> {
     let uri = request.uri();
-    let raw_path = uri.path();
-    let uid = if let Some(rest) = raw_path.strip_prefix("/unit/") {
-        rest
-    } else if uri.host() == Some("unit") {
-        raw_path.trim_start_matches('/')
-    } else {
-        return None;
-    };
+    let rest = strip_protocol_section(uri.path(), uri.host(), "unit")?;
+    let uid = crate::epub::percent_decode_utf8(rest);
     let clean = uid.trim_matches('/');
     if clean.is_empty() || clean.contains('/') || clean.contains('\\') || clean.contains("..") {
         return None;
@@ -83,16 +117,8 @@ fn extract_protocol_unit_uid(request: &Request<Vec<u8>>) -> Option<String> {
 
 fn extract_protocol_epub_asset(request: &Request<Vec<u8>>) -> Option<(String, String)> {
     let uri = request.uri();
-    let raw_path = uri.path();
-    let rest = if let Some(r) = raw_path.strip_prefix("/epub/") {
-        r
-    } else if uri.host() == Some("epub") {
-        raw_path.trim_start_matches('/')
-    } else {
-        return None;
-    };
-    let trimmed = rest.trim_start_matches('/');
-    let (raw_uid, raw_asset) = trimmed.split_once('/')?;
+    let rest = strip_protocol_section(uri.path(), uri.host(), "epub")?;
+    let (raw_uid, raw_asset) = split_protocol_first_segment(rest)?;
     let uid = crate::epub::percent_decode_utf8(raw_uid);
     let uid_clean = uid.trim_matches('/');
     if uid_clean.is_empty()
@@ -108,16 +134,8 @@ fn extract_protocol_epub_asset(request: &Request<Vec<u8>>) -> Option<(String, St
 
 fn extract_protocol_manga_page(request: &Request<Vec<u8>>) -> Option<(String, usize)> {
     let uri = request.uri();
-    let raw_path = uri.path();
-    let rest = if let Some(r) = raw_path.strip_prefix("/manga/") {
-        r
-    } else if uri.host() == Some("manga") {
-        raw_path.trim_start_matches('/')
-    } else {
-        return None;
-    };
-    let trimmed = rest.trim_start_matches('/');
-    let (raw_uid, raw_page) = trimmed.split_once('/')?;
+    let rest = strip_protocol_section(uri.path(), uri.host(), "manga")?;
+    let (raw_uid, raw_page) = split_protocol_first_segment(rest)?;
     let uid = crate::epub::percent_decode_utf8(raw_uid);
     let uid_clean = uid.trim_matches('/');
     if uid_clean.is_empty()
@@ -127,7 +145,10 @@ fn extract_protocol_manga_page(request: &Request<Vec<u8>>) -> Option<(String, us
     {
         return None;
     }
-    let page_idx = raw_page.trim_matches('/').parse::<usize>().ok()?;
+    let page_idx = crate::epub::percent_decode_utf8(raw_page)
+        .trim_matches('/')
+        .parse::<usize>()
+        .ok()?;
     Some((uid_clean.to_string(), page_idx))
 }
 
@@ -933,4 +954,62 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    fn req(uri: &str) -> Request<Vec<u8>> {
+        Request::builder()
+            .uri(uri)
+            .body(Vec::new())
+            .expect("valid request")
+    }
+
+    #[test]
+    fn extracts_epub_asset_from_plain_and_encoded_convert_file_src_urls() {
+        assert_eq!(
+            extract_protocol_epub_asset(&req(
+                "kyaru-media://localhost/epub/unit-1/OEBPS/Images/cover.png"
+            )),
+            Some(("unit-1".to_string(), "OEBPS/Images/cover.png".to_string()))
+        );
+        assert_eq!(
+            extract_protocol_epub_asset(&req(
+                "kyaru-media://localhost/epub%2Funit-1/OEBPS/Images/cover.png"
+            )),
+            Some(("unit-1".to_string(), "OEBPS/Images/cover.png".to_string()))
+        );
+        assert_eq!(
+            extract_protocol_epub_asset(&req(
+                "http://kyaru-media.localhost/epub%2funit-1%2FOEBPS%2FImages%2F%E6%8C%BF%E7%B5%B5.jpg"
+            )),
+            Some(("unit-1".to_string(), "OEBPS/Images/挿絵.jpg".to_string()))
+        );
+        assert_eq!(
+            extract_protocol_epub_asset(&req(
+                "kyaru-media://localhost/epub/unit-1/../../etc/passwd"
+            )),
+            None
+        );
+        assert_eq!(
+            extract_protocol_epub_asset(&req(
+                "kyaru-media://localhost/epub/..%2Fevil/OEBPS/cover.png"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn extracts_manga_and_unit_ids_from_plain_and_encoded_urls() {
+        assert_eq!(
+            extract_protocol_manga_page(&req("kyaru-media://localhost/manga%2Funit-9/12")),
+            Some(("unit-9".to_string(), 12))
+        );
+        assert_eq!(
+            extract_protocol_unit_uid(&req("kyaru-media://localhost/unit%2Funit-7")),
+            Some("unit-7".to_string())
+        );
+    }
 }

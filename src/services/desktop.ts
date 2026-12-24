@@ -79,6 +79,19 @@ export function clearDesktopCoverCache(): void {
   inFlightCoverLoads.clear();
 }
 
+function buildKyaruMediaUrl(...segments: string[]): string {
+  // Tauri v2's convertFileSrc percent-encodes the entire path argument (turning "/" into "%2F"),
+  // which breaks multi-segment custom protocol routes like /epub/<uid>/<asset>.
+  // Derive the platform-specific protocol origin (kyaru-media://localhost on Linux/macOS,
+  // http://kyaru-media.localhost on Windows/Android) via an empty path and join segments cleanly.
+  const origin = convertFileSrc("", "kyaru-media").replace(/\/+$/, "");
+  const encoded = segments
+    .filter((s) => s.length > 0)
+    .map((s) => encodeURIComponent(s))
+    .join("/");
+  return encoded ? `${origin}/${encoded}` : origin;
+}
+
 export function createDesktopServices(): AppServices {
   return {
     getLibrarySnapshot(req?: LibrarySnapshotRequest): Promise<LibrarySnapshot> {
@@ -455,7 +468,7 @@ export function createDesktopServices(): AppServices {
       if (/^https?:\/\//i.test(trimmed)) {
         return trimmed;
       }
-      return convertFileSrc(`unit/${encodeURIComponent(unitUid)}`, "kyaru-media");
+      return buildKyaruMediaUrl("unit", unitUid);
     },
     async subscribeFileDrop(
       onDrop: DesktopFileDropHandler,
@@ -490,10 +503,7 @@ export function createDesktopServices(): AppServices {
       return invoke<LiveStatsSnapshot>("ingest_mining_event_cmd", { event });
     },
     openUnitEpub(unitUid: string): Promise<EpubBookManifest> {
-      const assetBase = convertFileSrc(
-        `epub/${encodeURIComponent(unitUid)}`,
-        "kyaru-media",
-      ).replace(/\/+$/, "");
+      const assetBase = buildKyaruMediaUrl("epub", unitUid);
       return invoke<EpubBookManifest>("open_unit_epub_cmd", {
         unitUid,
         assetBase,
@@ -503,10 +513,7 @@ export function createDesktopServices(): AppServices {
       unitUid: string,
       chapterIndex: number,
     ): Promise<EpubChapterContent> {
-      const assetBase = convertFileSrc(
-        `epub/${encodeURIComponent(unitUid)}`,
-        "kyaru-media",
-      ).replace(/\/+$/, "");
+      const assetBase = buildKyaruMediaUrl("epub", unitUid);
       return invoke<EpubChapterContent>("load_unit_epub_chapter_cmd", {
         unitUid,
         chapterIndex,
@@ -525,16 +532,8 @@ export function createDesktopServices(): AppServices {
       });
     },
     getUnitEpubResourceUrl(unitUid: string, epubPath: string): string {
-      const assetBase = convertFileSrc(
-        `epub/${encodeURIComponent(unitUid)}`,
-        "kyaru-media",
-      ).replace(/\/+$/, "");
-      const encodedPath = epubPath
-        .split("/")
-        .filter((s) => s.length > 0)
-        .map((s) => encodeURIComponent(s))
-        .join("/");
-      return `${assetBase}/${encodedPath}`;
+      const pathSegments = epubPath.split("/").filter((s) => s.length > 0);
+      return buildKyaruMediaUrl("epub", unitUid, ...pathSegments);
     },
     async inspectUploadedEpubFile(file: File): Promise<EpubImportPreview> {
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -572,21 +571,14 @@ export function createDesktopServices(): AppServices {
       });
     },
     openUnitManga(unitUid: string): Promise<MangaVolumeManifest> {
-      const pageBase = convertFileSrc(
-        `manga/${encodeURIComponent(unitUid)}`,
-        "kyaru-media",
-      ).replace(/\/+$/, "");
+      const pageBase = buildKyaruMediaUrl("manga", unitUid);
       return invoke<MangaVolumeManifest>("open_unit_manga_cmd", {
         unitUid,
         pageBase,
       });
     },
     getUnitMangaPageUrl(unitUid: string, pageIndex: number): string {
-      const pageBase = convertFileSrc(
-        `manga/${encodeURIComponent(unitUid)}`,
-        "kyaru-media",
-      ).replace(/\/+$/, "");
-      return `${pageBase}/${pageIndex}`;
+      return buildKyaruMediaUrl("manga", unitUid, String(pageIndex));
     },
     searchUnitManga(
       unitUid: string,
@@ -604,10 +596,7 @@ export function createDesktopServices(): AppServices {
       file: File,
     ): Promise<MangaVolumeManifest> {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const pageBase = convertFileSrc(
-        `manga/${encodeURIComponent(unitUid)}`,
-        "kyaru-media",
-      ).replace(/\/+$/, "");
+      const pageBase = buildKyaruMediaUrl("manga", unitUid);
       return invoke<MangaVolumeManifest>("attach_unit_uploaded_mokuro_cmd", bytes, {
         headers: {
           "x-unit-uid": unitUid,
@@ -620,10 +609,7 @@ export function createDesktopServices(): AppServices {
       unitUid: string,
       localPath: string,
     ): Promise<MangaVolumeManifest> {
-      const pageBase = convertFileSrc(
-        `manga/${encodeURIComponent(unitUid)}`,
-        "kyaru-media",
-      ).replace(/\/+$/, "");
+      const pageBase = buildKyaruMediaUrl("manga", unitUid);
       return invoke<MangaVolumeManifest>("attach_unit_local_mokuro_cmd", {
         unitUid,
         localPath,
@@ -631,10 +617,7 @@ export function createDesktopServices(): AppServices {
       });
     },
     detachUnitMokuro(unitUid: string): Promise<MangaVolumeManifest> {
-      const pageBase = convertFileSrc(
-        `manga/${encodeURIComponent(unitUid)}`,
-        "kyaru-media",
-      ).replace(/\/+$/, "");
+      const pageBase = buildKyaruMediaUrl("manga", unitUid);
       return invoke<MangaVolumeManifest>("detach_unit_mokuro_cmd", {
         unitUid,
         pageBase,

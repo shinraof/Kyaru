@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createAutoWebServices } from "../services";
 import { createMockServices } from "../services/mock";
 import type { AppServices } from "../services/types";
 import { WatchView } from "./WatchView";
@@ -80,5 +81,18 @@ describe("Watch torrent import", () => {
     expect(screen.queryByRole("button", { name: /^Downloads/ })).toBeNull();
     fireEvent.click(screen.getAllByRole("button", { name: /Import Video/i })[0]);
     expect(screen.queryByRole("button", { name: /^Torrent$/ })).toBeNull();
+  });
+
+  it("exposes torrent controls when createAutoWebServices falls back to mock mode", async () => {
+    const services = createAutoWebServices({
+      fetchImpl: vi.fn().mockRejectedValue(new Error("offline preview")) as unknown as typeof fetch,
+    });
+    render(<WatchView services={services} onOpenPlayer={vi.fn()} />);
+    await screen.findByRole("heading", { name: "Watch" });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^Downloads/ })).toBeTruthy();
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: /Import Video/i })[0]);
+    expect(await screen.findByRole("button", { name: /^Torrent$/ })).toBeTruthy();
   });
 });

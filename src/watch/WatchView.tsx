@@ -73,8 +73,10 @@ export function WatchView({
 
   const completedTorrentFilesRef = useRef<number | null>(null);
 
+  const torrentsSupported = services.torrentsSupported;
+
   useEffect(() => {
-    if (!services.torrentsSupported) return;
+    if (!torrentsSupported) return;
     let active = true;
     let unsubscribe: (() => void) | null = null;
     const countCompleted = (jobs: TorrentJobSnapshot[]) =>
@@ -109,7 +111,7 @@ export function WatchView({
       active = false;
       unsubscribe?.();
     };
-  }, [services, loadShelf]);
+  }, [services, loadShelf, torrentsSupported]);
 
   /** Per-unit download progress (0..1) for videos still downloading. */
   const unitDownloadProgress = useMemo(() => {

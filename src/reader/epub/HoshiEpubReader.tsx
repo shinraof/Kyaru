@@ -447,17 +447,67 @@ export function HoshiEpubReader({
     return () => window.removeEventListener("resize", updateSize);
   }, []);
 
-  // 4. Populate DOM container, extract gallery images & apply Hoshi Highlights
+  const measureLayoutRef = useRef<() => void>(() => {});
+
+  // 4. Populate DOM container, normalize SVG image wrappers, extract gallery images & apply Hoshi Highlights
   useLayoutEffect(() => {
     const el = contentRef.current;
     if (!el || !chapter) return;
     el.innerHTML = chapter.bodyHtml;
-    const imgs = Array.from(el.querySelectorAll("img"))
+
+    const XLINK_NS = "http://www.w3.org/1999/xlink";
+    const VECTOR_SHAPES =
+      "path, rect, circle, ellipse, line, polygon, polyline, text, use, foreignObject";
+    const readSvgHref = (imageEl: Element): string =>
+      (
+        imageEl.getAttribute("href") ??
+        imageEl.getAttribute("xlink:href") ??
+        imageEl.getAttributeNS?.(XLINK_NS, "href") ??
+        ""
+      ).trim();
+
+    // Japanese light novel EPUBs routinely wrap full-page covers/illustrations in
+    // <svg width="100%" height="100%" viewBox="..."><image xlink:href="..."/></svg>,
+    // which collapses to 0px inside vertical-rl / shrink-wrapped containers.
+    // Convert pure single-image SVG wrappers into native <img> elements.
+    for (const svg of Array.from(el.querySelectorAll("svg"))) {
+      const svgImages = Array.from(svg.querySelectorAll("image"));
+      if (svgImages.length === 1 && !svg.querySelector(VECTOR_SHAPES)) {
+        const href = readSvgHref(svgImages[0]);
+        if (href) {
+          const img = el.ownerDocument.createElement("img");
+          img.setAttribute("src", href);
+          img.alt =
+            svg.querySelector("title")?.textContent?.trim() ||
+            svg.getAttribute("aria-label")?.trim() ||
+            svgImages[0].getAttribute("alt")?.trim() ||
+            "Illustration";
+          img.className = "kyaru-epub-svg-image";
+          const svgId = svg.getAttribute("id");
+          if (svgId) img.id = svgId;
+          svg.replaceWith(img);
+        }
+      }
+    }
+
+    const domImgs = Array.from(el.querySelectorAll("img"));
+    const imgs: EpubGalleryImage[] = domImgs
       .map((img) => ({
         src: img.getAttribute("src") ?? img.src ?? "",
         alt: img.alt || "",
       }))
       .filter((item) => item.src.length > 0);
+    for (const svgImg of Array.from(el.querySelectorAll("svg image"))) {
+      const src = readSvgHref(svgImg);
+      if (src.length > 0) {
+        const svgParent = svgImg.closest("svg");
+        const alt =
+          svgParent?.querySelector("title")?.textContent?.trim() ||
+          svgImg.getAttribute("alt") ||
+          "";
+        imgs.push({ src, alt });
+      }
+    }
     setChapterImages(imgs);
 
     const highlights = epubProgress?.highlights ?? [];
@@ -468,7 +518,23 @@ export function HoshiEpubReader({
       chapter.charCount,
     );
     spansRef.current = indexContainerTextOffsets(el).spans;
-  }, [chapter, epubProgress?.highlights]);
+
+    const handleImgLayout = () => {
+      measureLayoutRef.current();
+    };
+    for (const img of domImgs) {
+      if (!img.complete) {
+        img.addEventListener("load", handleImgLayout, { once: true });
+        img.addEventListener("error", handleImgLayout, { once: true });
+      }
+    }
+    return () => {
+      for (const img of domImgs) {
+        img.removeEventListener("load", handleImgLayout);
+        img.removeEventListener("error", handleImgLayout);
+      }
+    };
+  }, [chapter, epubProgress?.highlights, prefs.flowMode]);
 
   // 5. Measure pagination and restore target page / scroll position after render
   const measureAndPositionLayout = useCallback(() => {
@@ -592,6 +658,7 @@ export function HoshiEpubReader({
       }
     }
   }, [chapter, innerH, innerW, prefs.flowMode, prefs.layoutMode]);
+  measureLayoutRef.current = measureAndPositionLayout;
 
   useLayoutEffect(() => {
     measureAndPositionLayout();
@@ -1225,7 +1292,7 @@ export function HoshiEpubReader({
         }
       }
 
-      // 2. Inline image opens fullscreen viewer
+      // 2. Inline image or SVG illustration opens fullscreen viewer
       const img = target.closest("img") as HTMLImageElement | null;
       if (img) {
         const src = img.getAttribute("src") ?? img.src;
@@ -1233,6 +1300,26 @@ export function HoshiEpubReader({
           e.stopPropagation();
           setImageZoom(1);
           setFullscreenImage({ src, alt: img.alt || "Illustration" });
+          return;
+        }
+      }
+      const svg = target.closest("svg");
+      if (svg) {
+        const svgImg = svg.querySelector("image");
+        const src = (
+          svgImg?.getAttribute("href") ??
+          svgImg?.getAttribute("xlink:href") ??
+          svgImg?.getAttributeNS?.("http://www.w3.org/1999/xlink", "href") ??
+          ""
+        ).trim();
+        if (src) {
+          e.stopPropagation();
+          setImageZoom(1);
+          const alt =
+            svg.querySelector("title")?.textContent?.trim() ||
+            svgImg?.getAttribute("alt") ||
+            "Illustration";
+          setFullscreenImage({ src, alt });
           return;
         }
       }
@@ -1496,11 +1583,19 @@ export function HoshiEpubReader({
       break-inside: ${chromePrefs.avoidPageBreak ? "avoid" : "auto"};
     }
     .kyaru-epub-content img, .kyaru-epub-content svg {
-      max-width: 100%;
+      max-width: ${Math.max(180, innerW - 16)}px;
       max-height: ${Math.max(180, innerH - 24)}px;
       object-fit: contain;
       break-inside: avoid;
       cursor: zoom-in;
+    }
+    .kyaru-epub-content img {
+      width: auto;
+      height: auto;
+    }
+    .kyaru-epub-content img.kyaru-epub-svg-image {
+      display: block;
+      margin: 0 auto;
     }
     .kyaru-epub-content ruby {
       ruby-align: center;

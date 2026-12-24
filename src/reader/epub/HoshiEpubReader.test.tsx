@@ -153,4 +153,72 @@ describe("HoshiEpubReader Android UI", () => {
     fireEvent.click(backFab);
     expect(onBack).toHaveBeenCalledTimes(1);
   });
+
+  it("normalizes Japanese EPUB <svg><image> wrappers into visible images, lists them in Go To Images, and opens fullscreen zoom on click", async () => {
+    const baseServices = createMockServices();
+    const svgImageUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const services = {
+      ...baseServices,
+      async loadUnitEpubChapter(unitUid: string, chapterIndex: number) {
+        const ch = await baseServices.loadUnitEpubChapter(unitUid, chapterIndex);
+        if (chapterIndex !== 0) return ch;
+        return {
+          ...ch,
+          bodyHtml: `<div class="main"><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100%" height="100%" viewBox="0 0 1200 1700"><title>SVG表紙イラスト</title><image width="1200" height="1700" href="${svgImageUrl}" xlink:href="${svgImageUrl}" /></svg></div>${ch.bodyHtml}`,
+        };
+      },
+    };
+
+    const progress: HoshiEpubProgress = {
+      bookmark: { chapterIndex: 0, progress: 0, characterCount: 0 },
+      highlights: [],
+      readerTheme: "kyaru-light",
+    };
+
+    const { container } = render(
+      <ThemeProvider services={services}>
+        <HoshiEpubReader
+          services={services}
+          workUid="work-bookworm"
+          workCategory="Reading"
+          workSubcategory="Light Novel"
+          unit={makeUnit()}
+          epubProgress={progress}
+          onUpdateEpubProgress={vi.fn()}
+          onFlushProgress={vi.fn()}
+          onLiveStats={vi.fn()}
+          onBack={vi.fn()}
+        />
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      const normalized = container.querySelector("img.kyaru-epub-svg-image");
+      expect(normalized).toBeTruthy();
+      expect(normalized?.getAttribute("src")).toBe(svgImageUrl);
+      expect(normalized?.getAttribute("alt")).toBe("SVG表紙イラスト");
+    });
+
+    // Clicking the normalized SVG illustration opens the fullscreen image overlay
+    const normalizedImg = container.querySelector(
+      "img.kyaru-epub-svg-image",
+    ) as HTMLImageElement;
+    fireEvent.click(normalizedImg);
+    expect(
+      screen.getByRole("button", { name: "Close fullscreen image" }),
+    ).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Close fullscreen image" }),
+    );
+
+    // Go To -> Gallery lists the SVG illustration alongside inline chapter <img> tags
+    fireEvent.click(screen.getByRole("button", { name: "Reader menu" }));
+    fireEvent.click(screen.getByRole("button", { name: "Go To" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Gallery" }));
+    await waitFor(() => {
+      expect(screen.getAllByAltText("SVG表紙イラスト").length).toBeGreaterThanOrEqual(
+        2,
+      );
+    });
+  });
 });
