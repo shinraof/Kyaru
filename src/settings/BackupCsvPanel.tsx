@@ -10,6 +10,8 @@ import {
   Upload,
 } from "lucide-react";
 import type {
+  ActivityCsvAnalysis,
+  ActivityCsvApplyResult,
   AppServices,
   FullBackupExportResponse,
   FullBackupRestoreResult,
@@ -112,10 +114,25 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
   >({});
   const [occStaleError, setOccStaleError] = useState(false);
   const [applyResult, setApplyResult] = useState<MediaCsvApplyResult | null>(null);
+  const [activityAnalysis, setActivityAnalysis] =
+    useState<ActivityCsvAnalysis | null>(null);
+  const [createMissingWorks, setCreateMissingWorks] = useState(true);
+  const [activityApplyResult, setActivityApplyResult] =
+    useState<ActivityCsvApplyResult | null>(null);
 
   const [error, setError] = useState<string | null>(null);
 
   const rowKey = (title: string, variant: string) => `${title}\0${variant}`;
+
+  const isActivityLogCsv = (text: string): boolean => {
+    const firstLine = text
+      .replace(/^\uFEFF/, "")
+      .split(/\r?\n/, 1)[0]
+      ?.toLowerCase();
+    if (!firstLine) return false;
+    const cols = firstLine.split(",").map((c) => c.trim().replace(/^"|"$/g, ""));
+    return cols.includes("date") && cols.includes("log name");
+  };
 
   const handleExportZip = async () => {
     setExportingZip(true);
@@ -180,25 +197,53 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
     setError(null);
     setOccStaleError(false);
     setApplyResult(null);
+    setActivityApplyResult(null);
     try {
-      const res = await services.analyzeMediaCsv(text);
       setCsvContent(text);
       setCsvFilename(filename);
-      setAnalysis(res);
-      const nextNew: Record<string, boolean> = {};
-      for (const r of res.newRows) {
-        nextNew[rowKey(r.title, r.variant)] = true;
+      if (isActivityLogCsv(text)) {
+        setAnalysis(null);
+        const res = await services.analyzeActivityCsv(text);
+        setActivityAnalysis(res);
+      } else {
+        setActivityAnalysis(null);
+        const res = await services.analyzeMediaCsv(text);
+        setAnalysis(res);
+        const nextNew: Record<string, boolean> = {};
+        for (const r of res.newRows) {
+          nextNew[rowKey(r.title, r.variant)] = true;
+        }
+        setCreateSelections(nextNew);
+        const nextConflicts: Record<string, MediaCsvAction> = {};
+        for (const c of res.conflicts) {
+          nextConflicts[rowKey(c.title, c.variant)] = "merge_non_empty";
+        }
+        setConflictActions(nextConflicts);
       }
-      setCreateSelections(nextNew);
-      const nextConflicts: Record<string, MediaCsvAction> = {};
-      for (const c of res.conflicts) {
-        nextConflicts[rowKey(c.title, c.variant)] = "merge_non_empty";
-      }
-      setConflictActions(nextConflicts);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setAnalyzingCsv(false);
+    }
+  };
+
+  const handleApplyActivityCsv = async () => {
+    if (!csvContent || !activityAnalysis) return;
+    setApplyingCsv(true);
+    setError(null);
+    try {
+      const res = await services.applyActivityCsv({
+        csvContent,
+        createMissingWorks,
+      });
+      setActivityApplyResult(res);
+      setActivityAnalysis(null);
+      setCsvContent(null);
+      onDataChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setApplyingCsv(false);
     }
   };
 
@@ -420,6 +465,84 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
             </button>
           </div>
         </div>
+
+        {activityApplyResult && (
+          <div className="flex items-center gap-2 rounded-xl bg-[var(--success)]/10 px-3 py-2 text-[11px] text-[var(--success)]">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              Imported activity logs: {activityApplyResult.importedCount} added,{" "}
+              {activityApplyResult.skippedDuplicates} duplicates skipped,{" "}
+              {activityApplyResult.createdWorksCount} missing works created
+              {activityApplyResult.skippedMissingWorks > 0
+                ? `, ${activityApplyResult.skippedMissingWorks} skipped (missing work)`
+                : ""}
+              .
+            </span>
+          </div>
+        )}
+
+        {activityAnalysis && (
+          <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  {csvFilename ?? "Activity Log Preview"}
+                </span>
+                <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                  Kechimochi Activity Log
+                </span>
+                <span className="rounded-full bg-[var(--success)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--success)]">
+                  {activityAnalysis.importableCount} to import
+                </span>
+                <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                  {activityAnalysis.duplicateCount} duplicates
+                </span>
+                {activityAnalysis.missingWorksCount > 0 && (
+                  <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-400">
+                    {activityAnalysis.missingWorksCount} missing works
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setActivityAnalysis(null);
+                  setCsvContent(null);
+                }}
+                className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+
+            {activityAnalysis.missingWorksCount > 0 && (
+              <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[var(--text-primary)]">
+                <input
+                  type="checkbox"
+                  checked={createMissingWorks}
+                  onChange={(e) => setCreateMissingWorks(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>
+                  Create missing works automatically ({activityAnalysis.missingWorks.slice(0, 3).join(", ")}
+                  {activityAnalysis.missingWorks.length > 3 ? ", ..." : ""})
+                </span>
+              </label>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={applyingCsv || activityAnalysis.importableCount === 0}
+                onClick={() => void handleApplyActivityCsv()}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
+              >
+                {applyingCsv && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                Import Activity Logs
+              </button>
+            </div>
+          </div>
+        )}
 
         {applyResult && (
           <div className="flex items-center gap-2 rounded-xl bg-[var(--success)]/10 px-3 py-2 text-[11px] text-[var(--success)]">

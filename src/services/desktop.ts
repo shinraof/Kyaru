@@ -335,6 +335,12 @@ export function createDesktopServices(): AppServices {
     applyMediaCsv(req) {
       return invoke("apply_media_csv_cmd", { req });
     },
+    analyzeActivityCsv(csvContent) {
+      return invoke("analyze_activity_csv_cmd", { csvContent });
+    },
+    applyActivityCsv(req) {
+      return invoke("apply_activity_csv_cmd", { req });
+    },
     getSyncStatus() {
       return invoke("get_sync_status_cmd");
     },

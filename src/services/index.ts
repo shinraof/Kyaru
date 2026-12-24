@@ -132,6 +132,10 @@ export function createAutoWebServices(options?: {
     analyzeMediaCsv: (csvContent) =>
       resolveBackend().then((s) => s.analyzeMediaCsv(csvContent)),
     applyMediaCsv: (req) => resolveBackend().then((s) => s.applyMediaCsv(req)),
+    analyzeActivityCsv: (csvContent) =>
+      resolveBackend().then((s) => s.analyzeActivityCsv(csvContent)),
+    applyActivityCsv: (req) =>
+      resolveBackend().then((s) => s.applyActivityCsv(req)),
     getSyncStatus: () => resolveBackend().then((s) => s.getSyncStatus()),
     updateSyncConfig: (config) =>
       resolveBackend().then((s) => s.updateSyncConfig(config)),

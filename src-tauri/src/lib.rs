@@ -827,6 +827,8 @@ pub fn run() {
             commands::export_media_csv_cmd,
             commands::analyze_media_csv_cmd,
             commands::apply_media_csv_cmd,
+            commands::analyze_activity_csv_cmd,
+            commands::apply_activity_csv_cmd,
             commands::get_sync_status_cmd,
             commands::update_sync_config_cmd,
             commands::test_sync_connection_cmd,

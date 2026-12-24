@@ -404,6 +404,18 @@ export function createWebServices(baseUrl = ""): AppServices {
         body: JSON.stringify(req),
       });
     },
+    analyzeActivityCsv(csvContent) {
+      return requestJson(api("/csv/activity/analyze"), {
+        method: "POST",
+        body: JSON.stringify({ csvContent }),
+      });
+    },
+    applyActivityCsv(req) {
+      return requestJson(api("/csv/activity/apply"), {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
     getSyncStatus() {
       return requestJson(api("/sync/status"));
     },

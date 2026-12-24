@@ -529,6 +529,8 @@ export interface AppServices {
   exportMediaCsv(): Promise<CsvExportResponse>;
   analyzeMediaCsv(csvContent: string): Promise<MediaCsvAnalysis>;
   applyMediaCsv(req: MediaCsvApplyRequest): Promise<MediaCsvApplyResult>;
+  analyzeActivityCsv(csvContent: string): Promise<ActivityCsvAnalysis>;
+  applyActivityCsv(req: ActivityCsvApplyRequest): Promise<ActivityCsvApplyResult>;
   getSyncStatus(): Promise<SyncStatus>;
   updateSyncConfig(config: SyncConfigUpdate): Promise<SyncStatus>;
   testSyncConnection(config?: SyncConfigUpdate | null): Promise<SyncConnectionTestResult>;
@@ -1723,6 +1725,42 @@ export interface MediaCsvApplyResult {
   overwrittenCount: number;
   mergedCount: number;
   keptCount: number;
+}
+
+export interface ActivityCsvRowPreview {
+  rowIndex: number;
+  date: string;
+  title: string;
+  variant: string;
+  category: MediaCategory;
+  durationMinutes: number;
+  characters: number;
+  language: string;
+  notes: string;
+  workExists: boolean;
+  isDuplicate: boolean;
+  hasGsmSyncMarker: boolean;
+}
+
+export interface ActivityCsvAnalysis {
+  totalRows: number;
+  importableCount: number;
+  duplicateCount: number;
+  missingWorksCount: number;
+  missingWorks: string[];
+  rows: ActivityCsvRowPreview[];
+}
+
+export interface ActivityCsvApplyRequest {
+  csvContent: string;
+  createMissingWorks: boolean;
+}
+
+export interface ActivityCsvApplyResult {
+  importedCount: number;
+  skippedDuplicates: number;
+  skippedMissingWorks: number;
+  createdWorksCount: number;
 }
 
 export type SyncTransportKind = "disabled" | "local_folder" | "google_drive";

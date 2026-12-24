@@ -3617,6 +3617,142 @@ export function createMockServices(): AppServices {
       };
     },
 
+    async analyzeActivityCsv(csvContent: string) {
+      const lines = csvContent
+        .replace(/^\uFEFF/, "")
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0);
+      if (lines.length === 0) {
+        throw new Error("Activity log CSV is empty");
+      }
+      const headers = lines[0].split(",").map((h) => h.trim().toLowerCase());
+      const dateIdx = headers.indexOf("date");
+      const nameIdx = headers.indexOf("log name");
+      if (dateIdx < 0 || nameIdx < 0) {
+        throw new Error(
+          "Activity log CSV must include 'Date' and 'Log Name' columns",
+        );
+      }
+      const durIdx = headers.indexOf("duration");
+      const charsIdx = headers.indexOf("characters");
+      const actIdx = headers.indexOf("activity type");
+      const defActIdx = headers.indexOf("default activity type");
+      const langIdx = headers.indexOf("language");
+      const notesIdx = headers.indexOf("notes");
+      const varIdx = headers.indexOf("media variant");
+      const rows = lines.slice(1).map((line, i) => {
+        const cols = line.split(",");
+        const title = (cols[nameIdx] ?? "").trim();
+        const variant = varIdx >= 0 ? (cols[varIdx] ?? "").trim() : "";
+        const notes = notesIdx >= 0 ? (cols[notesIdx] ?? "").trim() : "";
+        const rawCat = (
+          (actIdx >= 0 ? cols[actIdx] : "") ||
+          (defActIdx >= 0 ? cols[defActIdx] : "") ||
+          "Reading"
+        ).trim();
+        const category = (
+          ["Watching", "Listening", "Reading", "Playing"].includes(rawCat)
+            ? rawCat
+            : "Reading"
+        ) as MediaCategory;
+        const workExists = Boolean(findWorkByIdentity(works, title, variant));
+        return {
+          rowIndex: i + 1,
+          date: (cols[dateIdx] ?? "").trim(),
+          title,
+          variant,
+          category,
+          durationMinutes: Number((durIdx >= 0 ? cols[durIdx] : "0") || 0),
+          characters: Number((charsIdx >= 0 ? cols[charsIdx] : "0") || 0),
+          language: (langIdx >= 0 ? cols[langIdx] : "Japanese").trim() || "Japanese",
+          notes,
+          workExists,
+          isDuplicate: false,
+          hasGsmSyncMarker: notes.includes("[GSM sync:"),
+        };
+      });
+      const missingWorks = Array.from(
+        new Set(
+          rows
+            .filter((r) => !r.workExists)
+            .map((r) => (r.variant ? `${r.title} (${r.variant})` : r.title)),
+        ),
+      );
+      return {
+        totalRows: rows.length,
+        importableCount: rows.length,
+        duplicateCount: 0,
+        missingWorksCount: missingWorks.length,
+        missingWorks,
+        rows,
+      };
+    },
+
+    async applyActivityCsv(req) {
+      const analysis = await this.analyzeActivityCsv(req.csvContent);
+      let createdWorksCount = 0;
+      let importedCount = 0;
+      let skippedMissingWorks = 0;
+      for (const row of analysis.rows) {
+        let w = findWorkByIdentity(works, row.title, row.variant);
+        if (!w) {
+          if (!req.createMissingWorks) {
+            skippedMissingWorks += 1;
+            continue;
+          }
+          const created = await this.createWork({
+            title: row.title,
+            variant: row.variant,
+            category: row.category,
+            subcategory: "Unknown",
+            status: "Active",
+            trackingStatus: "Ongoing",
+            language: row.language,
+            description: "",
+            characterCountTarget: 0,
+            unitCountTarget: 0,
+            tagUids: [],
+            extraData: {},
+          });
+          w = created.work;
+          createdWorksCount += 1;
+        }
+        const secs = row.durationMinutes * 60;
+        sessions.push({
+          uid: nextUid("sess"),
+          workUid: w.uid,
+          workTitle: w.title,
+          workVariant: w.variant,
+          unitUid: null,
+          unitLabel: null,
+          source: "csv:kechimochi",
+          category: row.category,
+          workCategory: w.category,
+          subcategory: w.subcategory,
+          anchorDate: row.date,
+          datePrecision: "day",
+          activeReadingSeconds: secs,
+          lookupSeconds: 0,
+          mediaDurationSeconds:
+            row.category === "Watching" || row.category === "Listening" ? secs : 0,
+          charactersRead: row.characters,
+          pagesRead: 0,
+          lookupsCount: 0,
+          cardsMined: 0,
+          notes: row.notes,
+          isEventBacked: false,
+          updatedAt: Date.now(),
+        });
+        importedCount += 1;
+      }
+      return {
+        importedCount,
+        skippedDuplicates: 0,
+        skippedMissingWorks,
+        createdWorksCount,
+      };
+    },
+
     async analyzeMediaCsv(csvContent: string) {
       return analyzeMockCsvRows(csvContent, works, tags, workTags).analysis;
     },

@@ -131,16 +131,27 @@ struct ExistingWorkSnapshot {
     updated_at: i64,
 }
 
-fn parse_work_status_ci(raw: &str) -> Result<WorkStatus, DbError> {
+fn normalize_language_label(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(WorkStatus::Active);
+        return "Japanese".to_string();
     }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "active" => Ok(WorkStatus::Active),
-        "archived" => Ok(WorkStatus::Archived),
-        _ => Err(DbError::Validation(format!("Unknown work status '{trimmed}'"))),
+    if trimmed.len() > 1
+        && trimmed
+            .chars()
+            .all(|c| !c.is_ascii_alphabetic() || c.is_ascii_uppercase())
+    {
+        let mut chars = trimmed.chars();
+        if let Some(first) = chars.next() {
+            let mut out = String::with_capacity(trimmed.len());
+            out.push(first.to_ascii_uppercase());
+            for ch in chars {
+                out.push(ch.to_ascii_lowercase());
+            }
+            return out;
+        }
     }
+    trimmed.to_string()
 }
 
 fn parse_tracking_status_ci(raw: &str) -> Result<TrackingStatus, DbError> {
@@ -149,16 +160,60 @@ fn parse_tracking_status_ci(raw: &str) -> Result<TrackingStatus, DbError> {
         return Ok(TrackingStatus::Ongoing);
     }
     match trimmed.to_ascii_lowercase().as_str() {
-        "ongoing" => Ok(TrackingStatus::Ongoing),
+        "ongoing" | "active" | "in progress" | "in_progress" => Ok(TrackingStatus::Ongoing),
         "complete" | "completed" => Ok(TrackingStatus::Complete),
         "paused" => Ok(TrackingStatus::Paused),
         "dropped" => Ok(TrackingStatus::Dropped),
-        "not started" | "not_started" => Ok(TrackingStatus::NotStarted),
+        "not started" | "not_started" | "planned" => Ok(TrackingStatus::NotStarted),
         "untracked" => Ok(TrackingStatus::Untracked),
         _ => Err(DbError::Validation(format!(
             "Unknown tracking status '{trimmed}'"
         ))),
     }
+}
+
+/// Maps the CSV `status` (and optional `tracking_status`) column.
+/// Supports both Kyaru native values (`active`/`archived`) and Kechimochi/GSM
+/// tracking statuses (`Ongoing`, `Complete`, `Planned`, `Paused`, `Dropped`, etc.).
+fn parse_status_and_tracking(
+    raw_status: &str,
+    raw_tracking: &str,
+) -> Result<(WorkStatus, TrackingStatus), DbError> {
+    let trimmed = raw_status.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let explicit_tracking = !raw_tracking.trim().is_empty();
+
+    let (work_status, inferred_tracking) = if trimmed.is_empty() {
+        (WorkStatus::Active, None)
+    } else {
+        match lower.as_str() {
+            "active" => (WorkStatus::Active, None),
+            "archived" => (WorkStatus::Archived, None),
+            "ongoing" | "in progress" | "in_progress" => {
+                (WorkStatus::Active, Some(TrackingStatus::Ongoing))
+            }
+            "complete" | "completed" => (WorkStatus::Active, Some(TrackingStatus::Complete)),
+            "paused" => (WorkStatus::Active, Some(TrackingStatus::Paused)),
+            "dropped" => (WorkStatus::Active, Some(TrackingStatus::Dropped)),
+            "not started" | "not_started" | "planned" => {
+                (WorkStatus::Active, Some(TrackingStatus::NotStarted))
+            }
+            "untracked" => (WorkStatus::Active, Some(TrackingStatus::Untracked)),
+            _ => {
+                return Err(DbError::Validation(format!(
+                    "Unknown work status '{trimmed}'"
+                )));
+            }
+        }
+    };
+
+    let tracking_status = if explicit_tracking {
+        parse_tracking_status_ci(raw_tracking)?
+    } else {
+        inferred_tracking.unwrap_or(TrackingStatus::Ongoing)
+    };
+
+    Ok((work_status, tracking_status))
 }
 
 fn parse_tags_cell(raw: &str) -> Result<Vec<String>, DbError> {
@@ -204,16 +259,98 @@ fn split_canonical_tag(token: &str) -> (TagNamespace, &str) {
     }
 }
 
-fn parse_extra_data_cell(raw: &str) -> Result<BTreeMap<String, String>, DbError> {
+/// Parses `extra_data` JSON accepting both flat string maps (Kyaru native) and
+/// richer Kechimochi/GSM JSON objects containing numbers, booleans, and arrays
+/// (`genres` / `tags` arrays are extracted into relational tags).
+fn parse_extra_data_and_tags(raw: &str) -> Result<(BTreeMap<String, String>, Vec<String>), DbError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), Vec::new()));
     }
-    let raw_map: BTreeMap<String, String> = serde_json::from_str(trimmed)
+    let value: serde_json::Value = serde_json::from_str(trimmed)
         .map_err(|e| DbError::Validation(format!("Invalid extra_data JSON in CSV: {e}")))?;
+    let obj = value.as_object().ok_or_else(|| {
+        DbError::Validation("Invalid extra_data JSON in CSV: expected an object".into())
+    })?;
+
+    let mut raw_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut extracted_tags: Vec<String> = Vec::new();
+
+    for (k, v) in obj {
+        let key_lower = k.trim().to_ascii_lowercase();
+        if (key_lower == "genres" || key_lower == "tags") && v.is_array() {
+            let ns = if key_lower == "genres" { "genre" } else { "tag" };
+            if let Some(arr) = v.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        extracted_tags.push(format!("{ns}:{s}"));
+                    }
+                }
+            }
+            continue;
+        }
+        let str_val = match v {
+            serde_json::Value::Null => String::new(),
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            serde_json::Value::Array(arr) => {
+                let parts: Vec<String> = arr
+                    .iter()
+                    .filter_map(|item| match item {
+                        serde_json::Value::String(s) => {
+                            let t = s.trim();
+                            if t.is_empty() { None } else { Some(t.to_string()) }
+                        }
+                        serde_json::Value::Number(n) => Some(n.to_string()),
+                        serde_json::Value::Bool(b) => Some(b.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                parts.join(", ")
+            }
+            serde_json::Value::Object(_) => v.to_string(),
+        };
+        raw_map.insert(k.clone(), str_val);
+    }
+
     let serialized = normalize_and_serialize_extra_data(&raw_map)?;
-    serde_json::from_str(&serialized)
-        .map_err(|e| DbError::Validation(format!("Invalid normalized extra_data: {e}")))
+    let normalized = serde_json::from_str(&serialized)
+        .map_err(|e| DbError::Validation(format!("Invalid normalized extra_data: {e}")))?;
+    Ok((normalized, extracted_tags))
+}
+
+fn get_first_cell(
+    col_idx: &HashMap<String, usize>,
+    rec: &csv::StringRecord,
+    aliases: &[&str],
+) -> String {
+    for name in aliases {
+        if let Some(&i) = col_idx.get(*name) {
+            if let Some(val) = rec.get(i) {
+                return val.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn merge_canonical_tags(mut base: Vec<String>, extra: Vec<String>) -> Vec<String> {
+    let mut dedup: BTreeMap<(String, String), String> = BTreeMap::new();
+    for token in base.drain(..).chain(extra) {
+        let (ns, name) = split_canonical_tag(&token);
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = (ns.as_str().to_string(), trimmed.to_lowercase());
+        dedup
+            .entry(key)
+            .or_insert_with(|| format!("{}:{}", ns.as_str(), trimmed));
+    }
+    let mut tags: Vec<String> = dedup.into_values().collect();
+    tags.sort();
+    tags
 }
 
 fn parse_media_csv(csv_content: &str) -> Result<Vec<ParsedCsvRow>, DbError> {
@@ -232,19 +369,12 @@ fn parse_media_csv(csv_content: &str) -> Result<Vec<ParsedCsvRow>, DbError> {
     for (idx, h) in headers.iter().enumerate() {
         col_idx.insert(h.trim().to_ascii_lowercase(), idx);
     }
-    if !col_idx.contains_key("title") {
+    let title_aliases = ["title", "media name", "name"];
+    if !title_aliases.iter().any(|a| col_idx.contains_key(*a)) {
         return Err(DbError::Validation(
             "CSV is missing required 'title' column".into(),
         ));
     }
-
-    let get_cell = |rec: &csv::StringRecord, name: &str| -> String {
-        col_idx
-            .get(name)
-            .and_then(|&i| rec.get(i))
-            .unwrap_or("")
-            .to_string()
-    };
 
     let mut seen_identities: HashSet<(String, String)> = HashSet::new();
     let mut rows = Vec::new();
@@ -254,44 +384,54 @@ fn parse_media_csv(csv_content: &str) -> Result<Vec<ParsedCsvRow>, DbError> {
         let rec = rec_res
             .map_err(|e| DbError::Validation(format!("CSV parse error at row {row_index}: {e}")))?;
 
-        let title = get_cell(&rec, "title").trim().to_string();
+        let title = get_first_cell(&col_idx, &rec, &title_aliases)
+            .trim()
+            .to_string();
         if title.is_empty() {
             return Err(DbError::Validation(format!(
                 "Row {row_index}: work title cannot be empty"
             )));
         }
-        let variant = get_cell(&rec, "variant").trim().to_string();
+        let variant = get_first_cell(&col_idx, &rec, &["variant", "media variant"])
+            .trim()
+            .to_string();
         if !seen_identities.insert(identity_key(&title, &variant)) {
             return Err(DbError::Validation(format!(
                 "Duplicate work identity ('{title}', '{variant}') in CSV at row {row_index}"
             )));
         }
 
-        let subcategory_raw = get_cell(&rec, "subcategory").trim().to_string();
+        let subcategory_raw =
+            get_first_cell(&col_idx, &rec, &["subcategory", "content type", "content_type", "type"])
+                .trim()
+                .to_string();
         let subcategory = if subcategory_raw.is_empty() {
             "Unknown".to_string()
         } else {
             subcategory_raw
         };
 
-        let category_raw = get_cell(&rec, "category");
+        let category_raw = get_first_cell(
+            &col_idx,
+            &rec,
+            &["category", "default activity type", "default_activity_type", "activity type"],
+        );
         let category = if category_raw.trim().is_empty() {
             MediaCategory::infer_from_subcategory(&subcategory)
         } else {
             MediaCategory::from_db(&category_raw).map_err(DbError::Validation)?
         };
 
-        let status = parse_work_status_ci(&get_cell(&rec, "status"))?;
-        let tracking_status = parse_tracking_status_ci(&get_cell(&rec, "tracking_status"))?;
-        let language_raw = get_cell(&rec, "language").trim().to_string();
-        let language = if language_raw.is_empty() {
-            "Japanese".to_string()
-        } else {
-            language_raw
-        };
-        let description = get_cell(&rec, "description");
+        let raw_status = get_first_cell(&col_idx, &rec, &["status"]);
+        let raw_tracking =
+            get_first_cell(&col_idx, &rec, &["tracking_status", "tracking status"]);
+        let (status, tracking_status) = parse_status_and_tracking(&raw_status, &raw_tracking)?;
+        let language = normalize_language_label(&get_first_cell(&col_idx, &rec, &["language"]));
+        let description = get_first_cell(&col_idx, &rec, &["description"]);
 
-        let char_raw = get_cell(&rec, "character_count_target").trim().to_string();
+        let char_raw = get_first_cell(&col_idx, &rec, &["character_count_target"])
+            .trim()
+            .to_string();
         let character_count_target = if char_raw.is_empty() {
             0
         } else {
@@ -308,7 +448,9 @@ fn parse_media_csv(csv_content: &str) -> Result<Vec<ParsedCsvRow>, DbError> {
             v
         };
 
-        let unit_raw = get_cell(&rec, "unit_count_target").trim().to_string();
+        let unit_raw = get_first_cell(&col_idx, &rec, &["unit_count_target"])
+            .trim()
+            .to_string();
         let unit_count_target = if unit_raw.is_empty() {
             0
         } else {
@@ -325,8 +467,13 @@ fn parse_media_csv(csv_content: &str) -> Result<Vec<ParsedCsvRow>, DbError> {
             v
         };
 
-        let tags = parse_tags_cell(&get_cell(&rec, "tags"))?;
-        let extra_data = parse_extra_data_cell(&get_cell(&rec, "extra_data"))?;
+        let explicit_tags = parse_tags_cell(&get_first_cell(&col_idx, &rec, &["tags"]))?;
+        let (extra_data, json_tags) = parse_extra_data_and_tags(&get_first_cell(
+            &col_idx,
+            &rec,
+            &["extra_data", "extra data"],
+        ))?;
+        let tags = merge_canonical_tags(explicit_tags, json_tags);
 
         rows.push(ParsedCsvRow {
             row_index,
@@ -938,6 +1085,425 @@ pub fn apply_media_csv(
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityCsvRowPreview {
+    pub row_index: usize,
+    pub date: String,
+    pub title: String,
+    pub variant: String,
+    pub category: MediaCategory,
+    pub duration_minutes: f64,
+    pub characters: i64,
+    pub language: String,
+    pub notes: String,
+    pub work_exists: bool,
+    pub is_duplicate: bool,
+    pub has_gsm_sync_marker: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityCsvAnalysis {
+    pub total_rows: usize,
+    pub importable_count: usize,
+    pub duplicate_count: usize,
+    pub missing_works_count: usize,
+    pub missing_works: Vec<String>,
+    pub rows: Vec<ActivityCsvRowPreview>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityCsvApplyRequest {
+    pub csv_content: String,
+    #[serde(default = "default_true")]
+    pub create_missing_works: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityCsvApplyResult {
+    pub imported_count: usize,
+    pub skipped_duplicates: usize,
+    pub skipped_missing_works: usize,
+    pub created_works_count: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedActivityCsvRow {
+    row_index: usize,
+    date: String,
+    title: String,
+    variant: String,
+    category: MediaCategory,
+    duration_minutes: f64,
+    characters: i64,
+    language: String,
+    notes: String,
+    gsm_marker: String,
+}
+
+fn extract_gsm_sync_marker(notes: &str) -> String {
+    if let Some(start) = notes.find("[GSM sync:") {
+        let rest = &notes[start + "[GSM sync:".len()..];
+        if let Some(end) = rest.find(']') {
+            return rest[..end].trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn validate_iso_date(raw: &str, row_index: usize) -> Result<String, DbError> {
+    let trimmed = raw.trim();
+    chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| {
+        DbError::Validation(format!(
+            "Row {row_index}: invalid Date '{trimmed}' (expected YYYY-MM-DD)"
+        ))
+    })?;
+    Ok(trimmed.to_string())
+}
+
+fn parse_activity_csv(csv_content: &str) -> Result<Vec<ParsedActivityCsvRow>, DbError> {
+    let stripped = csv_content.strip_prefix('\u{feff}').unwrap_or(csv_content);
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .trim(csv::Trim::Headers)
+        .from_reader(stripped.as_bytes());
+
+    let headers = reader
+        .headers()
+        .map_err(|e| DbError::Validation(format!("Failed to parse CSV headers: {e}")))?
+        .clone();
+
+    let mut col_idx: HashMap<String, usize> = HashMap::new();
+    for (idx, h) in headers.iter().enumerate() {
+        col_idx.insert(h.trim().to_ascii_lowercase(), idx);
+    }
+    if !col_idx.contains_key("date") || !col_idx.contains_key("log name") {
+        return Err(DbError::Validation(
+            "Activity log CSV must include 'Date' and 'Log Name' columns".into(),
+        ));
+    }
+
+    let mut rows = Vec::new();
+    for (zero_idx, rec_res) in reader.records().enumerate() {
+        let row_index = zero_idx + 1;
+        let rec = rec_res
+            .map_err(|e| DbError::Validation(format!("CSV parse error at row {row_index}: {e}")))?;
+
+        let date = validate_iso_date(&get_first_cell(&col_idx, &rec, &["date"]), row_index)?;
+        let title = get_first_cell(&col_idx, &rec, &["log name", "title", "media name"])
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return Err(DbError::Validation(format!(
+                "Row {row_index}: Log Name cannot be empty"
+            )));
+        }
+        let variant = get_first_cell(&col_idx, &rec, &["media variant", "variant"])
+            .trim()
+            .to_string();
+
+        let activity_raw = get_first_cell(&col_idx, &rec, &["activity type"]);
+        let default_activity_raw = get_first_cell(&col_idx, &rec, &["default activity type"]);
+        let chosen_activity = if !activity_raw.trim().is_empty() {
+            activity_raw
+        } else {
+            default_activity_raw
+        };
+        let category = if chosen_activity.trim().is_empty() {
+            MediaCategory::Reading
+        } else {
+            MediaCategory::from_db(chosen_activity.trim()).map_err(DbError::Validation)?
+        };
+
+        let dur_raw = get_first_cell(&col_idx, &rec, &["duration"])
+            .trim()
+            .to_string();
+        let duration_minutes: f64 = if dur_raw.is_empty() {
+            0.0
+        } else {
+            let v: f64 = dur_raw.parse().map_err(|_| {
+                DbError::Validation(format!("Row {row_index}: invalid Duration '{dur_raw}'"))
+            })?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(DbError::Validation(format!(
+                    "Row {row_index}: Duration cannot be negative"
+                )));
+            }
+            v
+        };
+
+        let chars_raw = get_first_cell(&col_idx, &rec, &["characters"])
+            .trim()
+            .to_string();
+        let characters: i64 = if chars_raw.is_empty() {
+            0
+        } else {
+            let v: i64 = chars_raw.parse().map_err(|_| {
+                DbError::Validation(format!("Row {row_index}: invalid Characters '{chars_raw}'"))
+            })?;
+            if v < 0 {
+                return Err(DbError::Validation(format!(
+                    "Row {row_index}: Characters cannot be negative"
+                )));
+            }
+            v
+        };
+
+        let language = normalize_language_label(&get_first_cell(&col_idx, &rec, &["language"]));
+        let notes = get_first_cell(&col_idx, &rec, &["notes"]).trim().to_string();
+        let gsm_marker = extract_gsm_sync_marker(&notes);
+
+        rows.push(ParsedActivityCsvRow {
+            row_index,
+            date,
+            title,
+            variant,
+            category,
+            duration_minutes,
+            characters,
+            language,
+            notes,
+            gsm_marker,
+        });
+    }
+
+    Ok(rows)
+}
+
+fn activity_row_is_duplicate(
+    conn: &Connection,
+    work_id: Option<i64>,
+    row: &ParsedActivityCsvRow,
+) -> Result<bool, DbError> {
+    if !row.gsm_marker.is_empty() {
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM sessions
+                 WHERE source_external_id = ?1
+                   AND source IN ('http:kechimochi', 'csv:kechimochi')
+                 LIMIT 1",
+                params![row.gsm_marker],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.is_some() {
+            return Ok(true);
+        }
+    }
+
+    if let Some(wid) = work_id {
+        let secs = row.duration_minutes * 60.0;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM sessions
+                 WHERE work_id = ?1
+                   AND anchor_date = ?2
+                   AND ABS(active_reading_seconds - ?3) < 0.01
+                   AND characters_read = ?4
+                   AND category = ?5
+                   AND notes = ?6
+                 LIMIT 1",
+                params![
+                    wid,
+                    row.date,
+                    secs,
+                    row.characters,
+                    row.category.as_str(),
+                    row.notes,
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        return Ok(found.is_some());
+    }
+
+    Ok(false)
+}
+
+pub fn analyze_activity_csv(
+    conn: &Connection,
+    csv_content: &str,
+) -> Result<ActivityCsvAnalysis, DbError> {
+    let parsed_rows = parse_activity_csv(csv_content)?;
+    let existing_map = load_all_works_snapshot_map(conn)?;
+
+    let mut previews = Vec::with_capacity(parsed_rows.len());
+    let mut duplicate_count = 0usize;
+    let mut missing_set: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut seen_markers: HashSet<String> = HashSet::new();
+
+    for row in &parsed_rows {
+        let key = identity_key(&row.title, &row.variant);
+        let existing_id = existing_map.get(&key).map(|w| w.id);
+        let work_exists = existing_id.is_some();
+        if !work_exists {
+            let display = if row.variant.is_empty() {
+                row.title.clone()
+            } else {
+                format!("{} ({})", row.title, row.variant)
+            };
+            missing_set.entry(key).or_insert(display);
+        }
+
+        let in_file_dup = !row.gsm_marker.is_empty() && !seen_markers.insert(row.gsm_marker.clone());
+        let is_duplicate = in_file_dup || activity_row_is_duplicate(conn, existing_id, row)?;
+        if is_duplicate {
+            duplicate_count += 1;
+        }
+
+        previews.push(ActivityCsvRowPreview {
+            row_index: row.row_index,
+            date: row.date.clone(),
+            title: row.title.clone(),
+            variant: row.variant.clone(),
+            category: row.category,
+            duration_minutes: row.duration_minutes,
+            characters: row.characters,
+            language: row.language.clone(),
+            notes: row.notes.clone(),
+            work_exists,
+            is_duplicate,
+            has_gsm_sync_marker: !row.gsm_marker.is_empty(),
+        });
+    }
+
+    let missing_works: Vec<String> = missing_set.into_values().collect();
+    let total_rows = previews.len();
+    let importable_count = total_rows.saturating_sub(duplicate_count);
+
+    Ok(ActivityCsvAnalysis {
+        total_rows,
+        importable_count,
+        duplicate_count,
+        missing_works_count: missing_works.len(),
+        missing_works,
+        rows: previews,
+    })
+}
+
+pub fn apply_activity_csv(
+    conn: &mut Connection,
+    device_id: &str,
+    req: &ActivityCsvApplyRequest,
+) -> Result<ActivityCsvApplyResult, DbError> {
+    let parsed_rows = parse_activity_csv(&req.csv_content)?;
+    let tx = conn.transaction()?;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let mut work_lookup: HashMap<(String, String), (i64, String)> = HashMap::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, uid, title, variant FROM works")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, uid, title, variant) = r?;
+            work_lookup.insert(identity_key(&title, &variant), (id, uid));
+        }
+    }
+
+    let mut imported_count = 0usize;
+    let mut skipped_duplicates = 0usize;
+    let mut skipped_missing_works = 0usize;
+    let mut created_works_count = 0usize;
+    let mut affected_dates: HashSet<String> = HashSet::new();
+
+    for row in &parsed_rows {
+        let key = identity_key(&row.title, &row.variant);
+        let existing_id = work_lookup.get(&key).map(|(id, _)| *id);
+
+        if activity_row_is_duplicate(&tx, existing_id, row)? {
+            skipped_duplicates += 1;
+            continue;
+        }
+
+        let (work_id, work_uid) = match work_lookup.get(&key).cloned() {
+            Some(pair) => pair,
+            None => {
+                if !req.create_missing_works {
+                    skipped_missing_works += 1;
+                    continue;
+                }
+                let new_uid = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO works (
+                        uid, title, variant, category, subcategory, status, tracking_status,
+                        language, description, character_count_target, unit_count_target,
+                        extra_data, created_at, updated_at, updated_by_device_id
+                    ) VALUES (?1, ?2, ?3, ?4, 'Unknown', 'Active', 'Ongoing', ?5, '', 0, 0, '{}', ?6, ?6, ?7)",
+                    params![
+                        new_uid,
+                        row.title,
+                        row.variant,
+                        row.category.as_str(),
+                        row.language,
+                        now,
+                        device_id,
+                    ],
+                )?;
+                let wid = tx.last_insert_rowid();
+                work_lookup.insert(key, (wid, new_uid.clone()));
+                created_works_count += 1;
+                (wid, new_uid)
+            }
+        };
+
+        let secs = row.duration_minutes * 60.0;
+        let media_secs = match row.category {
+            MediaCategory::Watching | MediaCategory::Listening => secs,
+            MediaCategory::Reading | MediaCategory::Playing => 0.0,
+        };
+        let session_uid = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO sessions (
+                uid, work_id, work_uid, source, source_external_id, category,
+                anchor_date, date_precision, active_reading_seconds, lookup_seconds, raw_seconds,
+                media_duration_seconds, characters_read, notes, is_event_backed, updated_at, updated_by_device_id
+            ) VALUES (?1, ?2, ?3, 'csv:kechimochi', ?4, ?5, ?6, 'day', ?7, 0.0, ?7, ?8, ?9, ?10, 0, ?11, ?12)",
+            params![
+                session_uid,
+                work_id,
+                work_uid,
+                row.gsm_marker,
+                row.category.as_str(),
+                row.date,
+                secs,
+                media_secs,
+                row.characters,
+                row.notes,
+                now,
+                device_id,
+            ],
+        )?;
+        affected_dates.insert(row.date.clone());
+        imported_count += 1;
+    }
+
+    for date in &affected_dates {
+        crate::telemetry::rollups::invalidate_rollup_date(&tx, date)?;
+    }
+
+    tx.commit()?;
+    Ok(ActivityCsvApplyResult {
+        imported_count,
+        skipped_duplicates,
+        skipped_missing_works,
+        created_works_count,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1276,5 +1842,122 @@ Brand New Work,,Watching,Anime,Active,Ongoing,Japanese,Fresh anime,0,12,genre:Ac
         assert_eq!(snap.works.len(), 1);
         assert_eq!(snap.works[0].title, "Steins;Gate");
         assert_eq!(rollups_after, 0);
+    }
+
+    #[tokio::test]
+    async fn kechimochi_media_csv_parses_tracking_status_and_rich_extra_data() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+        let csv_data = concat!(
+            "Title,Category,Status,Language,Description,Content Type,Extra Data,Cover\n",
+            "\"ChuSinGura 46+1\",Playing,Complete,JAPANESE,\"Edo period samurai\",Visual Novel,",
+            "\"{\"\"vNDB_ID\"\": \"\"v12260\"\", \"\"deck_id\"\": 113284, \"\"genres\"\": [\"\"Drama\"\", \"\"Romance\"\"], \"\"tags\"\": [\"\"Samurai\"\", \"\"Isekai\"\"], \"\"links\"\": [\"\"https://vndb.org/v12260\"\"]}\",",
+            "/9j/4AAQSkZJRgABAQ==\n",
+            "\"Example Ongoing\",Reading,Ongoing,JAPANESE,\"Desc\",Light Novel,{},\n",
+        );
+
+        let c = csv_data.to_string();
+        let analysis = db
+            .read(move |conn| analyze_media_csv(conn, &c))
+            .await
+            .unwrap();
+        assert_eq!(analysis.total_rows, 2);
+        assert_eq!(analysis.new_rows.len(), 2);
+
+        let first = &analysis.new_rows[0];
+        assert_eq!(first.title, "ChuSinGura 46+1");
+        assert_eq!(first.incoming.category, MediaCategory::Playing);
+        assert_eq!(first.incoming.status, WorkStatus::Active);
+        assert_eq!(first.incoming.tracking_status, TrackingStatus::Complete);
+        assert_eq!(first.incoming.language, "Japanese");
+        assert_eq!(first.incoming.subcategory, "Visual Novel");
+        assert_eq!(first.incoming.extra_data.get("vNDB_ID").map(String::as_str), Some("v12260"));
+        assert_eq!(first.incoming.extra_data.get("deck_id").map(String::as_str), Some("113284"));
+        assert_eq!(
+            first.incoming.extra_data.get("links").map(String::as_str),
+            Some("https://vndb.org/v12260")
+        );
+        assert!(first.incoming.tags.contains(&"genre:Drama".to_string()));
+        assert!(first.incoming.tags.contains(&"tag:Samurai".to_string()));
+
+        let second = &analysis.new_rows[1];
+        assert_eq!(second.incoming.status, WorkStatus::Active);
+        assert_eq!(second.incoming.tracking_status, TrackingStatus::Ongoing);
+    }
+
+    #[tokio::test]
+    async fn kechimochi_activity_csv_roundtrip_and_dedup() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+        let csv_data = concat!(
+            "Date,Log Name,Default Activity Type,Duration,Language,Characters,Activity Type,Notes,Media Variant\n",
+            "2026-12-20,ソフィア・ヴァレンタイン,Watching,240,Japanese,0,Watching,,V-Tuber\n",
+            "2026-12-20,俺たちに翼はない ～Prelude～,Playing,26,JAPANESE,6381,Playing,[GSM sync:abc:123],\n",
+            "2026-12-12,俺たちに翼はない ～Prelude～,Playing,0,JAPANESE,81,Playing,[GSM sync:abc:456],\n",
+        );
+
+        let c1 = csv_data.to_string();
+        let analysis1 = db
+            .read(move |conn| analyze_activity_csv(conn, &c1))
+            .await
+            .unwrap();
+        assert_eq!(analysis1.total_rows, 3);
+        assert_eq!(analysis1.importable_count, 3);
+        assert_eq!(analysis1.duplicate_count, 0);
+        assert_eq!(analysis1.missing_works_count, 2);
+
+        let req = ActivityCsvApplyRequest {
+            csv_content: csv_data.to_string(),
+            create_missing_works: true,
+        };
+        let applied1 = db
+            .write(DbPriority::Normal, move |conn| {
+                apply_activity_csv(conn, "dev", &req)
+            })
+            .await
+            .unwrap();
+        assert_eq!(applied1.imported_count, 3);
+        assert_eq!(applied1.created_works_count, 2);
+        assert_eq!(applied1.skipped_duplicates, 0);
+
+        // Re-importing the exact same file skips all 3 rows as duplicates.
+        let c2 = csv_data.to_string();
+        let analysis2 = db
+            .read(move |conn| analyze_activity_csv(conn, &c2))
+            .await
+            .unwrap();
+        assert_eq!(analysis2.duplicate_count, 3);
+        assert_eq!(analysis2.importable_count, 0);
+
+        let req2 = ActivityCsvApplyRequest {
+            csv_content: csv_data.to_string(),
+            create_missing_works: true,
+        };
+        let applied2 = db
+            .write(DbPriority::Normal, move |conn| {
+                apply_activity_csv(conn, "dev", &req2)
+            })
+            .await
+            .unwrap();
+        assert_eq!(applied2.imported_count, 0);
+        assert_eq!(applied2.skipped_duplicates, 3);
+
+        // Verify GSM marker preserved and zero-duration row stored.
+        let (session_count, zero_dur_chars, marker_notes): (i64, i64, String) = db
+            .read(|conn| {
+                let cnt: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+                let (chars, notes): (i64, String) = conn.query_row(
+                    "SELECT characters_read, notes FROM sessions WHERE source_external_id = 'abc:456'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Ok((cnt, chars, notes))
+            })
+            .await
+            .unwrap();
+        assert_eq!(session_count, 3);
+        assert_eq!(zero_dur_chars, 81);
+        assert_eq!(marker_notes, "[GSM sync:abc:456]");
     }
 }

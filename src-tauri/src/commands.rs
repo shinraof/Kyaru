@@ -722,6 +722,35 @@ pub async fn apply_media_csv_cmd(
 }
 
 #[tauri::command]
+pub async fn analyze_activity_csv_cmd(
+    db: State<'_, DbHandle>,
+    csv_content: String,
+) -> Result<crate::csv_import::ActivityCsvAnalysis, String> {
+    db.read(move |conn| crate::csv_import::analyze_activity_csv(conn, &csv_content))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn apply_activity_csv_cmd(
+    db: State<'_, DbHandle>,
+    req: crate::csv_import::ActivityCsvApplyRequest,
+) -> Result<crate::csv_import::ActivityCsvApplyResult, String> {
+    let device_id = db.device_id().to_string();
+    let res = db
+        .write(DbPriority::High, move |conn| {
+            crate::csv_import::apply_activity_csv(conn, &device_id, &req)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let db_bg = db.inner().clone();
+    tokio::spawn(async move {
+        let _ = crate::telemetry::rollups::rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(res)
+}
+
+#[tauri::command]
 pub async fn get_sync_status_cmd(
     sync: State<'_, crate::sync::SyncController>,
 ) -> Result<crate::sync::SyncStatus, String> {

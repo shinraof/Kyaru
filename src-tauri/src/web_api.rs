@@ -373,6 +373,11 @@ pub fn build_router_with_services(
             .route("/api/v1/csv/media/export", get(export_media_csv_handler))
             .route("/api/v1/csv/media/analyze", post(analyze_media_csv_handler))
             .route("/api/v1/csv/media/apply", post(apply_media_csv_handler))
+            .route(
+                "/api/v1/csv/activity/analyze",
+                post(analyze_activity_csv_handler),
+            )
+            .route("/api/v1/csv/activity/apply", post(apply_activity_csv_handler))
             .route("/api/v1/sync/status", get(get_sync_status_handler))
             .route("/api/v1/sync/config", put(update_sync_config_handler))
             .route("/api/v1/sync/test", post(test_sync_connection_handler))
@@ -1553,6 +1558,35 @@ async fn apply_media_csv_handler(
         .db
         .write(DbPriority::High, move |conn| {
             crate::csv_import::apply_media_csv(conn, &device_id, &req)
+        })
+        .await?;
+    let db_bg = state.db.clone();
+    tokio::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(Json(res))
+}
+
+async fn analyze_activity_csv_handler(
+    State(state): State<AppState>,
+    Json(body): Json<AnalyzeCsvBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let res = state
+        .db
+        .read(move |conn| crate::csv_import::analyze_activity_csv(conn, &body.csv_content))
+        .await?;
+    Ok(Json(res))
+}
+
+async fn apply_activity_csv_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::csv_import::ActivityCsvApplyRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let res = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            crate::csv_import::apply_activity_csv(conn, &device_id, &req)
         })
         .await?;
     let db_bg = state.db.clone();
