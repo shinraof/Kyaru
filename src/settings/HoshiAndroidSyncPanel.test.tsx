@@ -38,10 +38,10 @@ describe("HoshiAndroidSyncPanel", () => {
       />,
     );
 
-    expect(await screen.findByText("Drive linked for Hoshi")).toBeTruthy();
+    expect(await screen.findByText("Drive connected")).toBeTruthy();
 
     // Preview & sync Google Drive
-    fireEvent.click(screen.getByRole("button", { name: /Preview Hoshi Sync/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Preview$/i }));
     await waitFor(() => {
       expect(previewSpy).toHaveBeenCalledWith(
         expect.objectContaining({ targetKind: "google_drive" }),
@@ -50,7 +50,7 @@ describe("HoshiAndroidSyncPanel", () => {
     expect(await screen.findByText(/Dry-run Preview/)).toBeTruthy();
     expect(screen.getByText(/Ascendance of a Bookworm Vol\. 1/i)).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /Sync Hoshi Progress/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Sync$/i }));
     await waitFor(() => {
       expect(runSpy).toHaveBeenCalledWith(
         expect.objectContaining({ targetKind: "google_drive" }),
@@ -58,22 +58,22 @@ describe("HoshiAndroidSyncPanel", () => {
       expect(onDataChanged).toHaveBeenCalledTimes(1);
     });
 
-    // Switch to Local / Syncthing Folder
+    // Switch to Folder
     fireEvent.click(
-      screen.getByRole("button", { name: /Local \/ Syncthing Folder/i }),
+      screen.getByRole("button", { name: /^Folder$/i }),
     );
     fireEvent.change(
       screen.getByPlaceholderText("/home/user/Sync/Hoshi Reader"),
       { target: { value: "/home/user/Sync/Hoshi Reader" } },
     );
-    fireEvent.click(screen.getByRole("button", { name: /Save Hoshi Adapter/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/i }));
     expect(
-      await screen.findByText(/Hoshi-Reader-Android adapter settings saved/i),
+      await screen.findByText(/Hoshi settings saved/i),
     ).toBeTruthy();
 
-    // Switch to Backup Archive (.hoshi / .zip)
+    // Switch to Backup (.hoshi / .zip)
     fireEvent.click(
-      screen.getByRole("button", { name: /Backup Archive \(\.hoshi \/ \.zip\)/i }),
+      screen.getByRole("button", { name: /Backup \(\.hoshi \/ \.zip\)/i }),
     );
     const fileInput = screen.getByLabelText("Choose Hoshi backup archive");
     const rawBytes = new TextEncoder().encode("PK\x05\x06");
@@ -87,7 +87,7 @@ describe("HoshiAndroidSyncPanel", () => {
     expect(await screen.findByText(/Ready:/i)).toBeTruthy();
 
     fireEvent.click(
-      screen.getByRole("button", { name: /Import Backup Progress/i }),
+      screen.getByRole("button", { name: /^Import$/i }),
     );
     await waitFor(() => {
       expect(importSpy).toHaveBeenCalledWith(
@@ -102,7 +102,7 @@ describe("HoshiAndroidSyncPanel", () => {
     URL.revokeObjectURL = vi.fn();
     try {
       fireEvent.click(
-        screen.getByRole("button", { name: /Export Kyaru EPUB Progress/i }),
+        screen.getByRole("button", { name: /Export \(\.zip\)/i }),
       );
       await waitFor(() => {
         expect(exportSpy).toHaveBeenCalledTimes(1);

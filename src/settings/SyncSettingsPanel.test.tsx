@@ -23,13 +23,13 @@ describe("SyncSettingsPanel Google Drive sync", () => {
     render(<SyncSettingsPanel services={services} />);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Google Drive" })).toBeTruthy();
+      expect(screen.getAllByRole("button", { name: "Google Drive" }).length).toBeGreaterThan(0);
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Google Drive" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Google Drive" })[0]);
     expect(screen.getByText("Not connected")).toBeTruthy();
     expect(
-      (screen.getByRole("button", { name: /Test Connection/i }) as HTMLButtonElement)
+      (screen.getByRole("button", { name: /^Test$/i }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
 
@@ -39,20 +39,20 @@ describe("SyncSettingsPanel Google Drive sync", () => {
     await waitFor(() => {
       expect(screen.getByText("demo@gmail.com")).toBeTruthy();
       expect(screen.getByText("Connected")).toBeTruthy();
-      expect(screen.getByText(/appDataFolder/i)).toBeTruthy();
+      expect(screen.getByText("Private")).toBeTruthy();
     });
 
     // Toggle cover sync off, save, and verify Sync Now succeeds
     const coversCheckbox = screen.getByLabelText(
-      /Sync cover images to Google Drive/i,
+      /Sync covers/i,
     ) as HTMLInputElement;
     expect(coversCheckbox.checked).toBe(true);
     fireEvent.click(coversCheckbox);
     expect(coversCheckbox.checked).toBe(false);
 
-    fireEvent.click(screen.getByRole("button", { name: /Save Sync Settings/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/i }));
     await waitFor(() => {
-      expect(screen.getByText("Sync configuration saved.")).toBeTruthy();
+      expect(screen.getByText("Sync settings saved.")).toBeTruthy();
     });
 
     const syncNow = screen.getByRole("button", { name: /Sync Now/i }) as HTMLButtonElement;
@@ -63,12 +63,12 @@ describe("SyncSettingsPanel Google Drive sync", () => {
       expect(screen.getByText(/Sync finished:/i)).toBeTruthy();
     });
 
-    // Sign out clears connection and disables Test Connection again
+    // Sign out clears connection and disables Test again
     fireEvent.click(screen.getByRole("button", { name: /Sign out/i }));
     await waitFor(() => {
       expect(screen.getByText("Not connected")).toBeTruthy();
       expect(
-        (screen.getByRole("button", { name: /Test Connection/i }) as HTMLButtonElement)
+        (screen.getByRole("button", { name: /^Test$/i }) as HTMLButtonElement)
           .disabled,
       ).toBe(true);
     });

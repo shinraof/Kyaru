@@ -60,9 +60,9 @@ const TARGET_OPTIONS: Array<{
   label: string;
   icon: typeof Cloud;
 }> = [
-  { id: "google_drive", label: "Google Drive (Hoshi)", icon: Cloud },
-  { id: "local_folder", label: "Local / Syncthing Folder", icon: FolderSync },
-  { id: "backup_archive", label: "Backup Archive (.hoshi / .zip)", icon: Archive },
+  { id: "google_drive", label: "Google Drive", icon: Cloud },
+  { id: "local_folder", label: "Folder", icon: FolderSync },
+  { id: "backup_archive", label: "Backup (.hoshi / .zip)", icon: Archive },
 ];
 
 export function HoshiAndroidSyncPanel({
@@ -122,7 +122,7 @@ export function HoshiAndroidSyncPanel({
       });
       setCfg(saved);
       setFolderDraft(saved.localFolderPath);
-      setNotice("Hoshi-Reader-Android adapter settings saved.");
+      setNotice("Hoshi settings saved.");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -239,7 +239,7 @@ export function HoshiAndroidSyncPanel({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
           <BookOpen className="h-4 w-4 text-[var(--accent)]" />
-          Hoshi-Reader-Android EPUB Progress
+          Hoshi Reader (Android)
         </div>
         {cfg.lastSyncAtMs && (
           <span className="text-[10px] text-[var(--text-secondary)]">
@@ -249,10 +249,7 @@ export function HoshiAndroidSyncPanel({
       </div>
 
       <p className="text-[11px] text-[var(--text-secondary)]">
-        Bridge Kyaru bookmarks, 5-color highlights, Sasayaki playback, and reading sessions with{" "}
-        <code className="font-mono">Hoshi-Reader-Android</code> via Google Drive (
-        <code className="font-mono">Hoshi Reader/state/</code>), a local Syncthing folder, or{" "}
-        <code className="font-mono">.hoshi</code>/<code className="font-mono">.zip</code> backups.
+        Sync reading progress with Hoshi Reader on Android.
       </p>
 
       {/* Target selector */}
@@ -292,7 +289,7 @@ export function HoshiAndroidSyncPanel({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label className="block">
           <span className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-            Sync Direction
+            Direction
           </span>
           <select
             value={cfg.direction}
@@ -301,9 +298,9 @@ export function HoshiAndroidSyncPanel({
             }
             className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--text-primary)]"
           >
-            <option value="bidirectional">Bidirectional (CRDT merge)</option>
-            <option value="pull_from_hoshi">Pull from Android</option>
-            <option value="push_to_hoshi">Push to Android</option>
+            <option value="bidirectional">Two-way</option>
+            <option value="pull_from_hoshi">Pull</option>
+            <option value="push_to_hoshi">Push</option>
           </select>
         </label>
 
@@ -317,7 +314,7 @@ export function HoshiAndroidSyncPanel({
               }
               className="accent-[var(--accent)]"
             />
-            Import Android reading sessions into Kyaru stats
+            Import sessions
           </label>
           <label className="flex cursor-pointer items-center gap-2 text-[var(--text-primary)]">
             <input
@@ -328,7 +325,7 @@ export function HoshiAndroidSyncPanel({
               }
               className="accent-[var(--accent)]"
             />
-            Export Kyaru EPUB sessions to Hoshi
+            Export sessions
           </label>
         </div>
       </div>
@@ -345,8 +342,8 @@ export function HoshiAndroidSyncPanel({
               }`}
             >
               {googleDriveStatus.connected
-                ? "Drive linked for Hoshi"
-                : "Google Drive not signed in"}
+                ? "Drive connected"
+                : "Not signed in"}
             </span>
             <div className="flex flex-wrap gap-2">
               <button
@@ -356,7 +353,7 @@ export function HoshiAndroidSyncPanel({
                 className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
               >
                 {busy === "preview" && <Loader2 className="h-3 w-3 animate-spin" />}
-                Preview Hoshi Sync
+                Preview
               </button>
               <button
                 type="button"
@@ -369,7 +366,7 @@ export function HoshiAndroidSyncPanel({
                 ) : (
                   <RefreshCw className="h-3 w-3" />
                 )}
-                Sync Hoshi Progress
+                Sync
               </button>
             </div>
           </div>
@@ -377,10 +374,7 @@ export function HoshiAndroidSyncPanel({
             <div className="flex items-start gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
-                Your current Google Drive session does not yet include the{" "}
-                <code className="font-mono">drive.file</code> scope required for{" "}
-                <code className="font-mono">Hoshi Reader/state/</code>. Sign out and sign in
-                with Google above to re-authorize.
+                Sign out and sign back in above to grant Hoshi folder access.
               </span>
             </div>
           )}
@@ -391,7 +385,7 @@ export function HoshiAndroidSyncPanel({
         <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] p-3">
           <label className="block">
             <span className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-              Hoshi Reader / Syncthing Folder Path
+              Folder path
             </span>
             <input
               type="text"
@@ -409,7 +403,7 @@ export function HoshiAndroidSyncPanel({
               className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
             >
               {saving && <Loader2 className="h-3 w-3 animate-spin" />}
-              Save Hoshi Adapter
+              Save
             </button>
             <button
               type="button"
@@ -418,7 +412,7 @@ export function HoshiAndroidSyncPanel({
               className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
             >
               {busy === "preview" && <Loader2 className="h-3 w-3 animate-spin" />}
-              Preview Hoshi Sync
+              Preview
             </button>
             <button
               type="button"
@@ -431,7 +425,7 @@ export function HoshiAndroidSyncPanel({
               ) : (
                 <RefreshCw className="h-3 w-3" />
               )}
-              Sync Hoshi Progress
+              Sync
             </button>
           </div>
         </div>
@@ -459,7 +453,7 @@ export function HoshiAndroidSyncPanel({
               className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
             >
               <Upload className="h-3.5 w-3.5" />
-              Select .hoshi / .zip Backup
+              Choose file
             </button>
             <button
               type="button"
@@ -468,7 +462,7 @@ export function HoshiAndroidSyncPanel({
               className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
             >
               {busy === "preview" && <Loader2 className="h-3 w-3 animate-spin" />}
-              Preview Backup
+              Preview
             </button>
             <button
               type="button"
@@ -477,7 +471,7 @@ export function HoshiAndroidSyncPanel({
               className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--m3-on-primary)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
             >
               {busy === "import" && <Loader2 className="h-3 w-3 animate-spin" />}
-              Import Backup Progress
+              Import
             </button>
             <button
               type="button"
@@ -490,7 +484,7 @@ export function HoshiAndroidSyncPanel({
               ) : (
                 <Download className="h-3.5 w-3.5" />
               )}
-              Export Kyaru EPUB Progress (.zip)
+              Export (.zip)
             </button>
           </div>
           {stagedArchive && (

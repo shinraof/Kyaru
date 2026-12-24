@@ -78,7 +78,7 @@ export function TorrentSettingsPanel({ services }: TorrentSettingsPanelProps) {
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <label className="block space-y-1">
           <span className="font-medium text-[var(--m3-on-surface-variant)]">
-            Download limit (KiB/s, 0 = unlimited)
+            Speed limit (KB/s)
           </span>
           <input
             type="number"
@@ -90,7 +90,7 @@ export function TorrentSettingsPanel({ services }: TorrentSettingsPanelProps) {
         </label>
         <label className="block space-y-1">
           <span className="font-medium text-[var(--m3-on-surface-variant)]">
-            Max peers (0 = default)
+            Max peers
           </span>
           <input
             type="number"
@@ -102,7 +102,7 @@ export function TorrentSettingsPanel({ services }: TorrentSettingsPanelProps) {
         </label>
         <label className="block space-y-1">
           <span className="font-medium text-[var(--m3-on-surface-variant)]">
-            Listen port (0 = random)
+            Port
           </span>
           <input
             type="number"
@@ -126,7 +126,7 @@ export function TorrentSettingsPanel({ services }: TorrentSettingsPanelProps) {
       </label>
 
       <p className="text-[11px] text-[var(--m3-on-surface-variant)]">
-        Seeding is off. Downloads stay on this device and are not synced.
+        Seeding off. Local only.
       </p>
 
       {error && <div className="text-rose-300">{error}</div>}

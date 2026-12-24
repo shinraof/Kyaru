@@ -306,14 +306,9 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
       {/* Atomic Full ZIP Backup & Restore */}
       <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-              <Archive className="h-4 w-4 text-[var(--m3-primary)]" />
-              Full Backup &amp; Restore (.zip)
-            </div>
-            <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-              Exports your complete library, immersion history, and cover art into a single archive you can restore later.
-            </p>
+          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+            <Archive className="h-4 w-4 text-[var(--m3-primary)]" />
+            Backup (.zip)
           </div>
           <div className="flex flex-wrap gap-2">
             <button
@@ -327,7 +322,7 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
               ) : (
                 <Download className="h-3.5 w-3.5" />
               )}
-              Export Full Backup (.zip)
+              Export
             </button>
 
             <input
@@ -348,7 +343,7 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
               className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
             >
               <Upload className="h-3.5 w-3.5" />
-              Import ZIP Backup...
+              Restore
             </button>
           </div>
         </div>
@@ -369,11 +364,11 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
           <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3">
             <div className="flex items-center gap-2 font-semibold text-amber-300">
               <AlertTriangle className="h-4 w-4 shrink-0" />
-              Confirm Full Restore from &ldquo;{stagedBackup.filename}&rdquo; (
-              {(stagedBackup.sizeBytes / 1024).toFixed(1)} KiB)
+              Restore &ldquo;{stagedBackup.filename}&rdquo; (
+              {(stagedBackup.sizeBytes / 1024).toFixed(1)} KiB)?
             </div>
             <p className="text-[11px] text-[var(--text-secondary)]">
-              Kyaru will automatically save a safety backup of your current data before restoring this archive.
+              A safety backup is saved first.
             </p>
             <div className="flex gap-2">
               <button
@@ -383,7 +378,7 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
                 className="inline-flex items-center gap-1 rounded-full bg-amber-500 px-3.5 py-1 text-xs font-semibold text-black disabled:opacity-50 cursor-pointer"
               >
                 {restoringZip && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                Confirm Restore
+                Restore
               </button>
               <button
                 type="button"
@@ -413,14 +408,9 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
       {/* Media CSV Import / Export */}
       <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-              <FileSpreadsheet className="h-4 w-4 text-[var(--accent)]" />
-              Media CSV Import / Export
-            </div>
-            <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-              Export your library to a spreadsheet or import a CSV and review any matching titles before applying changes.
-            </p>
+          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+            <FileSpreadsheet className="h-4 w-4 text-[var(--accent)]" />
+            CSV
           </div>
           <div className="flex flex-wrap gap-2">
             <button
@@ -434,7 +424,7 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
               ) : (
                 <Download className="h-3.5 w-3.5" />
               )}
-              Export Media CSV
+              Export
             </button>
 
             <input
@@ -461,7 +451,7 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
               ) : (
                 <Upload className="h-3.5 w-3.5" />
               )}
-              Analyze CSV Import...
+              Import
             </button>
           </div>
         </div>
@@ -694,9 +684,9 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
                             }
                             className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
                           >
-                            <option value="keep_existing">Keep Existing</option>
-                            <option value="merge_non_empty">Merge Non-Empty</option>
-                            <option value="overwrite">Overwrite (preserves gsm_sync)</option>
+                            <option value="keep_existing">Keep existing</option>
+                            <option value="merge_non_empty">Merge non-empty</option>
+                            <option value="overwrite">Replace existing</option>
                           </select>
                         </div>
 
@@ -729,7 +719,7 @@ export function BackupCsvPanel({ services, onDataChanged }: BackupCsvPanelProps)
                 className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
               >
                 {applyingCsv && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                Apply Selected CSV Changes
+                Apply
               </button>
             </div>
           </div>

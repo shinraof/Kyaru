@@ -5,7 +5,6 @@ import {
   Cloud,
   CloudOff,
   ExternalLink,
-  FolderSync,
   GitMerge,
   KeyRound,
   Loader2,
@@ -274,7 +273,7 @@ export function SyncSettingsPanel({
       const nextStatus = await services.updateSyncConfig(draft);
       const nextConflicts = await services.getSyncConflicts();
       applyLoadedState(nextStatus, nextConflicts, true);
-      setNotice("Sync configuration saved.");
+      setNotice("Sync settings saved.");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -400,15 +399,15 @@ export function SyncSettingsPanel({
     applyLoadedState(res.status, res.conflicts, false);
     if (res.conflicts.length > 0) {
       setNotice(
-        `Sync paused: ${res.conflicts.length} conflict${res.conflicts.length === 1 ? "" : "s"} require review before updating SQLite.`,
+        `Sync paused: ${res.conflicts.length} conflict${res.conflicts.length === 1 ? "" : "s"} to resolve.`,
       );
     } else {
       const parts: string[] = [];
-      if (res.pulledChunks > 0) parts.push(`${res.pulledChunks} chunk(s) pulled`);
-      if (res.pushedGeneration !== null) parts.push(`pushed gen #${res.pushedGeneration}`);
-      if (res.pushedChunks > 0) parts.push(`${res.pushedChunks} chunk(s) uploaded`);
+      if (res.pulledChunks > 0) parts.push(`${res.pulledChunks} pulled`);
+      if (res.pushedGeneration !== null) parts.push(`pushed #${res.pushedGeneration}`);
+      if (res.pushedChunks > 0) parts.push(`${res.pushedChunks} uploaded`);
       setNotice(
-        parts.length > 0 ? `${verb}: ${parts.join(", ")}.` : `${verb}: already converged.`,
+        parts.length > 0 ? `${verb}: ${parts.join(", ")}.` : `${verb}: up to date.`,
       );
       onDataChanged?.();
     }
@@ -522,7 +521,7 @@ export function SyncSettingsPanel({
                 <CloudOff className="h-4 w-4 text-[var(--text-secondary)]" />
               )}
               <span className="text-sm font-semibold text-[var(--text-primary)]">
-                3-Way Multi-Device Sync
+                Sync
               </span>
               <span
                 className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badge.classes}`}
@@ -531,12 +530,6 @@ export function SyncSettingsPanel({
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]">
-              <span>
-                Remote generation:{" "}
-                <strong className="font-mono text-[var(--text-primary)]">
-                  {status.remoteGeneration !== null ? `#${status.remoteGeneration}` : "none"}
-                </strong>
-              </span>
               <span>
                 Last synced:{" "}
                 <strong className="text-[var(--text-primary)]">
@@ -547,7 +540,7 @@ export function SyncSettingsPanel({
               </span>
               {status.pendingConflictsCount > 0 && (
                 <span className="font-medium text-amber-400">
-                  {status.pendingConflictsCount} pending conflict(s)
+                  {status.pendingConflictsCount} conflict(s)
                 </span>
               )}
             </div>
@@ -565,7 +558,7 @@ export function SyncSettingsPanel({
               ) : (
                 <Wifi className="h-3.5 w-3.5" />
               )}
-              Test Connection
+              Test
             </button>
             <button
               type="button"
@@ -585,7 +578,7 @@ export function SyncSettingsPanel({
 
         {hasUnsavedConfig && (
           <p className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
-            Save configuration changes below before running Sync Now.
+            Save changes before syncing.
           </p>
         )}
 
@@ -610,11 +603,10 @@ export function SyncSettingsPanel({
         <div className="space-y-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4">
           <div className="flex items-center gap-2 text-sm font-semibold text-amber-300">
             <AlertTriangle className="h-4 w-4 shrink-0" />
-            Resolve {conflicts.length} Sync Conflict{conflicts.length === 1 ? "" : "s"}
+            {conflicts.length} Sync Conflict{conflicts.length === 1 ? "" : "s"}
           </div>
           <p className="text-[11px] text-[var(--text-secondary)]">
-            Kyaru paused before updating SQLite. Resolve each item below; any live edits made
-            locally in the meantime will rebase cleanly afterward.
+            Choose which version to keep.
           </p>
 
           <div className="space-y-2.5">
@@ -703,7 +695,7 @@ export function SyncSettingsPanel({
                         while modified on the other device ({c.entityKind}).
                       </p>
                       <div className="flex flex-wrap gap-2">
-                        <button
+                          <button
                           type="button"
                           disabled={busy}
                           onClick={() =>
@@ -711,7 +703,7 @@ export function SyncSettingsPanel({
                           }
                           className="rounded-full border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-3 py-1 text-[11px] font-medium text-[var(--danger)] disabled:opacity-50 cursor-pointer"
                         >
-                          Respect Delete
+                          Delete
                         </button>
                         <button
                           type="button"
@@ -721,7 +713,7 @@ export function SyncSettingsPanel({
                           }
                           className="rounded-full bg-[var(--m3-primary)] px-3 py-1 text-[11px] font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
                         >
-                          Restore Item
+                          Keep
                         </button>
                       </div>
                     </>
@@ -750,7 +742,7 @@ export function SyncSettingsPanel({
                           className="inline-flex items-center gap-1 rounded-full bg-[var(--m3-primary)] px-3 py-1 text-[11px] font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
                         >
                           <GitMerge className="h-3 w-3" />
-                          Merge Histories (Keep Local ID)
+                          Merge (local)
                         </button>
                         <button
                           type="button"
@@ -764,7 +756,7 @@ export function SyncSettingsPanel({
                           className="inline-flex items-center gap-1 rounded-full bg-[var(--surface-2)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
                         >
                           <GitMerge className="h-3 w-3" />
-                          Merge Histories (Keep Remote ID)
+                          Merge (remote)
                         </button>
                       </div>
 
@@ -823,7 +815,7 @@ export function SyncSettingsPanel({
       {/* Transport Settings Form */}
       <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="font-semibold text-[var(--text-primary)]">Sync Transport</span>
+          <span className="font-semibold text-[var(--text-primary)]">Provider</span>
           <label className="flex cursor-pointer items-center gap-2 text-[var(--text-primary)]">
             <input
               type="checkbox"
@@ -831,16 +823,16 @@ export function SyncSettingsPanel({
               onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
               className="accent-[var(--accent)]"
             />
-            Enable multi-device sync
+            Enable sync
           </label>
         </div>
 
         <div className="grid grid-cols-3 gap-2">
           {(
             [
-              { id: "disabled", label: "Disabled" },
+              { id: "disabled", label: "Off" },
               { id: "google_drive", label: "Google Drive" },
-              { id: "local_folder", label: "Syncthing / Folder" },
+              { id: "local_folder", label: "Folder" },
             ] as Array<{ id: SyncTransportKind; label: string }>
           ).map((opt) => {
             const active = draft.transportKind === opt.id;
@@ -870,7 +862,7 @@ export function SyncSettingsPanel({
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-              Sync Profile ID
+              Profile
             </span>
             <input
               type="text"
@@ -883,7 +875,7 @@ export function SyncSettingsPanel({
 
           <label className="block">
             <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-              Auto-Sync Interval (minutes, 0 = manual)
+              Interval (min)
             </span>
             <input
               type="number"
@@ -917,12 +909,9 @@ export function SyncSettingsPanel({
                         Connected
                       </span>
                       <span className="rounded-full bg-[var(--surface-1)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                        appDataFolder · Private
+                        Private
                       </span>
                     </div>
-                    <p className="text-[11px] text-[var(--text-secondary)]">
-                      Only Kyaru&apos;s isolated app data folder is accessed.
-                    </p>
                   </div>
                   <button
                     type="button"
@@ -948,7 +937,7 @@ export function SyncSettingsPanel({
                     }
                     className="accent-[var(--accent)]"
                   />
-                  Sync cover images to Google Drive
+                  Sync covers
                 </label>
               </div>
             ) : (
@@ -966,17 +955,13 @@ export function SyncSettingsPanel({
                 </div>
 
                 <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                  Sign in with Google to sync your library, reading history, bookmarks, and covers
-                  privately in Kyaru&apos;s hidden Google Drive{" "}
-                  <code className="font-mono">appDataFolder</code>. Kyaru only accesses its own app
-                  data and cannot see your other Drive files.
+                  Privately synced in Kyaru&apos;s own Drive folder.
                 </p>
 
                 {!status.googleDrive.oauthConfigured && (
                   <p className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
-                    No Google OAuth client is configured yet. Enter a custom Desktop OAuth Client ID
-                    below or set <code className="font-mono">KYARU_GOOGLE_CLIENT_ID</code> /{" "}
-                    <code className="font-mono">HOSHI_GOOGLE_CLIENT_ID</code>.
+                    Add a Google OAuth Client ID below or set{" "}
+                    <code className="font-mono">KYARU_GOOGLE_CLIENT_ID</code>.
                   </p>
                 )}
 
@@ -1041,7 +1026,7 @@ export function SyncSettingsPanel({
                     }
                     className="accent-[var(--accent)]"
                   />
-                  Sync cover images to Google Drive
+                  Sync covers
                 </label>
               </div>
             )}
@@ -1053,7 +1038,7 @@ export function SyncSettingsPanel({
               <summary className="flex cursor-pointer items-center justify-between gap-2 font-medium text-[var(--text-primary)]">
                 <span className="inline-flex items-center gap-1.5">
                   <KeyRound className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                  Custom Google OAuth Client (Optional)
+                  Custom OAuth Client
                 </span>
                 <span className="rounded-full bg-[var(--surface-1)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
                   {credentialSourceLabel(status.googleDrive.credentialSource)}
@@ -1129,7 +1114,7 @@ export function SyncSettingsPanel({
           <div className="space-y-1.5">
             <label className="block">
               <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                Sync Folder Path (Syncthing, NAS mount, or rclone)
+                Folder path
               </span>
               <input
                 type="text"
@@ -1139,11 +1124,6 @@ export function SyncSettingsPanel({
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
               />
             </label>
-            <p className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-              <FolderSync className="h-3.5 w-3.5 shrink-0" />
-              Uses atomic temp-file writes with fsync + rename for Syncthing &amp; Nextcloud folder
-              safety.
-            </p>
           </div>
         )}
 
@@ -1155,7 +1135,7 @@ export function SyncSettingsPanel({
             className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
           >
             {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            Save Sync Settings
+            Save
           </button>
         </div>
       </div>
@@ -1167,32 +1147,26 @@ export function SyncSettingsPanel({
         onDataChanged={onDataChanged}
       />
 
-      {/* Advanced Recovery Controls */}
+      {/* Overwrite Controls */}
       <details className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
         <summary className="flex cursor-pointer items-center gap-2 font-semibold text-[var(--text-primary)]">
           <ShieldAlert className="h-4 w-4 text-amber-400" />
-          Advanced Recovery &amp; Overwrite Controls
+          Overwrite
         </summary>
         <div className="mt-3 space-y-3 text-[11px] text-[var(--text-secondary)]">
-          <p>
-            Use only if you want to discard one side&apos;s divergence completely. Kyaru{" "}
-            <strong className="text-[var(--text-primary)]">
-              always creates an emergency .zip backup
-            </strong>{" "}
-            in <code className="font-mono">backups/</code> before running either operation.
-          </p>
+          <p>A safety backup is saved first.</p>
 
           {confirmRecovery ? (
             <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3">
               <div className="font-semibold text-amber-300">
                 {confirmRecovery === "replace_local"
-                  ? "Confirm Replace Local Library from Remote?"
-                  : "Confirm Force-Publish Local Library to Remote?"}
+                  ? "Replace local data with remote?"
+                  : "Overwrite remote with local data?"}
               </div>
               <p>
                 {confirmRecovery === "replace_local"
-                  ? "This overwrites local SQLite library, sessions, and conflicts with the remote snapshot after creating a local emergency ZIP backup."
-                  : "This overwrites the remote sync manifest and snapshot with your current local database after creating a local emergency ZIP backup."}
+                  ? "Replaces your local library and sessions with the remote copy."
+                  : "Replaces the remote copy with your local library and sessions."}
               </p>
               <div className="flex gap-2">
                 <button
@@ -1222,7 +1196,7 @@ export function SyncSettingsPanel({
                 onClick={() => setConfirmRecovery("replace_local")}
                 className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3.5 py-1.5 font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
               >
-                Replace Local from Remote
+                Use remote
               </button>
               <button
                 type="button"
@@ -1230,7 +1204,7 @@ export function SyncSettingsPanel({
                 onClick={() => setConfirmRecovery("force_publish")}
                 className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3.5 py-1.5 font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
               >
-                Force Publish Local
+                Use local
               </button>
             </div>
           )}

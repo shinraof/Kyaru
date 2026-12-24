@@ -234,11 +234,11 @@ describe("Embedded Hachidori runtime integration", () => {
       </ThemeProvider>,
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: /^Hachidori$/i }));
-    fireEvent.click(await screen.findByRole("button", { name: /Embedded \(In-App Wasm\)/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Dictionary$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Built-in$/i }));
 
     const installBtn = await screen.findByRole("button", {
-      name: /Install Hachidori 0\.6\.0/i,
+      name: /^Install$/i,
     });
     fireEvent.click(installBtn);
 
@@ -251,7 +251,7 @@ describe("Embedded Hachidori runtime integration", () => {
     expect(runtime.refreshRuntime).toHaveBeenCalled();
 
     const openSettingsBtn = await screen.findByRole("button", {
-      name: /Open Hachidori Settings/i,
+      name: /^Open settings$/i,
     });
     fireEvent.click(openSettingsBtn);
 

@@ -537,9 +537,6 @@ export function TelemetrySettingsModal({
             <h2 className="text-lg font-semibold text-[var(--m3-on-surface)]">
               Settings
             </h2>
-            <p className="text-xs text-[var(--m3-on-surface-variant)]">
-              Hover any setting for a quick explanation · Configure appearance, telemetry, reader import, Hachidori, GSM sync, multi-device sync, backups &amp; bulk actions.
-            </p>
           </div>
           <button
             type="button"
@@ -551,7 +548,7 @@ export function TelemetrySettingsModal({
           </button>
         </div>
 
-        {/* 8-Tab Navigation Bar */}
+        {/* Tab Navigation Bar */}
         <div className="flex flex-wrap gap-1.5 border-b border-[var(--border-subtle)] px-6 pb-3">
           <button
             type="button"
@@ -559,7 +556,7 @@ export function TelemetrySettingsModal({
             className={tabButtonClass("appearance")}
           >
             <Palette className="h-3.5 w-3.5" />
-            Appearance
+            Theme
           </button>
 
           <button
@@ -568,7 +565,7 @@ export function TelemetrySettingsModal({
             className={tabButtonClass("telemetry")}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
-            Telemetry
+            Tracking
           </button>
 
           <button
@@ -577,7 +574,7 @@ export function TelemetrySettingsModal({
             className={tabButtonClass("reader")}
           >
             <BookOpen className="h-3.5 w-3.5" />
-            Reader &amp; Import
+            Reader
           </button>
 
           <button
@@ -586,7 +583,7 @@ export function TelemetrySettingsModal({
             className={tabButtonClass("hachidori")}
           >
             <Search className="h-3.5 w-3.5" />
-            Hachidori
+            Dictionary
           </button>
 
           <button
@@ -595,7 +592,7 @@ export function TelemetrySettingsModal({
             className={tabButtonClass("gsm")}
           >
             <Server className="h-3.5 w-3.5" />
-            GSM Sync
+            GSM
           </button>
 
           {services.torrentsSupported && (
@@ -615,7 +612,7 @@ export function TelemetrySettingsModal({
             className={tabButtonClass("sync")}
           >
             <Cloud className="h-3.5 w-3.5" />
-            Multi-Device Sync
+            Sync
             {syncStatus && syncStatus.pendingConflictsCount > 0 && (
               <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-black">
                 {syncStatus.pendingConflictsCount}
@@ -635,7 +632,7 @@ export function TelemetrySettingsModal({
             className={tabButtonClass("backup")}
           >
             <Archive className="h-3.5 w-3.5" />
-            Backups &amp; CSV
+            Backup
           </button>
 
           <button
@@ -644,7 +641,7 @@ export function TelemetrySettingsModal({
             className={tabButtonClass("bulk")}
           >
             <Trash2 className="h-3.5 w-3.5" />
-            Bulk Operations
+            Delete
           </button>
         </div>
 
@@ -831,10 +828,10 @@ export function TelemetrySettingsModal({
                   <div>
                     <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
                       <Trash2 className="h-4 w-4 text-rose-400" />
-                      Delete All Data for Selected Media
+                      Delete titles
                     </div>
                     <p className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                      Select one or more media titles to permanently remove the work along with all associated sessions, reading events, volumes, and progress.
+                      Permanently removes selected titles and all their data.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -868,7 +865,7 @@ export function TelemetrySettingsModal({
                     type="text"
                     value={bulkQuery}
                     onChange={(e) => setBulkQuery(e.target.value)}
-                    placeholder="Filter media by title or category..."
+                    placeholder="Filter titles..."
                     className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] py-2 pr-3 pl-8 text-xs text-[var(--text-primary)]"
                   />
                 </div>
@@ -876,11 +873,11 @@ export function TelemetrySettingsModal({
                 {bulkLoading ? (
                   <div className="flex items-center justify-center gap-2 py-8 text-[var(--text-muted)]">
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Loading media...
+                    Loading...
                   </div>
                 ) : filteredBulkWorks.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-8 text-center text-[var(--text-muted)]">
-                    No matching media found.
+                    No matching titles.
                   </div>
                 ) : (
                   <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
@@ -929,7 +926,7 @@ export function TelemetrySettingsModal({
                       className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 cursor-pointer"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
-                      Delete All Data for Selected Media ({selectedWorkUids.size})
+                      Delete ({selectedWorkUids.size})
                     </button>
                   </div>
                 )}
@@ -938,11 +935,11 @@ export function TelemetrySettingsModal({
                   <div className="space-y-2 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3">
                     <div className="flex items-center gap-2 font-semibold text-rose-300">
                       <AlertTriangle className="h-4 w-4 shrink-0" />
-                      Permanently delete all data for {selectedWorkUids.size} media item
-                      {selectedWorkUids.size === 1 ? "" : "s"}?
+                      Delete {selectedWorkUids.size} title
+                      {selectedWorkUids.size === 1 ? "" : "s"} permanently?
                     </div>
                     <p className="text-[11px] text-[var(--text-secondary)]">
-                      This removes the selected works, their sessions, reading events, volumes, and progress from your database. This action cannot be undone.
+                      This cannot be undone.
                     </p>
                     <div className="flex gap-2">
                       <button
@@ -952,7 +949,7 @@ export function TelemetrySettingsModal({
                         className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
                       >
                         {bulkDeleting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                        Confirm Permanent Delete
+                        Delete
                       </button>
                       <button
                         type="button"
@@ -997,18 +994,18 @@ export function TelemetrySettingsModal({
                 </div>
               )}
 
-              {/* Telemetry Tab */}
+              {/* Tracking Tab */}
               {activeTab === "telemetry" && (
                 <div className="space-y-4">
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <label
                       className="block"
                       {...tipHandlers(
-                        "Hour of the day (0–23) when a new immersion day begins. Default 4 means late-night reading until 3:59 AM still counts toward yesterday.",
+                        "Hour a new day begins (default: 4 AM).",
                       )}
                     >
                       <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                        Day Rollover Hour (0–23)
+                        Day starts
                       </span>
                       <input
                         type="number"
@@ -1023,11 +1020,11 @@ export function TelemetrySettingsModal({
                     <label
                       className="block"
                       {...tipHandlers(
-                        "Your IANA timezone used to bucket daily streaks, charts, and heatmaps (e.g. America/Chicago or Asia/Tokyo).",
+                        "Used for daily streaks and charts.",
                       )}
                     >
                       <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                        IANA Timezone
+                        Timezone
                       </span>
                       <input
                         type="text"
@@ -1043,11 +1040,11 @@ export function TelemetrySettingsModal({
                     <label
                       className="block"
                       {...tipHandlers(
-                        "Idle pause length in seconds after which Kyaru automatically splits reading activity into a new session.",
+                        "Idle seconds before starting a new session.",
                       )}
                     >
                       <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                        Session Gap (sec)
+                        Session timeout
                       </span>
                       <input
                         type="number"
@@ -1061,11 +1058,11 @@ export function TelemetrySettingsModal({
                     <label
                       className="block"
                       {...tipHandlers(
-                        "Multiplier applied to your median reading pace to filter out long AFK pauses from active reading speed.",
+                        "Ignores AFK pauses in reading speed.",
                       )}
                     >
                       <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                        Pace Pause Tolerance
+                        Pause limit
                       </span>
                       <input
                         type="number"
@@ -1080,11 +1077,11 @@ export function TelemetrySettingsModal({
                     <label
                       className="block"
                       {...tipHandlers(
-                        "Maximum seconds credited per dictionary lookup toward total immersion time (excluded from active reading speed).",
+                        "Max seconds per lookup counted toward daily time.",
                       )}
                     >
                       <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                        Max Lookup Credit (sec)
+                        Max lookup time
                       </span>
                       <input
                         type="number"
@@ -1099,7 +1096,7 @@ export function TelemetrySettingsModal({
                   <label
                     className="flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2.5"
                     {...tipHandlers(
-                      "Prevents repeated texthooker or OCR stutters (3+ identical lines in a row) from inflating character counts.",
+                      "Prevents 3+ repeated lines from inflating character counts.",
                     )}
                   >
                     <input
@@ -1111,18 +1108,18 @@ export function TelemetrySettingsModal({
                       className="accent-[var(--accent)]"
                     />
                     <span className="text-[var(--text-primary)]">
-                      Clamp 3+ consecutive OCR/hook repetition stutters
+                      Ignore repeated lines
                     </span>
                   </label>
 
                   <label
                     className="block"
                     {...tipHandlers(
-                      "Optional regex for extra symbols or bracketed tags to ignore when counting Japanese characters.",
+                      "Optional regex for symbols to exclude from character counts.",
                     )}
                   >
                     <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                      Extra Punctuation Regex (Optional)
+                      Ignored characters
                     </span>
                     <input
                       type="text"
@@ -1137,7 +1134,7 @@ export function TelemetrySettingsModal({
                 </div>
               )}
 
-              {/* Reader & Import Tab */}
+              {/* Reader Tab */}
               {activeTab === "reader" && (() => {
                 const draftList = epubPatternsDraft
                   .split(/\r?\n/)
@@ -1152,13 +1149,13 @@ export function TelemetrySettingsModal({
                   <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
                     <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
                       <BookOpen className="h-4 w-4 text-[var(--accent)]" />
-                      EPUB Import &amp; Reader Title Cleanup
+                      Title cleanup
                     </div>
 
                     <label
-                      className="flex cursor-pointer items-start gap-2.5"
+                      className="flex cursor-pointer items-center gap-2.5"
                       {...tipHandlers(
-                        "Automatically removes common publisher imprints and bookstore bonus tags from imported EPUB titles without altering the original file.",
+                        "Removes publisher and store tags from imported titles without modifying files.",
                       )}
                     >
                       <input
@@ -1170,26 +1167,21 @@ export function TelemetrySettingsModal({
                             epubStripPublisherTags: e.target.checked,
                           })
                         }
-                        className="mt-0.5 rounded border-[var(--border-subtle)]"
+                        className="rounded border-[var(--border-subtle)]"
                       />
-                      <span>
-                        <span className="block font-medium text-[var(--text-primary)]">
-                          Strip publisher, imprint &amp; store bonus tags on EPUB import/open
-                        </span>
-                        <span className="text-[11px] text-[var(--text-muted)]">
-                          Keeps your original EPUB files untouched on disk.
-                        </span>
+                      <span className="font-medium text-[var(--text-primary)]">
+                        Strip store &amp; publisher tags
                       </span>
                     </label>
 
                     <label
                       className="block"
                       {...tipHandlers(
-                        "Add your own bookstore tags or /regex/ rules (one per line) to strip from imported titles.",
+                        "One per line: exact tag or /regex/.",
                       )}
                     >
                       <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                        Custom EPUB Strip Patterns (one per line: exact tag or /regex/)
+                        Custom patterns
                       </span>
                       <textarea
                         value={epubPatternsDraft}
@@ -1230,7 +1222,7 @@ export function TelemetrySettingsModal({
                 );
               })()}
 
-              {/* Hachidori Tab */}
+              {/* Dictionary Tab */}
               {activeTab === "hachidori" && dictCfg && (
                 <div className="space-y-4">
                   {/* Shared Enable & Runtime Mode */}
@@ -1238,17 +1230,17 @@ export function TelemetrySettingsModal({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
                         <Search className="h-4 w-4 text-[var(--accent)]" />
-                        Hachidori Popup Dictionary
+                        Hachidori
                       </div>
                       <div
                         className="inline-flex rounded-full border border-[var(--border-subtle)] bg-[var(--surface-0)] p-0.5 text-[11px]"
                         role="group"
-                        aria-label="Hachidori runtime mode"
+                        aria-label="Dictionary mode"
                       >
                         {(
                           [
-                            { id: "embedded", label: "Embedded (In-App Wasm)" },
-                            { id: "relay", label: "External Relay / Yomitan API" },
+                            { id: "embedded", label: "Built-in" },
+                            { id: "relay", label: "External" },
                           ] as Array<{ id: DictionaryMode; label: string }>
                         ).map((opt) => {
                           const active = dictCfg.mode === opt.id;
@@ -1276,7 +1268,7 @@ export function TelemetrySettingsModal({
                     <label
                       className="flex cursor-pointer items-center gap-2"
                       {...tipHandlers(
-                        "Enables Kyaru's unified Hachidori popup dictionary inside the EPUB Reader, Manga Reader, Watch Player, and Stats → Vocab.",
+                        "Enables popup lookups in readers, video, and vocab.",
                       )}
                     >
                       <input
@@ -1288,18 +1280,18 @@ export function TelemetrySettingsModal({
                         className="accent-[var(--accent)]"
                       />
                       <span className="font-medium text-[var(--text-primary)]">
-                        Enable Hachidori popup dictionary
+                        Enable
                       </span>
                     </label>
                   </div>
 
-                  {/* Embedded Wasm Runtime */}
+                  {/* Built-in Runtime */}
                   {dictCfg.mode === "embedded" && (
                     <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
                           <HardDrive className="h-4 w-4 text-[var(--accent)]" />
-                          Embedded Hachidori Runtime
+                          Built-in Runtime
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span
@@ -1310,13 +1302,11 @@ export function TelemetrySettingsModal({
                             }`}
                           >
                             {embeddedStatus?.installed
-                              ? `Installed v${embeddedStatus.version ?? embeddedStatus.pinnedVersion}`
+                              ? `v${embeddedStatus.version ?? embeddedStatus.pinnedVersion}`
                               : "Not installed"}
                           </span>
                           {embedded?.engineStatus && (
                             <span className="rounded-full bg-[var(--surface-2)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-                              {embedded.engineStatus.storageBackend ?? "OPFS/IDBFS"} ·{" "}
-                              {embedded.engineStatus.threaded ? "Threaded" : "Worker"} ·{" "}
                               {embedded.engineStatus.dictionaryCount} dict(s)
                             </span>
                           )}
@@ -1362,7 +1352,7 @@ export function TelemetrySettingsModal({
                               ) : (
                                 <Download className="h-3.5 w-3.5" />
                               )}
-                              Install Hachidori {embeddedStatus?.pinnedVersion ?? "0.6.0"}
+                              Install
                             </button>
                             <button
                               type="button"
@@ -1375,11 +1365,11 @@ export function TelemetrySettingsModal({
                               ) : (
                                 <Upload className="h-3.5 w-3.5" />
                               )}
-                              Import Local .zip
+                              Import .zip
                             </button>
                           </div>
                           <p className="text-[11px] text-[var(--text-muted)]">
-                            Hachidori is GPLv3 and is downloaded on-demand, unmodified, into Kyaru&apos;s data directory — no extension binaries are bundled in Kyaru.
+                            Downloaded on demand (GPLv3).
                           </p>
                         </div>
                       ) : (
@@ -1393,8 +1383,8 @@ export function TelemetrySettingsModal({
                               className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-3.5 py-1.5 text-[11px] font-semibold text-[var(--m3-on-primary)] hover:opacity-90 cursor-pointer"
                             >
                               {showHachidoriSettingsFrame
-                                ? "Hide Hachidori Settings"
-                                : "Open Hachidori Settings"}
+                                ? "Hide settings"
+                                : "Open settings"}
                             </button>
                             <button
                               type="button"
@@ -1407,20 +1397,20 @@ export function TelemetrySettingsModal({
                               ) : (
                                 <Upload className="h-3.5 w-3.5" />
                               )}
-                              Import Yomitan Dictionary (.zip)
+                              Add dictionary
                             </button>
                             <button
                               type="button"
                               disabled={importingExtZip || installingEmbedded}
                               onClick={() => extZipInputRef.current?.click()}
-                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
                             >
                               {importingExtZip ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                               ) : (
                                 <Upload className="h-3.5 w-3.5" />
                               )}
-                              Reinstall .zip
+                              Reinstall
                             </button>
                             <button
                               type="button"
@@ -1433,7 +1423,7 @@ export function TelemetrySettingsModal({
                               ) : (
                                 <Trash2 className="h-3.5 w-3.5" />
                               )}
-                              Remove Embedded Runtime
+                              Remove
                             </button>
                           </div>
 
@@ -1445,7 +1435,7 @@ export function TelemetrySettingsModal({
                                     key={d.id || d.title}
                                     className="rounded-full bg-[var(--surface-2)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]"
                                   >
-                                    {d.title} · {d.termCount.toLocaleString()} terms
+                                    {d.title} · {d.termCount.toLocaleString()}
                                   </span>
                                 ))}
                               </div>
@@ -1464,11 +1454,11 @@ export function TelemetrySettingsModal({
                       <label
                         className="block max-w-xs"
                         {...tipHandlers(
-                          "Stable loopback port for hosting the embedded Hachidori runtime (desktop). Keeping this port unchanged preserves OPFS/IDBFS dictionaries across restarts.",
+                          "Keep unchanged to preserve installed dictionaries.",
                         )}
                       >
                         <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                          Embedded Loopback Port
+                          Port
                         </span>
                         <input
                           type="number"
@@ -1500,7 +1490,7 @@ export function TelemetrySettingsModal({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
                           <Server className="h-4 w-4 text-[var(--accent)]" />
-                          External Relay / Yomitan API
+                          External API
                         </div>
                         <button
                           type="button"
@@ -1509,18 +1499,18 @@ export function TelemetrySettingsModal({
                           className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
                         >
                           {testingDict && <Loader2 className="h-3 w-3 animate-spin" />}
-                          Test Connection
+                          Test
                         </button>
                       </div>
 
                       <label
                         className="block"
                         {...tipHandlers(
-                          "Local loopback address of Hachidori Relay (Anki add-on) or Yomitan API. Default is http://127.0.0.1:19633.",
+                          "Address for Hachidori Relay or Yomitan API.",
                         )}
                       >
                         <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                          Hachidori / Yomitan API Endpoint
+                          API URL
                         </span>
                         <input
                           type="text"
@@ -1543,8 +1533,8 @@ export function TelemetrySettingsModal({
                         >
                           {dictStatus.connected ? (
                             <div>
-                              Connected to{" "}
-                              <strong>{dictStatus.version ?? "Hachidori / Yomitan API"}</strong>
+                              Connected ·{" "}
+                              <strong>{dictStatus.version ?? "API"}</strong>
                               {dictStatus.dictionaries.length > 0
                                 ? ` · ${dictStatus.dictionaries.length} dictionaries (${dictStatus.dictionaries.map((d) => d.title).slice(0, 4).join(", ")})`
                                 : ""}
@@ -1557,21 +1547,21 @@ export function TelemetrySettingsModal({
                     </div>
                   )}
 
-                  {/* Lookup Behavior */}
+                  {/* Lookup */}
                   <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
                     <div className="font-semibold text-[var(--text-primary)]">
-                      Lookup Behavior
+                      Lookup
                     </div>
 
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <label
                         className="block"
                         {...tipHandlers(
-                          "Choose which modifier key (or click/select) triggers a Hachidori popup lookup while reading EPUBs or Manga.",
+                          "Action that opens the popup dictionary.",
                         )}
                       >
                         <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                          Lookup Key / Trigger
+                          Trigger
                         </span>
                         <select
                           value={dictCfg.triggerMode}
@@ -1586,19 +1576,19 @@ export function TelemetrySettingsModal({
                           <option value="shift_hover">Shift + Hover</option>
                           <option value="alt_hover">Alt + Hover</option>
                           <option value="ctrl_hover">Ctrl + Hover</option>
-                          <option value="hover">Hover (No Key)</option>
-                          <option value="click">Click / Select Only</option>
+                          <option value="hover">Hover</option>
+                          <option value="click">Click / Select</option>
                         </select>
                       </label>
 
                       <label
                         className="block"
                         {...tipHandlers(
-                          "How many characters ahead of the cursor Kyaru sends to Hachidori for deinflection and compound matching.",
+                          "Characters scanned ahead of the cursor.",
                         )}
                       >
                         <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                          Scan Length (characters)
+                          Scan length
                         </span>
                         <input
                           type="number"
@@ -1617,21 +1607,21 @@ export function TelemetrySettingsModal({
                     </div>
                   </div>
 
-                  {/* Anki Mining Overrides */}
+                  {/* Anki */}
                   <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
                     <div className="font-semibold text-[var(--text-primary)]">
-                      Anki Mining Overrides
+                      Anki
                     </div>
 
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <label
                         className="block"
                         {...tipHandlers(
-                          "Optional Anki deck name for 1-click mining from the popup. Leave blank to auto-use Hachidori's configured card format.",
+                          "Leave blank to use Hachidori's default deck.",
                         )}
                       >
                         <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                          Anki Deck Override (Optional)
+                          Deck
                         </span>
                         <input
                           type="text"
@@ -1639,7 +1629,7 @@ export function TelemetrySettingsModal({
                           onChange={(e) =>
                             setDictCfg({ ...dictCfg, ankiDeck: e.target.value })
                           }
-                          placeholder="Auto-detect from Hachidori"
+                          placeholder="Auto"
                           className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2 text-xs text-[var(--text-primary)]"
                         />
                       </label>
@@ -1647,11 +1637,11 @@ export function TelemetrySettingsModal({
                       <label
                         className="block"
                         {...tipHandlers(
-                          "Optional Anki note type name for 1-click mining. Leave blank to auto-use Hachidori's configured note type.",
+                          "Leave blank to use Hachidori's default note type.",
                         )}
                       >
                         <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                          Anki Note Type Override (Optional)
+                          Note type
                         </span>
                         <input
                           type="text"
@@ -1659,7 +1649,7 @@ export function TelemetrySettingsModal({
                           onChange={(e) =>
                             setDictCfg({ ...dictCfg, ankiModel: e.target.value })
                           }
-                          placeholder="Auto-detect from Hachidori"
+                          placeholder="Auto"
                           className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2 text-xs text-[var(--text-primary)]"
                         />
                       </label>
@@ -1668,14 +1658,14 @@ export function TelemetrySettingsModal({
                 </div>
               )}
 
-              {/* GSM Sync Tab */}
+              {/* GSM Tab */}
               {activeTab === "gsm" && (
                 <div className="space-y-4">
                   <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
                         <Server className="h-4 w-4 text-[var(--accent)]" />
-                        GameSentenceMiner (GSM) Sync &amp; Local API
+                        Local API
                       </div>
                       {status && (
                         <span
@@ -1687,8 +1677,8 @@ export function TelemetrySettingsModal({
                         >
                           {status.running
                             ? status.bindAddr
-                              ? `Listening ${status.bindAddr}`
-                              : "Web Server Active"
+                              ? status.bindAddr
+                              : "Active"
                             : "Stopped"}
                         </span>
                       )}
@@ -1701,7 +1691,7 @@ export function TelemetrySettingsModal({
                     <label
                       className="flex cursor-pointer items-center gap-2"
                       {...tipHandlers(
-                        "Starts Kyaru's local HTTP server so GameSentenceMiner, mpv scripts, and browser tools can send live immersion data.",
+                        "Lets GSM and external tools send live data.",
                       )}
                     >
                       <input
@@ -1713,7 +1703,7 @@ export function TelemetrySettingsModal({
                         className="accent-[var(--accent)]"
                       />
                       <span className="font-medium text-[var(--text-primary)]">
-                        Enable local HTTP API listener for GSM &amp; external hooks
+                        Enable local API
                       </span>
                     </label>
 
@@ -1721,11 +1711,11 @@ export function TelemetrySettingsModal({
                       <div
                         className="sm:col-span-2"
                         {...tipHandlers(
-                          "Paste this URL into GameSentenceMiner's Kechimochi / Kyaru sync settings to connect automatically.",
+                          "Paste into GSM sync settings.",
                         )}
                       >
                         <span className="mb-1 block text-[var(--text-muted)]">
-                          Kyaru API URL
+                          API URL
                         </span>
                         <div className="flex gap-1.5">
                           <input
@@ -1757,7 +1747,7 @@ export function TelemetrySettingsModal({
                       <label
                         className="block"
                         {...tipHandlers(
-                          "Local port number Kyaru listens on (1024–65535). Default is 3031.",
+                          "Default: 3031.",
                         )}
                       >
                         <span className="mb-1 block text-[var(--text-muted)]">Port</span>
@@ -1776,11 +1766,11 @@ export function TelemetrySettingsModal({
                       <label
                         className="block"
                         {...tipHandlers(
-                          "Automation (Safe) restricts the API to telemetry and library logging. Full also enables metadata fetch proxy routes.",
+                          "Safe allows logging only. Full adds metadata proxy routes.",
                         )}
                       >
                         <span className="mb-1 block text-[var(--text-muted)]">
-                          API Scope
+                          Scope
                         </span>
                         <select
                           value={cfg.httpApiScope}
@@ -1789,15 +1779,15 @@ export function TelemetrySettingsModal({
                           }
                           className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-sm text-[var(--text-primary)]"
                         >
-                          <option value="automation">Automation (Safe)</option>
-                          <option value="full">Full (Includes Proxy)</option>
+                          <option value="automation">Safe</option>
+                          <option value="full">Full</option>
                         </select>
                       </label>
 
                       <label
                         className="flex cursor-pointer items-center gap-2 self-end pb-2"
                         {...tipHandlers(
-                          "Allows other devices on your local Wi-Fi network (e.g. a phone or tablet) to connect to Kyaru's API while redacting local file paths.",
+                          "Allows other devices on your Wi-Fi to connect.",
                         )}
                       >
                         <input
@@ -1808,7 +1798,7 @@ export function TelemetrySettingsModal({
                           }
                           className="accent-[var(--accent)]"
                         />
-                        <span className="text-[var(--text-secondary)]">Allow LAN access</span>
+                        <span className="text-[var(--text-secondary)]">Allow LAN</span>
                       </label>
                     </div>
                   </div>
@@ -1819,7 +1809,7 @@ export function TelemetrySettingsModal({
                       <label
                         className="flex cursor-pointer items-center gap-2"
                         {...tipHandlers(
-                          "Automatically accept and merge periodic background sync pushes from GameSentenceMiner.",
+                          "Accept background sync pushes from GSM.",
                         )}
                       >
                         <input
@@ -1831,14 +1821,14 @@ export function TelemetrySettingsModal({
                           className="accent-[var(--accent)]"
                         />
                         <span className="text-[var(--text-primary)]">
-                          Auto-sync GSM sessions
+                          Auto-sync
                         </span>
                       </label>
 
                       {/* No hover tooltip on Sync frequency per user preference */}
                       <label className="block">
                         <span className="mb-1 block text-[var(--text-muted)]">
-                          Sync frequency
+                          Frequency
                         </span>
                         <select
                           value={gsmPrefs.frequency}
@@ -1850,10 +1840,10 @@ export function TelemetrySettingsModal({
                           }
                           className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
                         >
-                          <option value="15m">Every 15 minutes</option>
-                          <option value="30m">Every 30 minutes</option>
+                          <option value="15m">Every 15 min</option>
+                          <option value="30m">Every 30 min</option>
                           <option value="60m">Every hour</option>
-                          <option value="manual">Manual only</option>
+                          <option value="manual">Manual</option>
                         </select>
                       </label>
                     </div>
@@ -1862,7 +1852,7 @@ export function TelemetrySettingsModal({
                       <label
                         className="flex cursor-pointer items-center gap-2"
                         {...tipHandlers(
-                          "Include titles tracked by external tools outside Kyaru's built-in readers when syncing with GSM.",
+                          "Include titles tracked outside Kyaru.",
                         )}
                       >
                         <input
@@ -1877,14 +1867,14 @@ export function TelemetrySettingsModal({
                           className="accent-[var(--accent)]"
                         />
                         <span className="text-[var(--text-primary)]">
-                          Include external media
+                          External media
                         </span>
                       </label>
 
                       <label
                         className="flex cursor-pointer items-center gap-2"
                         {...tipHandlers(
-                          "Download and cache cover artwork provided by GSM entries when a work has no cover yet.",
+                          "Cache covers from GSM when missing.",
                         )}
                       >
                         <input
@@ -1896,19 +1886,19 @@ export function TelemetrySettingsModal({
                           className="accent-[var(--accent)]"
                         />
                         <span className="text-[var(--text-primary)]">
-                          Sync cover artwork
+                          Covers
                         </span>
                       </label>
                     </div>
 
-                    {/* No hover tooltip on Already imported GSM CSV files blurb */}
+                    {/* No hover tooltip on Imported a CSV blurb */}
                     <details className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5">
                       <summary className="flex cursor-pointer list-none items-center justify-between font-medium text-[var(--text-secondary)]">
-                        <span>Already imported GSM CSV files?</span>
+                        <span>Imported a CSV?</span>
                         <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                       </summary>
                       <p className="mt-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
-                        Kyaru preserves GSM sync markers on previously imported entries so enabling live GSM sync will match existing titles and avoid duplicating historical sessions.
+                        Existing entries match automatically without duplicates.
                       </p>
                     </details>
                   </div>
@@ -1930,7 +1920,7 @@ export function TelemetrySettingsModal({
                 className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-5 py-2 text-xs font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
               >
                 {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                Save Settings
+                Save
               </button>
             </div>
           </form>
