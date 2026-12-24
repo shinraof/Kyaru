@@ -169,10 +169,13 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Initialize Android project and loopback network config
+      - name: Initialize Android project, app icons, and loopback network config
         run: |
           set -euo pipefail
           npx tauri android init --ci --skip-targets-install
+          npx tauri icon src-tauri/icons/icon-manifest.json
+          cp src-tauri/gen/android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml \
+            src-tauri/gen/android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
           mkdir -p src-tauri/gen/android/app/src/main/res/xml
           cat <<'EOF' > src-tauri/gen/android/app/src/main/res/xml/network_security_config.xml
           <?xml version="1.0" encoding="utf-8"?>

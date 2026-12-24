@@ -12,7 +12,8 @@
     "lint": "eslint src",
     "test": "vitest run",
     "test:watch": "vitest",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "icons": "tauri icon src-tauri/icons/icon-manifest.json"
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.13.6",

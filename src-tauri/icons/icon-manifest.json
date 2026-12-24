@@ -1,0 +1,7 @@
+{
+  "default": "kyaru-badge.svg",
+  "bg_color": "#2B2F56",
+  "android_bg": "kyaru-android-bg.svg",
+  "android_fg": "kyaru-android-fg.svg",
+  "android_fg_scale": 100
+}
