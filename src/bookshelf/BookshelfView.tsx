@@ -15,6 +15,7 @@ import {
 import { CoverImage } from "../library/CoverImage";
 import { EpubImportModal } from "../reader/EpubImportModal";
 import { MediaAssetBindModal } from "../reader/MediaAssetBindModal";
+import { WebnovelUpdateControl } from "../reader/WebnovelUpdateControl";
 import type {
   AppServices,
   BookshelfUnit,
@@ -382,6 +383,21 @@ export function BookshelfView({
                 Bookmark: {selectedSeries.bookmarkSummary}
               </span>
             </div>
+            {selectedSeries.webnovelUrl && (
+              <div className="border-t border-[var(--m3-outline-variant)]/40 pt-3">
+                <WebnovelUpdateControl
+                  services={services}
+                  workUid={selectedSeries.uid}
+                  provider={selectedSeries.webnovelProvider}
+                  url={selectedSeries.webnovelUrl}
+                  chaptersCount={selectedSeries.webnovelChaptersCount}
+                  onUpdated={() => {
+                    void loadBookshelf();
+                    onShelfMutated?.();
+                  }}
+                />
+              </div>
+            )}
           </div>
         </section>
 
@@ -818,14 +834,26 @@ export function BookshelfView({
                     {isSingle && singleUnit && (
                       <button
                         type="button"
-                        aria-label="Bind media file"
-                        title="Bind media file"
+                        aria-label={
+                          book.webnovelUrl
+                            ? "Novel details and check for new chapters"
+                            : "Bind media file"
+                        }
+                        title={
+                          book.webnovelUrl
+                            ? "Novel details & check for new chapters"
+                            : "Bind media file"
+                        }
                         onClick={(e) => {
                           e.stopPropagation();
-                          setBindTarget({
-                            work: { uid: book.uid, title: book.title },
-                            unit: singleUnit,
-                          });
+                          if (book.webnovelUrl) {
+                            setSelectedSeriesUid(book.uid);
+                          } else {
+                            setBindTarget({
+                              work: { uid: book.uid, title: book.title },
+                              unit: singleUnit,
+                            });
+                          }
                         }}
                         className="absolute right-2.5 top-2.5 flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-md transition hover:bg-black/85 cursor-pointer"
                       >

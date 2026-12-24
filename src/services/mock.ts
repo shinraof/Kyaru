@@ -4704,6 +4704,15 @@ export function createMockServices(): AppServices {
           isFinished: allFinished,
           boundUnitCount: bound.length,
           units: acc.map((item) => item.unit),
+          webnovelProvider: work.extraData?.webnovel_provider?.trim() || null,
+          webnovelUrl: work.extraData?.webnovel_url?.trim() || null,
+          webnovelChaptersCount: work.extraData?.webnovel_chapters_count
+            ? Number.parseInt(work.extraData.webnovel_chapters_count, 10) || null
+            : null,
+          webnovelIncludeNotes:
+            work.extraData?.webnovel_include_notes !== undefined
+              ? work.extraData.webnovel_include_notes !== "false"
+              : null,
         });
       }
 
@@ -6848,7 +6857,353 @@ export function createMockServices(): AppServices {
         base64Zip,
       };
     },
+
+    async inspectWebnovelUrl(rawUrl) {
+      const parsed = parseMockWebnovelUrl(rawUrl);
+      let matchedWork: Work | undefined;
+      for (const w of works.values()) {
+        if (
+          w.extraData?.webnovel_url === parsed.canonicalUrl ||
+          (w.extraData?.webnovel_provider === parsed.provider &&
+            w.extraData?.webnovel_id === parsed.novelId)
+        ) {
+          matchedWork = w;
+          break;
+        }
+      }
+      const existingCh = matchedWork?.extraData?.webnovel_chapters_count
+        ? Number.parseInt(matchedWork.extraData.webnovel_chapters_count, 10) || null
+        : null;
+      const existingNotes =
+        matchedWork?.extraData?.webnovel_include_notes !== undefined
+          ? matchedWork.extraData.webnovel_include_notes !== "false"
+          : null;
+      const chapterCount = parsed.provider === "hameln" ? 24 : 36;
+      const chapters = Array.from({ length: chapterCount }, (_, idx) => ({
+        number: idx + 1,
+        title: `第${idx + 1}話 ${idx === 0 ? "プロローグ" : `物語の続き ${idx + 1}`}`,
+        url:
+          parsed.provider === "hameln"
+            ? `${parsed.canonicalUrl}${idx + 1}.html`
+            : `${parsed.canonicalUrl}${idx + 1}/`,
+        arc: idx < 12 ? "第一章" : "第二章",
+        updatedAt: "2026-01-15",
+      }));
+      return {
+        provider: parsed.provider,
+        novelId: parsed.novelId,
+        canonicalUrl: parsed.canonicalUrl,
+        title:
+          matchedWork?.title ??
+          (parsed.provider === "hameln"
+            ? `ハーメルン作品 #${parsed.novelId}`
+            : parsed.provider === "narou18"
+              ? `ノクターン作品 (${parsed.novelId})`
+              : `なろう作品 (${parsed.novelId})`),
+        author: parsed.provider === "hameln" ? "ハーメルン作者" : "なろう作者",
+        description:
+          "Web小説のあらすじプレビュー。EPUB 3 形式で縦書き対応・ルビ保持のままオフライン保存されます。",
+        chapterCount,
+        status: "Ongoing",
+        isShortStory: false,
+        chapters,
+        matchedWorkUid: matchedWork?.uid ?? null,
+        matchedWorkTitle: matchedWork?.title ?? null,
+        existingChapterCount: existingCh,
+        existingIncludeNotes: existingNotes,
+      };
+    },
+
+    async downloadWebnovel(request) {
+      const parsed = parseMockWebnovelUrl(request.url);
+      const jobId = request.jobId?.trim() || `wn-${Date.now()}`;
+      const totalChapters = parsed.provider === "hameln" ? 24 : 36;
+      const emit = (ev: import("./types").WebnovelProgressEvent) => {
+        for (const listener of mockWebnovelListeners) {
+          listener(ev);
+        }
+      };
+
+      emit({
+        jobId,
+        stage: "inspecting",
+        current: 0,
+        total: totalChapters,
+        chapterTitle: null,
+        message: "Fetching table of contents…",
+        workUid: request.workUid ?? null,
+        unitUid: null,
+      });
+
+      for (let i = 1; i <= totalChapters; i += 6) {
+        if (mockWebnovelCancelled.has(jobId)) {
+          mockWebnovelCancelled.delete(jobId);
+          emit({
+            jobId,
+            stage: "cancelled",
+            current: i - 1,
+            total: totalChapters,
+            chapterTitle: null,
+            message: "Download cancelled.",
+            workUid: request.workUid ?? null,
+            unitUid: null,
+          });
+          throw new Error("Download cancelled.");
+        }
+        emit({
+          jobId,
+          stage: "downloading",
+          current: Math.min(totalChapters, i + 5),
+          total: totalChapters,
+          chapterTitle: `第${Math.min(totalChapters, i + 5)}話`,
+          message: null,
+          workUid: request.workUid ?? null,
+          unitUid: null,
+        });
+      }
+
+      const now = Date.now();
+      let targetWork: Work | undefined = request.workUid
+        ? works.get(request.workUid)
+        : undefined;
+      if (!targetWork) {
+        for (const w of works.values()) {
+          if (w.extraData?.webnovel_url === parsed.canonicalUrl) {
+            targetWork = w;
+            break;
+          }
+        }
+      }
+
+      const createdWork = !targetWork;
+      const prevChapters = targetWork?.extraData?.webnovel_chapters_count
+        ? Number.parseInt(targetWork.extraData.webnovel_chapters_count, 10) || 0
+        : 0;
+      const finalTitle =
+        request.workTitle?.trim() ||
+        targetWork?.title ||
+        (parsed.provider === "hameln"
+          ? `ハーメルン作品 #${parsed.novelId}`
+          : `なろう作品 (${parsed.novelId})`);
+      const finalSubcategory = request.subcategory?.trim() || targetWork?.subcategory || "Web Novel";
+
+      const nextExtra: Record<string, string> = {
+        ...(targetWork?.extraData ?? {}),
+        webnovel_provider: parsed.provider,
+        webnovel_id: parsed.novelId,
+        webnovel_url: parsed.canonicalUrl,
+        webnovel_chapters_count: String(totalChapters),
+        webnovel_include_notes: request.includeNotes ? "true" : "false",
+        webnovel_last_updated_at: String(now),
+      };
+
+      let resolvedWork: Work;
+      if (!targetWork) {
+        const workUid = `work-wn-${parsed.provider}-${parsed.novelId}-${now}`;
+        resolvedWork = {
+          uid: workUid,
+          title: finalTitle,
+          variant: "",
+          category: "Reading",
+          subcategory: finalSubcategory,
+          status: "Active",
+          trackingStatus: "Ongoing",
+          language: "ja",
+          description: "Web小説からインポートされた作品です。",
+          coverBlobSha256: null,
+          characterCountTarget: totalChapters * 3200,
+          unitCountTarget: 1,
+          extraData: nextExtra,
+          createdAt: now,
+          updatedAt: now,
+          updatedByDeviceId: "mock-device",
+        };
+      } else {
+        resolvedWork = {
+          ...targetWork,
+          title: finalTitle,
+          subcategory: finalSubcategory,
+          extraData: nextExtra,
+          updatedAt: now,
+        };
+      }
+      works.set(resolvedWork.uid, resolvedWork);
+
+      const existingUnit = Array.from(units.values()).find((u) => u.workUid === resolvedWork.uid);
+      let resolvedUnit: Unit;
+      if (!existingUnit) {
+        const unitUid = `unit-wn-${parsed.provider}-${parsed.novelId}-${now}`;
+        resolvedUnit = {
+          uid: unitUid,
+          workUid: resolvedWork.uid,
+          unitKind: "volume",
+          sortIndex: 1,
+          numberLabel: "1",
+          title: finalTitle,
+          characterCount: totalChapters * 3200,
+          pageCount: 0,
+          durationSeconds: 0,
+          coverBlobSha256: null,
+          trackingStatus: "Ongoing",
+          mediaAssetUri: `managed://${parsed.provider}_${parsed.novelId}.epub`,
+          mediaAssetSha256: "0".repeat(64),
+          readerProgressJson: "{}",
+          createdAt: now,
+          updatedAt: now,
+          updatedByDeviceId: "mock-device",
+        };
+      } else {
+        resolvedUnit = {
+          ...existingUnit,
+          characterCount: totalChapters * 3200,
+          mediaAssetUri: `managed://${parsed.provider}_${parsed.novelId}.epub`,
+          updatedAt: now,
+        };
+      }
+      units.set(resolvedUnit.uid, resolvedUnit);
+
+      emit({
+        jobId,
+        stage: "completed",
+        current: totalChapters,
+        total: totalChapters,
+        chapterTitle: null,
+        message: `Imported ${totalChapters} chapters`,
+        workUid: resolvedWork.uid,
+        unitUid: resolvedUnit.uid,
+      });
+
+      return {
+        jobId,
+        workUid: resolvedWork.uid,
+        unitUid: resolvedUnit.uid,
+        title: finalTitle,
+        chaptersDownloaded: Math.max(0, totalChapters - prevChapters),
+        totalChapters,
+        newChaptersAdded: Math.max(0, totalChapters - prevChapters),
+        createdWork,
+      };
+    },
+
+    async checkWebnovelUpdates(workUid) {
+      const work = works.get(workUid);
+      const url = work?.extraData?.webnovel_url;
+      if (!work || !url) {
+        throw new Error("This work does not have a linked web novel source URL.");
+      }
+      const parsed = parseMockWebnovelUrl(url);
+      const localChapters =
+        Number.parseInt(work.extraData?.webnovel_chapters_count ?? "0", 10) || 0;
+      const remoteChapters = localChapters + 3;
+      return {
+        workUid,
+        provider: parsed.provider,
+        novelId: parsed.novelId,
+        canonicalUrl: parsed.canonicalUrl,
+        localChapters,
+        remoteChapters,
+        newChaptersCount: Math.max(0, remoteChapters - localChapters),
+        latestChapterTitle: `第${remoteChapters}話 最新話`,
+        includeNotes: work.extraData?.webnovel_include_notes !== "false",
+      };
+    },
+
+    async updateWebnovel(request) {
+      const work = works.get(request.workUid);
+      const url = work?.extraData?.webnovel_url;
+      if (!work || !url) {
+        throw new Error("This work does not have a linked web novel source URL.");
+      }
+      const localChapters =
+        Number.parseInt(work.extraData?.webnovel_chapters_count ?? "0", 10) || 0;
+      const nextChapters = localChapters + 3;
+      const now = Date.now();
+      const includeNotes =
+        request.includeNotes ?? work.extraData?.webnovel_include_notes !== "false";
+      works.set(work.uid, {
+        ...work,
+        extraData: {
+          ...work.extraData,
+          webnovel_chapters_count: String(nextChapters),
+          webnovel_include_notes: includeNotes ? "true" : "false",
+          webnovel_last_updated_at: String(now),
+        },
+        updatedAt: now,
+      });
+      const existingUnit = Array.from(units.values()).find((u) => u.workUid === work.uid);
+      const unitUid = existingUnit?.uid ?? `unit-wn-${work.uid}`;
+      if (existingUnit) {
+        units.set(existingUnit.uid, {
+          ...existingUnit,
+          characterCount: nextChapters * 3200,
+          updatedAt: now,
+        });
+      }
+      return {
+        jobId: request.jobId?.trim() || `wn-upd-${now}`,
+        workUid: work.uid,
+        unitUid,
+        title: work.title,
+        chaptersDownloaded: 3,
+        totalChapters: nextChapters,
+        newChaptersAdded: 3,
+        createdWork: false,
+      };
+    },
+
+    async cancelWebnovelJob(jobId) {
+      mockWebnovelCancelled.add(jobId);
+      return true;
+    },
+
+    async subscribeWebnovelProgress(cb) {
+      mockWebnovelListeners.add(cb);
+      return () => {
+        mockWebnovelListeners.delete(cb);
+      };
+    },
   };
+}
+
+const mockWebnovelListeners = new Set<
+  (event: import("./types").WebnovelProgressEvent) => void
+>();
+const mockWebnovelCancelled = new Set<string>();
+
+function parseMockWebnovelUrl(raw: string): {
+  provider: import("./types").WebnovelProvider;
+  novelId: string;
+  canonicalUrl: string;
+} {
+  const trimmed = raw.trim();
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new Error("That does not look like a valid web novel URL.");
+  }
+  const host = parsed.hostname.toLowerCase();
+  const segs = parsed.pathname.split("/").filter(Boolean);
+  if ((host === "syosetu.org" || host === "www.syosetu.org") && segs[0] === "novel" && /^\d+$/.test(segs[1] ?? "")) {
+    return {
+      provider: "hameln",
+      novelId: segs[1],
+      canonicalUrl: `https://syosetu.org/novel/${segs[1]}/`,
+    };
+  }
+  if ((host === "ncode.syosetu.com" || host === "novel18.syosetu.com") && /^n[a-z0-9]{3,13}$/i.test(segs[0] ?? "")) {
+    const provider = host === "novel18.syosetu.com" ? "narou18" : "narou";
+    const id = segs[0].toLowerCase();
+    return {
+      provider,
+      novelId: id,
+      canonicalUrl: `https://${host}/${id}/`,
+    };
+  }
+  throw new Error(
+    "Unsupported site. Enter a link from syosetu.org, ncode.syosetu.com, or novel18.syosetu.com.",
+  );
 }
 
 let mockHoshiAndroidConfig: import("./types").HoshiAndroidConfig = {

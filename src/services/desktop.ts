@@ -46,6 +46,7 @@ import type {
   Unit,
   UpdateWorkInput,
   UpsertUnitInput,
+  WebnovelProgressEvent,
   WorkDetail,
   WorkTelemetrySummary,
 } from "./types";
@@ -844,6 +845,26 @@ export function createDesktopServices(): AppServices {
     },
     exportHoshiAndroidArchive(input = {}) {
       return invoke("export_hoshi_android_archive_cmd", { input });
+    },
+    inspectWebnovelUrl(url) {
+      return invoke("inspect_webnovel_url_cmd", { url });
+    },
+    downloadWebnovel(request) {
+      return invoke("download_webnovel_cmd", { request });
+    },
+    checkWebnovelUpdates(workUid) {
+      return invoke("check_webnovel_updates_cmd", { workUid });
+    },
+    updateWebnovel(request) {
+      return invoke("update_webnovel_cmd", { request });
+    },
+    cancelWebnovelJob(jobId) {
+      return invoke("cancel_webnovel_job_cmd", { jobId });
+    },
+    async subscribeWebnovelProgress(cb) {
+      return listen<WebnovelProgressEvent>("kyaru://webnovel-progress", (event) => {
+        cb(event.payload);
+      });
     },
   };
 }

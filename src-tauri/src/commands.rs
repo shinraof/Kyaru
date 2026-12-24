@@ -2212,3 +2212,44 @@ pub async fn export_hoshi_android_archive_cmd(
 ) -> Result<crate::hoshi_android::ExportHoshiArchiveResult, DbError> {
     crate::hoshi_android::export_hoshi_android_archive(db.inner(), input).await
 }
+
+#[tauri::command]
+pub async fn inspect_webnovel_url_cmd(
+    webnovels: State<'_, crate::webnovel::WebnovelController>,
+    url: String,
+) -> Result<crate::webnovel::WebnovelInspectResult, DbError> {
+    webnovels.inspect_url(&url).await
+}
+
+#[tauri::command]
+pub async fn download_webnovel_cmd(
+    webnovels: State<'_, crate::webnovel::WebnovelController>,
+    request: crate::webnovel::WebnovelDownloadRequest,
+) -> Result<crate::webnovel::WebnovelDownloadResult, DbError> {
+    webnovels.download_and_import(request).await
+}
+
+#[tauri::command]
+pub async fn check_webnovel_updates_cmd(
+    webnovels: State<'_, crate::webnovel::WebnovelController>,
+    work_uid: String,
+) -> Result<crate::webnovel::WebnovelCheckUpdateResult, DbError> {
+    webnovels.check_for_updates(&work_uid).await
+}
+
+#[tauri::command]
+pub async fn update_webnovel_cmd(
+    webnovels: State<'_, crate::webnovel::WebnovelController>,
+    request: crate::webnovel::WebnovelUpdateRequest,
+) -> Result<crate::webnovel::WebnovelDownloadResult, DbError> {
+    webnovels.update_work(request).await
+}
+
+#[tauri::command]
+pub fn cancel_webnovel_job_cmd(
+    webnovels: State<'_, crate::webnovel::WebnovelController>,
+    job_id: String,
+) -> bool {
+    webnovels.cancel_job(&job_id)
+}
+

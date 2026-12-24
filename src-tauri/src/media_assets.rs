@@ -326,6 +326,14 @@ pub struct BookshelfWork {
     pub is_finished: bool,
     pub bound_unit_count: usize,
     pub units: Vec<BookshelfUnit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webnovel_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webnovel_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webnovel_chapters_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webnovel_include_notes: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1962,6 +1970,7 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
         subcategory: String,
         description: String,
         work_cover_blob_sha256: Option<String>,
+        work_extra_data_json: String,
         work_updated_at: i64,
         unit: Unit,
     }
@@ -1974,6 +1983,7 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
             w.subcategory AS subcategory,
             w.description AS description,
             w.cover_blob_sha256 AS work_cover_blob_sha256,
+            w.extra_data AS work_extra_data_json,
             w.updated_at AS work_updated_at,
             u.id, u.uid, u.work_id, u.work_uid, u.unit_kind, u.sort_index,
             u.number_label, u.title, u.character_count, u.page_count,
@@ -1997,6 +2007,7 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
                 subcategory: row.get("subcategory")?,
                 description: row.get("description")?,
                 work_cover_blob_sha256: row.get("work_cover_blob_sha256")?,
+                work_extra_data_json: row.get("work_extra_data_json")?,
                 work_updated_at: row.get("work_updated_at")?,
                 unit,
             })
@@ -2010,6 +2021,7 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
         subcategory: String,
         description: String,
         cover_blob_sha256: Option<String>,
+        extra_data_json: String,
         updated_at: i64,
         units: Vec<(BookshelfUnit, i64, String)>, // (unit, recency_ts, short_label)
     }
@@ -2121,6 +2133,7 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
                 subcategory: raw.subcategory,
                 description: raw.description,
                 cover_blob_sha256: raw.work_cover_blob_sha256,
+                extra_data_json: raw.work_extra_data_json,
                 updated_at: raw.work_updated_at,
                 units: Vec::new(),
             }
@@ -2206,6 +2219,23 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
             )
         };
 
+        let extra_map: BTreeMap<String, String> =
+            serde_json::from_str(&acc.extra_data_json).unwrap_or_default();
+        let webnovel_url = extra_map
+            .get(crate::webnovel::EXTRA_KEY_URL)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let webnovel_provider = extra_map
+            .get(crate::webnovel::EXTRA_KEY_PROVIDER)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let webnovel_chapters_count = extra_map
+            .get(crate::webnovel::EXTRA_KEY_CHAPTERS_COUNT)
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let webnovel_include_notes = extra_map
+            .get(crate::webnovel::EXTRA_KEY_INCLUDE_NOTES)
+            .map(|s| s.trim() != "false");
+
         result.push(BookshelfWork {
             uid: acc.uid,
             title: acc.title,
@@ -2222,6 +2252,10 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
             is_finished: all_finished,
             bound_unit_count,
             units: acc.units.into_iter().map(|(u, _, _)| u).collect(),
+            webnovel_provider,
+            webnovel_url,
+            webnovel_chapters_count,
+            webnovel_include_notes,
         });
     }
 

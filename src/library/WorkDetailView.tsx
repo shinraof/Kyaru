@@ -59,6 +59,7 @@ import {
 } from "./extraData";
 import { ReadingSpeedModal } from "./ReadingSpeedModal";
 import { toWorkSummary } from "./workSummary";
+import { WebnovelUpdateControl } from "../reader/WebnovelUpdateControl";
 
 interface NavigationWorkItem {
   uid: string;
@@ -846,6 +847,25 @@ export function WorkDetailView({
                     </span>
                   )}
                 </div>
+
+                {work.extraData?.webnovel_url && (
+                  <div className="mt-3 border-t border-[var(--m3-outline-variant)]/40 pt-2.5">
+                    <WebnovelUpdateControl
+                      services={services}
+                      workUid={work.uid}
+                      provider={work.extraData.webnovel_provider ?? null}
+                      url={work.extraData.webnovel_url}
+                      chaptersCount={
+                        work.extraData.webnovel_chapters_count
+                          ? Number.parseInt(work.extraData.webnovel_chapters_count, 10) || null
+                          : null
+                      }
+                      onUpdated={() => {
+                        void loadDetail();
+                      }}
+                    />
+                  </div>
+                )}
 
                 {siblingVariants.length > 1 && onSelectWork && (
                   <div className="mt-2.5 flex flex-wrap items-center gap-1.5">

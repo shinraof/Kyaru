@@ -62,6 +62,7 @@ pub(crate) struct AppState {
     pub(crate) media_assets: MediaAssetStore,
     pub(crate) epub_cache: crate::epub::EpubCache,
     pub(crate) manga_cache: crate::manga::MangaCache,
+    pub(crate) webnovels: crate::webnovel::WebnovelController,
     pub(crate) telemetry: TelemetryRuntime,
     pub(crate) sync: crate::sync::SyncController,
     pub(crate) hachidori_root: std::path::PathBuf,
@@ -255,19 +256,29 @@ pub fn build_router_with_services(
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap_or_default();
-    let hachidori_root = db
+    let app_data_root = db
         .path()
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| FsPath::new("."))
-        .join("hachidori");
+        .to_path_buf();
+    let hachidori_root = app_data_root.join("hachidori");
     let hachidori_token = crate::hachidori::new_session_token();
+    let epub_cache = crate::epub::EpubCache::new();
+    let webnovels = crate::webnovel::WebnovelController::new(
+        app_data_root,
+        db.clone(),
+        media_assets.clone(),
+        covers.clone(),
+        epub_cache.clone(),
+    );
     let state = AppState {
         db,
         covers,
         media_assets,
-        epub_cache: crate::epub::EpubCache::new(),
+        epub_cache,
         manga_cache: crate::manga::MangaCache::new(),
+        webnovels,
         telemetry,
         sync,
         hachidori_root: hachidori_root.clone(),
@@ -447,6 +458,15 @@ pub fn build_router_with_services(
                 "/api/v1/units/{uid}/epub/chapters/{chapter_index}",
                 get(load_unit_epub_chapter_handler),
             )
+            .route("/api/v1/webnovel/inspect", post(inspect_webnovel_url_handler))
+            .route("/api/v1/webnovel/download", post(download_webnovel_handler))
+            .route(
+                "/api/v1/webnovel/check-updates",
+                post(check_webnovel_updates_handler),
+            )
+            .route("/api/v1/webnovel/update", post(update_webnovel_handler))
+            .route("/api/v1/webnovel/cancel", post(cancel_webnovel_job_handler))
+            .route("/api/v1/ws/webnovel", get(ws_webnovel_progress_handler))
             .route(
                 "/api/v1/units/{uid}/epub/resource",
                 get(read_unit_epub_resource_query_handler),
@@ -3633,6 +3653,96 @@ async fn import_youtube_video_handler(
 ) -> Result<Json<crate::video::YoutubeImportResult>, ApiError> {
     let res = crate::video::import_youtube_video(&state.db, &state.media_assets, req).await?;
     Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebnovelInspectPayload {
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebnovelWorkPayload {
+    work_uid: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebnovelCancelPayload {
+    job_id: String,
+}
+
+async fn inspect_webnovel_url_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<WebnovelInspectPayload>,
+) -> Result<Json<crate::webnovel::WebnovelInspectResult>, ApiError> {
+    let res = state.webnovels.inspect_url(&payload.url).await?;
+    Ok(Json(res))
+}
+
+async fn download_webnovel_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::webnovel::WebnovelDownloadRequest>,
+) -> Result<Json<crate::webnovel::WebnovelDownloadResult>, ApiError> {
+    let res = state.webnovels.download_and_import(req).await?;
+    Ok(Json(res))
+}
+
+async fn check_webnovel_updates_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<WebnovelWorkPayload>,
+) -> Result<Json<crate::webnovel::WebnovelCheckUpdateResult>, ApiError> {
+    let res = state.webnovels.check_for_updates(&payload.work_uid).await?;
+    Ok(Json(res))
+}
+
+async fn update_webnovel_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::webnovel::WebnovelUpdateRequest>,
+) -> Result<Json<crate::webnovel::WebnovelDownloadResult>, ApiError> {
+    let res = state.webnovels.update_work(req).await?;
+    Ok(Json(res))
+}
+
+async fn cancel_webnovel_job_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<WebnovelCancelPayload>,
+) -> Json<serde_json::Value> {
+    let cancelled = state.webnovels.cancel_job(&payload.job_id);
+    Json(serde_json::json!({ "cancelled": cancelled }))
+}
+
+async fn ws_webnovel_progress_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> Response {
+    ws.on_upgrade(move |mut socket: WebSocket| async move {
+        let mut rx = state.webnovels.subscribe_progress();
+        loop {
+            tokio::select! {
+                ev = rx.recv() => {
+                    match ev {
+                        Ok(progress) => {
+                            if let Ok(text) = serde_json::to_string(&progress) {
+                                if socket.send(Message::Text(text.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+                msg = socket.recv() => {
+                    match msg {
+                        Some(Ok(Message::Close(_))) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]

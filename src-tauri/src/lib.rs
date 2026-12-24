@@ -25,6 +25,7 @@ pub mod torrent;
 pub mod video;
 pub mod watch_mining;
 pub mod web_api;
+pub mod webnovel;
 
 use tauri::http::{header, Method, Request, Response, StatusCode};
 use tauri::{Emitter, Manager, UriSchemeContext, UriSchemeResponder};
@@ -740,12 +741,36 @@ pub fn run() {
                 media_assets.clone(),
                 torrents.clone(),
             );
+            let webnovels = crate::webnovel::WebnovelController::new(
+                app_data_dir.clone(),
+                db.clone(),
+                media_assets.clone(),
+                covers.clone(),
+                epub_cache.clone(),
+            );
+            #[cfg(desktop)]
+            webnovels.set_app_handle(app.handle().clone());
+            let wn_events = app.handle().clone();
+            let mut wn_rx = webnovels.subscribe_progress();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match wn_rx.recv().await {
+                        Ok(progress) => {
+                            let _ = wn_events.emit("kyaru://webnovel-progress", &progress);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+
             app.manage(db.clone());
             app.manage(covers);
             app.manage(media_assets);
             app.manage(local_media_server);
             app.manage(epub_cache);
             app.manage(manga_cache);
+            app.manage(webnovels);
             app.manage(telemetry.clone());
             app.manage(sync);
             let mut mpv_resource_dirs = Vec::new();
@@ -946,6 +971,11 @@ pub fn run() {
             commands::run_hoshi_android_sync_cmd,
             commands::import_hoshi_android_archive_cmd,
             commands::export_hoshi_android_archive_cmd,
+            commands::inspect_webnovel_url_cmd,
+            commands::download_webnovel_cmd,
+            commands::check_webnovel_updates_cmd,
+            commands::update_webnovel_cmd,
+            commands::cancel_webnovel_job_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Kyaru")

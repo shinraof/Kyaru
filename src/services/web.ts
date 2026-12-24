@@ -39,6 +39,7 @@ import type {
   Unit,
   UpdateWorkInput,
   UpsertUnitInput,
+  WebnovelProgressEvent,
   WorkDetail,
   WorkTelemetrySummary,
 } from "./types";
@@ -1165,6 +1166,52 @@ export function createWebServices(baseUrl = ""): AppServices {
         method: "POST",
         body: JSON.stringify(input),
       });
+    },
+    inspectWebnovelUrl(url) {
+      return requestJson(api("/webnovel/inspect"), {
+        method: "POST",
+        body: JSON.stringify({ url }),
+      });
+    },
+    downloadWebnovel(request) {
+      return requestJson(api("/webnovel/download"), {
+        method: "POST",
+        body: JSON.stringify(request),
+      });
+    },
+    checkWebnovelUpdates(workUid) {
+      return requestJson(api("/webnovel/check-updates"), {
+        method: "POST",
+        body: JSON.stringify({ workUid }),
+      });
+    },
+    updateWebnovel(request) {
+      return requestJson(api("/webnovel/update"), {
+        method: "POST",
+        body: JSON.stringify(request),
+      });
+    },
+    async cancelWebnovelJob(jobId) {
+      const res = await requestJson<{ cancelled: boolean }>(api("/webnovel/cancel"), {
+        method: "POST",
+        body: JSON.stringify({ jobId }),
+      });
+      return Boolean(res?.cancelled);
+    },
+    async subscribeWebnovelProgress(cb) {
+      const origin = baseUrl || window.location.origin;
+      const wsUrl = `${origin.replace(/^http/i, "ws")}/api/v1/ws/webnovel`;
+      const ws = new WebSocket(wsUrl);
+      ws.onmessage = (ev) => {
+        try {
+          cb(JSON.parse(String(ev.data)) as WebnovelProgressEvent);
+        } catch {
+          // ignore malformed frames
+        }
+      };
+      return () => {
+        ws.close();
+      };
     },
   };
 }

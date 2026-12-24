@@ -722,6 +722,20 @@ export interface AppServices {
   exportHoshiAndroidArchive(
     input?: ExportHoshiArchiveInput,
   ): Promise<ExportHoshiArchiveResult>;
+
+  // Webnovel EPUB importer (Hameln & Shousetsuka ni Narou)
+  inspectWebnovelUrl(url: string): Promise<WebnovelInspectResult>;
+  downloadWebnovel(
+    request: WebnovelDownloadRequest,
+  ): Promise<WebnovelDownloadResult>;
+  checkWebnovelUpdates(workUid: string): Promise<WebnovelCheckUpdateResult>;
+  updateWebnovel(
+    request: WebnovelUpdateRequest,
+  ): Promise<WebnovelDownloadResult>;
+  cancelWebnovelJob(jobId: string): Promise<boolean>;
+  subscribeWebnovelProgress(
+    cb: (event: WebnovelProgressEvent) => void,
+  ): Promise<() => void>;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -1941,6 +1955,10 @@ export interface BookshelfWork {
   isFinished: boolean;
   boundUnitCount: number;
   units: BookshelfUnit[];
+  webnovelProvider?: string | null;
+  webnovelUrl?: string | null;
+  webnovelChaptersCount?: number | null;
+  webnovelIncludeNotes?: boolean | null;
 }
 
 export interface MokuroCatalogGenreCount {
@@ -2634,6 +2652,92 @@ export interface HoshiAndroidSyncReport {
   warnings: string[];
 }
 
+// ---------------------------------------------------------------------------
+// Webnovel EPUB Importer (Hameln & Shousetsuka ni Narou)
+// ---------------------------------------------------------------------------
 
+export type WebnovelProvider = "hameln" | "narou" | "narou18";
 
+export interface WebnovelChapterEntry {
+  number: number;
+  title: string;
+  url: string;
+  arc: string | null;
+  updatedAt: string | null;
+}
 
+export interface WebnovelInspectResult {
+  provider: WebnovelProvider;
+  novelId: string;
+  canonicalUrl: string;
+  title: string;
+  author: string;
+  description: string;
+  chapterCount: number;
+  status: string | null;
+  isShortStory: boolean;
+  chapters: WebnovelChapterEntry[];
+  matchedWorkUid: string | null;
+  matchedWorkTitle: string | null;
+  existingChapterCount: number | null;
+  existingIncludeNotes: boolean | null;
+}
+
+export interface WebnovelDownloadRequest {
+  url: string;
+  jobId?: string | null;
+  workUid?: string | null;
+  workTitle?: string | null;
+  subcategory?: string | null;
+  includeNotes: boolean;
+}
+
+export type WebnovelProgressStage =
+  | "inspecting"
+  | "awaiting_verification"
+  | "downloading"
+  | "building"
+  | "importing"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface WebnovelProgressEvent {
+  jobId: string;
+  stage: WebnovelProgressStage | string;
+  current: number;
+  total: number;
+  chapterTitle: string | null;
+  message: string | null;
+  workUid: string | null;
+  unitUid: string | null;
+}
+
+export interface WebnovelDownloadResult {
+  jobId: string;
+  workUid: string;
+  unitUid: string;
+  title: string;
+  chaptersDownloaded: number;
+  totalChapters: number;
+  newChaptersAdded: number;
+  createdWork: boolean;
+}
+
+export interface WebnovelCheckUpdateResult {
+  workUid: string;
+  provider: WebnovelProvider;
+  novelId: string;
+  canonicalUrl: string;
+  localChapters: number;
+  remoteChapters: number;
+  newChaptersCount: number;
+  latestChapterTitle: string | null;
+  includeNotes: boolean;
+}
+
+export interface WebnovelUpdateRequest {
+  workUid: string;
+  jobId?: string | null;
+  includeNotes?: boolean | null;
+}

@@ -617,6 +617,36 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.exportHoshiAndroidArchive(input);
       }),
+    inspectWebnovelUrl: (url) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.inspectWebnovelUrl(url);
+      }),
+    downloadWebnovel: (request) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.downloadWebnovel(request);
+      }),
+    checkWebnovelUpdates: (workUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.checkWebnovelUpdates(workUid);
+      }),
+    updateWebnovel: (request) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.updateWebnovel(request);
+      }),
+    cancelWebnovelJob: (jobId) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.cancelWebnovelJob(jobId);
+      }),
+    subscribeWebnovelProgress: (cb) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.subscribeWebnovelProgress(cb);
+      }),
   };
 }
 
