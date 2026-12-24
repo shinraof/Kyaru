@@ -212,6 +212,12 @@ pub struct LibMpv {
         format: mpv_format,
         data: *mut c_void,
     ) -> c_int,
+    pub get_property: unsafe extern "C" fn(
+        ctx: *mut mpv_handle,
+        name: *const c_char,
+        format: mpv_format,
+        data: *mut c_void,
+    ) -> c_int,
     pub command: unsafe extern "C" fn(ctx: *mut mpv_handle, args: *mut *const c_char) -> c_int,
     pub command_async: unsafe extern "C" fn(
         ctx: *mut mpv_handle,
@@ -377,6 +383,7 @@ impl LibMpv {
             set_option_string: sym!(b"mpv_set_option_string\0"),
             set_property_string: sym!(b"mpv_set_property_string\0"),
             set_property_async: sym!(b"mpv_set_property_async\0"),
+            get_property: sym!(b"mpv_get_property\0"),
             command: sym!(b"mpv_command\0"),
             command_async: sym!(b"mpv_command_async\0"),
             command_node: sym!(b"mpv_command_node\0"),

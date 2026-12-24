@@ -33,7 +33,7 @@ use crate::mpv::ffi::{
     mpv_event_end_file, mpv_event_property, mpv_handle, mpv_node, mpv_node_u, LibMpv,
     MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE, MPV_EVENT_PROPERTY_CHANGE,
     MPV_EVENT_SHUTDOWN, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_NODE,
-    MPV_FORMAT_NODE_ARRAY, MPV_FORMAT_NODE_MAP, MPV_FORMAT_STRING,
+    MPV_FORMAT_NODE_ARRAY, MPV_FORMAT_NODE_MAP, MPV_FORMAT_NONE, MPV_FORMAT_STRING,
 };
 use crate::mpv::stream_cb::{open_ro_cb, TorrentStreamRegistry};
 use crate::mpv::surface::{create_platform_surface, NativeVideoSurface, SurfaceRect};
@@ -499,8 +499,21 @@ impl NativeVideoController {
                         MPV_EVENT_NONE => continue,
                         MPV_EVENT_SHUTDOWN => break,
                         MPV_EVENT_FILE_LOADED => {
+                            let mut paused_flag: c_int = 0;
+                            let got_pause = unsafe {
+                                (thread_lib.get_property)(
+                                    ctx,
+                                    c"pause".as_ptr(),
+                                    MPV_FORMAT_FLAG,
+                                    (&mut paused_flag as *mut c_int) as *mut c_void,
+                                )
+                            } == 0;
                             if let Ok(mut st) = thread_state.lock() {
                                 st.loaded = true;
+                                st.eof_reached = false;
+                                if got_pause {
+                                    st.paused = paused_flag != 0;
+                                }
                                 st.error = None;
                                 let _ = thread_events.send(st.clone());
                             }
@@ -624,13 +637,17 @@ impl NativeVideoController {
             st.source_uri = Some(source_uri.to_string());
             st.is_torrent_stream = is_torrent_stream;
             st.loaded = false;
+            st.paused = false;
             st.time_pos = 0.0;
             st.duration = 0.0;
             st.eof_reached = false;
             st.live_sub_text = None;
+            st.live_sub_start = None;
+            st.live_sub_end = None;
             st.tracks.clear();
             st.error = None;
         }
+        let _ = self.set_prop_string(&inst.lib, inst.handle, "pause", "no");
         self.send_command(&inst.lib, inst.handle, &["loadfile", source_uri, "replace"])?;
         self.emit_state();
         Ok(NativeVideoLoadResult {
@@ -681,11 +698,14 @@ impl NativeVideoController {
                 self.set_prop_string(lib, handle, "sid", &val)?;
             }
             NativeVideoCommand::Stop => {
+                let _ = self.set_prop_string(lib, handle, "pause", "yes");
                 self.send_command(lib, handle, &["stop"])?;
                 if let Ok(mut st) = self.inner.state.lock() {
                     st.loaded = false;
                     st.paused = true;
                     st.live_sub_text = None;
+                    st.live_sub_start = None;
+                    st.live_sub_end = None;
                 }
             }
         }
@@ -762,6 +782,7 @@ impl NativeVideoController {
             .and_then(|g| g.as_ref().map(Arc::clone));
         if let Some(inst) = inst {
             inst.stream_registry.cancel_all();
+            let _ = self.set_prop_string(&inst.lib, inst.handle, "pause", "yes");
             let _ = self.send_command(&inst.lib, inst.handle, &["stop"]);
         }
         let _ = self.inner.surface.unmount(window);
@@ -879,8 +900,35 @@ unsafe fn apply_property_change(
     format: i32,
     data: *mut c_void,
 ) -> bool {
-    if data.is_null() {
-        return false;
+    if format == MPV_FORMAT_NONE || data.is_null() {
+        return match name {
+            "sub-text" => {
+                let changed = st.live_sub_text.is_some();
+                st.live_sub_text = None;
+                changed
+            }
+            "sub-start" => {
+                let changed = st.live_sub_start.is_some();
+                st.live_sub_start = None;
+                changed
+            }
+            "sub-end" => {
+                let changed = st.live_sub_end.is_some();
+                st.live_sub_end = None;
+                changed
+            }
+            "sid" => {
+                let changed = st.subtitle_track_id.is_some();
+                st.subtitle_track_id = None;
+                changed
+            }
+            "aid" => {
+                let changed = st.audio_track_id.is_some();
+                st.audio_track_id = None;
+                changed
+            }
+            _ => false,
+        };
     }
     match (name, format) {
         ("time-pos", MPV_FORMAT_DOUBLE) => {
@@ -1075,5 +1123,29 @@ mod tests {
     fn rejects_invalid_frame_dimensions() {
         assert!(encode_bgra_frame_to_webp_data_url(&[], 0, 10, 0, 1280).is_err());
         assert!(encode_bgra_frame_to_webp_data_url(&[0u8; 4], 4, 4, 16, 1280).is_err());
+    }
+
+    #[test]
+    fn clears_live_subtitle_and_track_ids_on_mpv_format_none() {
+        let mut st = NativeVideoState {
+            live_sub_text: Some("旅の始まり".into()),
+            live_sub_start: Some(1.0),
+            live_sub_end: Some(4.0),
+            subtitle_track_id: Some(2),
+            audio_track_id: Some(1),
+            ..NativeVideoState::default()
+        };
+        unsafe {
+            assert!(apply_property_change(&mut st, "sub-text", MPV_FORMAT_NONE, std::ptr::null_mut()));
+            assert!(apply_property_change(&mut st, "sub-start", MPV_FORMAT_NONE, std::ptr::null_mut()));
+            assert!(apply_property_change(&mut st, "sub-end", MPV_FORMAT_NONE, std::ptr::null_mut()));
+            assert!(apply_property_change(&mut st, "sid", MPV_FORMAT_NONE, std::ptr::null_mut()));
+            assert!(apply_property_change(&mut st, "aid", MPV_FORMAT_NONE, std::ptr::null_mut()));
+        }
+        assert!(st.live_sub_text.is_none());
+        assert!(st.live_sub_start.is_none());
+        assert!(st.live_sub_end.is_none());
+        assert!(st.subtitle_track_id.is_none());
+        assert!(st.audio_track_id.is_none());
     }
 }

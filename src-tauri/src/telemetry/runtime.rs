@@ -231,12 +231,21 @@ pub struct TelemetryRuntime {
 
 impl TelemetryRuntime {
     pub fn new(db: DbHandle) -> Self {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            return Self::new_with_handle(db, handle);
+        }
         let (tx, _) = broadcast::channel(128);
-        let nlp = if tokio::runtime::Handle::try_current().is_ok() {
-            Some(crate::nlp::NlpWorker::spawn(db.clone()))
-        } else {
-            None
-        };
+        Self {
+            db,
+            state: Arc::new(Mutex::new(None)),
+            tx,
+            nlp: None,
+        }
+    }
+
+    pub fn new_with_handle(db: DbHandle, handle: tokio::runtime::Handle) -> Self {
+        let (tx, _) = broadcast::channel(128);
+        let nlp = Some(crate::nlp::NlpWorker::spawn_on(db.clone(), handle));
         Self {
             db,
             state: Arc::new(Mutex::new(None)),

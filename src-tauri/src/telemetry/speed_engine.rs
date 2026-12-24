@@ -88,7 +88,7 @@ impl SessionAccumulator {
             seen_cues: HashSet::new(),
             breaks: Vec::new(),
             standalone_lookups: Vec::new(),
-            clock_paced: false,
+            clock_paced: category.is_clock_paced(),
             heartbeat_active_seconds: 0.0,
             heartbeat_media_seconds: 0.0,
             heartbeat_raw_seconds: 0.0,
@@ -535,6 +535,29 @@ mod tests {
         assert_eq!(totals.characters_read, 5, "replayed cue must not double-count chars");
         assert!((totals.active_reading_seconds - 20.0).abs() < 1e-6);
         assert!((totals.media_duration_seconds - 22.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn watching_credits_subtitle_lines_before_first_heartbeat() {
+        let cfg = TelemetryConfig::default();
+        let mut acc = SessionAccumulator::new(MediaCategory::Watching);
+        let (applied, replay) = acc.upsert_reading_event(
+            "c1".into(),
+            10_000,
+            "旅の始まり",
+            5,
+            0,
+            Some(5_000),
+            1,
+        );
+        assert!(applied);
+        assert!(!replay);
+
+        let totals = acc.compute_totals(&cfg);
+        assert!(totals.clock_paced);
+        assert_eq!(totals.lines_count, 1);
+        assert_eq!(totals.characters_read, 5);
+        assert_eq!(totals.active_reading_seconds, 0.0);
     }
 
     proptest! {

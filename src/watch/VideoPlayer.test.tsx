@@ -435,4 +435,192 @@ describe("VideoPlayer (libmpv native underlay & HTML5 fallback)", () => {
     expect(document.documentElement.getAttribute("data-native-video-active")).toBeNull();
     expect(container.querySelector("video")).not.toBeNull();
   });
+
+  it("ingests overlapping subtitle cues with mediaPositionMs and retries after transient errors", async () => {
+    const listenerRef: { current: ((s: NativeVideoState) => void) | null } = {
+      current: null,
+    };
+    const base = createMockServices();
+    const state = makeLibmpvState({ timePos: 6, paused: false, loaded: true });
+    const ingestReadingEvents = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("transient db busy"))
+      .mockImplementation(async () => base.getLiveStats());
+
+    const services: AppServices = {
+      ...base,
+      ingestReadingEvents,
+      getUnitSubtitles: vi.fn().mockResolvedValue({
+        unitUid: SAMPLE_UNIT.uid,
+        subtitleAssetUri: "sub://ep1.ass",
+        fileName: "ep1.ass",
+        format: "ass",
+        source: "external",
+        cues: [
+          { index: 0, startSeconds: 0, endSeconds: 20, text: "第一話 冒険の終わり" },
+          { index: 1, startSeconds: 5, endSeconds: 9, text: "勇者ヒンメルの死から数十年。" },
+        ],
+      }),
+      getVideoBackendCapabilities: vi.fn().mockResolvedValue({
+        activeBackend: "libmpv",
+        libmpvAvailable: true,
+        libmpvVersion: "2.3",
+        loadedPath: "/usr/lib/libmpv.so.2",
+        surfaceBackend: "gtk-glarea",
+        fallbackReason: null,
+      }),
+      nativeVideoMount: vi.fn().mockResolvedValue(state),
+      nativeVideoSetRect: vi.fn().mockResolvedValue(undefined),
+      nativeVideoLoad: vi.fn().mockResolvedValue({
+        unitUid: SAMPLE_UNIT.uid,
+        sourceUri: "/anime/frieren_01.mkv",
+        isTorrentStream: false,
+        state,
+      }),
+      nativeVideoCommand: vi.fn().mockResolvedValue(state),
+      nativeVideoUnmount: vi.fn().mockResolvedValue(undefined),
+      subscribeNativeVideoState: vi.fn().mockImplementation(async (cb) => {
+        listenerRef.current = cb;
+        return () => {
+          listenerRef.current = null;
+        };
+      }),
+    };
+
+    render(
+      <VideoPlayer
+        services={services}
+        workUid="work-frieren"
+        workTitle="葬送のフリーレン"
+        workCategory="Watching"
+        workSubcategory="Anime"
+        unit={SAMPLE_UNIT}
+        onSavePlayback={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // First attempt fails transiently and must include BOTH overlapping cues
+    await waitFor(() => {
+      expect(ingestReadingEvents).toHaveBeenCalledTimes(1);
+    });
+    expect(ingestReadingEvents.mock.calls[0][0]).toEqual([
+      {
+        workUid: "work-frieren",
+        unitUid: SAMPLE_UNIT.uid,
+        category: "Watching",
+        subcategory: "Anime",
+        rawText: "第一話 冒険の終わり",
+        mediaPositionMs: 0,
+        source: "kyaru:video",
+        externalLineId: `${SAMPLE_UNIT.uid}:cue:0`,
+      },
+      {
+        workUid: "work-frieren",
+        unitUid: SAMPLE_UNIT.uid,
+        category: "Watching",
+        subcategory: "Anime",
+        rawText: "勇者ヒンメルの死から数十年。",
+        mediaPositionMs: 5000,
+        source: "kyaru:video",
+        externalLineId: `${SAMPLE_UNIT.uid}:cue:1`,
+      },
+    ]);
+
+    // Next playback tick retries the failed batch because seenCuesRef was not poisoned
+    listenerRef.current?.({ ...state, timePos: 6.5 });
+    await waitFor(() => {
+      expect(ingestReadingEvents).toHaveBeenCalledTimes(2);
+    });
+
+    // Subsequent tick at the same cues must NOT duplicate once succeeded
+    listenerRef.current?.({ ...state, timePos: 7.0 });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(ingestReadingEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it("auto-selects Japanese subtitle track and ingests liveSubText during torrent streaming", async () => {
+    const base = createMockServices();
+    const state = makeLibmpvState({
+      isTorrentStream: true,
+      loaded: true,
+      paused: false,
+      timePos: 12.5,
+      liveSubStart: 12.2,
+      liveSubText: "十年という歳月は長い。",
+    });
+    const nativeVideoCommand = vi.fn().mockResolvedValue(state);
+    const ingestReadingEvents = vi
+      .fn()
+      .mockImplementation(async () => base.getLiveStats());
+    const extractEmbeddedUnitSubtitle = vi.fn();
+
+    const services: AppServices = {
+      ...base,
+      ingestReadingEvents,
+      getUnitSubtitles: vi.fn().mockResolvedValue({
+        unitUid: SAMPLE_UNIT.uid,
+        subtitleAssetUri: null,
+        fileName: null,
+        format: null,
+        cues: [],
+      }),
+      getVideoBackendCapabilities: vi.fn().mockResolvedValue({
+        activeBackend: "libmpv",
+        libmpvAvailable: true,
+        libmpvVersion: "2.3",
+        loadedPath: "/usr/lib/libmpv.so.2",
+        surfaceBackend: "gtk-glarea",
+        fallbackReason: null,
+      }),
+      nativeVideoMount: vi.fn().mockResolvedValue(state),
+      nativeVideoSetRect: vi.fn().mockResolvedValue(undefined),
+      nativeVideoLoad: vi.fn().mockResolvedValue({
+        unitUid: SAMPLE_UNIT.uid,
+        sourceUri: "kyaru-torrent://hash/0",
+        isTorrentStream: true,
+        state,
+      }),
+      nativeVideoCommand,
+      nativeVideoUnmount: vi.fn().mockResolvedValue(undefined),
+      subscribeNativeVideoState: vi.fn().mockResolvedValue(() => {}),
+      extractEmbeddedUnitSubtitle,
+    };
+
+    render(
+      <VideoPlayer
+        services={services}
+        workUid="work-frieren"
+        workTitle="葬送のフリーレン"
+        workCategory="Watching"
+        workSubcategory="Anime"
+        unit={SAMPLE_UNIT}
+        onSavePlayback={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(nativeVideoCommand).toHaveBeenCalledWith({
+        type: "setSubtitleTrack",
+        trackId: 1,
+      });
+    });
+    expect(extractEmbeddedUnitSubtitle).not.toHaveBeenCalled();
+
+    await waitFor(() => {
+      expect(ingestReadingEvents).toHaveBeenCalledWith([
+        {
+          workUid: "work-frieren",
+          unitUid: SAMPLE_UNIT.uid,
+          category: "Watching",
+          subcategory: "Anime",
+          rawText: "十年という歳月は長い。",
+          mediaPositionMs: 12200,
+          source: "kyaru:video",
+          externalLineId: `${SAMPLE_UNIT.uid}:live:十年という歳月は長い。`,
+        },
+      ]);
+    });
+  });
 });

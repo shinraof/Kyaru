@@ -767,6 +767,9 @@ export function SentenceCorpusBrowser({
             className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
           >
             <option value="all">Source: All</option>
+            <option value="kyaru:video">Video Player</option>
+            <option value="kyaru:epub">EPUB Reader</option>
+            <option value="kyaru:manga">Manga Reader</option>
             <option value="live">Live API</option>
             <option value="gsm_import">GSM Import</option>
             <option value="manual">Manual</option>
@@ -1194,6 +1197,7 @@ export function SentenceCorpusBrowser({
                             )}
                             {(s.source === "gsm_import" ||
                               s.source === "manual" ||
+                              s.source.startsWith("kyaru:video") ||
                               s.source.startsWith("kyaru:epub") ||
                               s.source.startsWith("kyaru:manga")) && (
                               <>

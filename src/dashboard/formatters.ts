@@ -97,6 +97,9 @@ export function formatSessionSourceLabel(source: string): string {
   if (lower === "kyaru:manga" || lower.startsWith("kyaru:manga:")) {
     return "MANGA";
   }
+  if (lower === "kyaru:video" || lower.startsWith("kyaru:video:")) {
+    return "VIDEO";
+  }
   if (lower === "manual") return "MANUAL";
   if (lower === "csv") return "CSV";
   if (lower === "gsm_import" || lower === "gsm" || lower.startsWith("gsm:")) {

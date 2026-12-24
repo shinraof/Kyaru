@@ -446,15 +446,20 @@ pub fn tokenize_reading_event_conn(
 #[derive(Clone)]
 pub struct NlpWorker {
     db: DbHandle,
+    handle: tokio::runtime::Handle,
     tx: mpsc::Sender<String>,
     draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl NlpWorker {
     pub fn spawn(db: DbHandle) -> Self {
+        Self::spawn_on(db, tokio::runtime::Handle::current())
+    }
+
+    pub fn spawn_on(db: DbHandle, handle: tokio::runtime::Handle) -> Self {
         let (tx, mut rx) = mpsc::channel::<String>(4096);
         let db_bg = db.clone();
-        tokio::spawn(async move {
+        handle.spawn(async move {
             while let Some(uid) = rx.recv().await {
                 let uid_for_read = uid.clone();
                 let row = db_bg
@@ -482,6 +487,7 @@ impl NlpWorker {
         });
         Self {
             db,
+            handle,
             tx,
             draining: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -501,7 +507,7 @@ impl NlpWorker {
             return;
         }
         let worker = self.clone();
-        tokio::spawn(async move {
+        self.handle.spawn(async move {
             struct ResetGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
             impl Drop for ResetGuard {
                 fn drop(&mut self) {

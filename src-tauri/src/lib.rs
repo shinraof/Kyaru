@@ -664,7 +664,10 @@ pub fn run() {
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
             let media_assets = MediaAssetStore::new(app_data_dir.join("media"))
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
-            let telemetry = TelemetryRuntime::new(db.clone());
+            let telemetry = TelemetryRuntime::new_with_handle(
+                db.clone(),
+                tauri::async_runtime::handle().inner().clone(),
+            );
             let sync = crate::sync::SyncController::new(
                 app_data_dir.clone(),
                 db.clone(),

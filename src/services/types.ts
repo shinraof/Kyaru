@@ -1411,7 +1411,14 @@ export type SentenceSearchMode =
   | "substring_word"
   | "hybrid";
 
-export type SentenceSourceFilter = "all" | "live" | "gsm_import" | "manual";
+export type SentenceSourceFilter =
+  | "all"
+  | "live"
+  | "kyaru:video"
+  | "kyaru:epub"
+  | "kyaru:manga"
+  | "gsm_import"
+  | "manual";
 
 export interface SentenceSearchRequest {
   query?: string | null;

@@ -85,9 +85,12 @@ export function VideoPlayer({
   const subOverlayRef = useRef<HTMLDivElement | null>(null);
   const lastHoverScanRef = useRef<{ key: string; at: number }>({ key: "", at: 0 });
   const seenCuesRef = useRef<Set<string>>(new Set());
+  const inFlightCuesRef = useRef<Set<string>>(new Set());
   const pausedByLookupRef = useRef(false);
+  const autoSelectedNativeSubRef = useRef<string | null>(null);
   const autoExtractedUnitRef = useRef<string | null>(null);
   const userChoseSubRef = useRef(false);
+  const lastHeartbeatAtRef = useRef<number | null>(null);
 
   const [subTrack, setSubTrack] = useState<VideoSubtitleTrack | null>(null);
   const [subsHydrated, setSubsHydrated] = useState(false);
@@ -244,7 +247,9 @@ export function VideoPlayer({
     setSelectedRange(null);
     setAnnotationsByCue(new Map());
     seenCuesRef.current = new Set();
+    inFlightCuesRef.current = new Set();
     userChoseSubRef.current = false;
+    autoSelectedNativeSubRef.current = null;
     autoExtractedUnitRef.current = null;
 
     void Promise.all([
@@ -266,11 +271,12 @@ export function VideoPlayer({
 
   const cues: SubtitleCue[] = useMemo(() => subTrack?.cues ?? [], [subTrack]);
 
-  // Auto-extract the preferred Japanese (or first non-bitmap) embedded MKV
-  // subtitle track once per local unit when no external subtitles are paired.
+  // Auto-select the preferred Japanese (or first non-bitmap) embedded subtitle
+  // track in libmpv so live sub-text and telemetry stay active even while
+  // streaming a torrent, and extract full MKV cues once available locally.
   useEffect(() => {
-    if (backend !== "libmpv" || !subsHydrated || isTorrentStream) return;
-    if (userChoseSubRef.current || autoExtractedUnitRef.current === unit.uid) return;
+    if (backend !== "libmpv" || !subsHydrated) return;
+    if (userChoseSubRef.current) return;
     if (cues.length > 0 || embeddedSubtitleTracks.length === 0) return;
 
     const textTracks = embeddedSubtitleTracks.filter((t) => !t.isBitmap);
@@ -287,9 +293,15 @@ export function VideoPlayer({
     );
     if (embeddedIndex < 0) return;
 
+    if (autoSelectedNativeSubRef.current !== unit.uid) {
+      autoSelectedNativeSubRef.current = unit.uid;
+      setNativeSubtitleTrack(preferred.id);
+    }
+
+    if (isTorrentStream || autoExtractedUnitRef.current === unit.uid) return;
+
     autoExtractedUnitRef.current = unit.uid;
     let active = true;
-    setNativeSubtitleTrack(preferred.id);
     setExtractingTrackId(preferred.id);
     void services
       .extractEmbeddedUnitSubtitle(unit.uid, embeddedIndex)
@@ -347,44 +359,112 @@ export function VideoPlayer({
     };
   }, [cues, services]);
 
-  const activeCue = useMemo(() => {
-    if (cues.length === 0) return null;
+  const activeCues = useMemo(() => {
+    if (cues.length === 0) return [];
     const t = currentTime + subOffsetMs / 1000;
-    return cues.find((c) => t >= c.startSeconds && t < c.endSeconds) ?? null;
+    return cues.filter((c) => t >= c.startSeconds && t < c.endSeconds);
   }, [cues, currentTime, subOffsetMs]);
 
-  // Prefer structured external/extracted cue text; fall back to live mpv
-  // `sub-text` while streaming an incomplete MKV torrent.
-  const displayedSubText = activeCue?.text ?? liveSubText ?? null;
-  const displayedSubKey = activeCue
-    ? `${unit.uid}:cue:${activeCue.index}`
-    : liveSubText
-      ? `${unit.uid}:live:${liveSubText}`
-      : null;
+  const activeCue = useMemo(
+    () => (activeCues.length > 0 ? activeCues[activeCues.length - 1] : null),
+    [activeCues],
+  );
 
-  // Emit unique subtitle cue reading events (deduplicated against replays / A-B loops)
+  // Prefer structured external/extracted cue text (joining overlapping lines);
+  // fall back to live mpv `sub-text` while streaming an incomplete MKV torrent.
+  const displayedSubText = useMemo(() => {
+    if (activeCues.length > 0) {
+      const uniqueLines: string[] = [];
+      for (const c of activeCues) {
+        const trimmed = c.text.trim();
+        if (trimmed && !uniqueLines.includes(trimmed)) {
+          uniqueLines.push(trimmed);
+        }
+      }
+      if (uniqueLines.length > 0) {
+        return uniqueLines.join("\n");
+      }
+    }
+    const liveTrimmed = liveSubText?.trim() ?? "";
+    return liveTrimmed.length > 0 ? liveTrimmed : null;
+  }, [activeCues, liveSubText]);
+
+  // Emit unique subtitle cue reading events (deduplicated against replays / A-B loops),
+  // capturing every active cue even when ASS signs/notes overlap dialogue.
   useEffect(() => {
-    if (!displayedSubText || !displayedSubKey || !isPlaying) return;
-    if (seenCuesRef.current.has(displayedSubKey)) return;
-    seenCuesRef.current.add(displayedSubKey);
+    if (!isPlaying) return;
+    const candidates: Array<{
+      key: string;
+      rawText: string;
+      mediaPositionMs: number;
+    }> = [];
+
+    if (activeCues.length > 0) {
+      for (const cue of activeCues) {
+        const trimmed = cue.text.trim();
+        if (!trimmed) continue;
+        candidates.push({
+          key: `${unit.uid}:cue:${cue.index}`,
+          rawText: trimmed,
+          mediaPositionMs: Math.max(0, Math.round(cue.startSeconds * 1000)),
+        });
+      }
+    } else if (liveSubText && liveSubText.trim().length > 0) {
+      const trimmed = liveSubText.trim();
+      candidates.push({
+        key: `${unit.uid}:live:${trimmed}`,
+        rawText: trimmed,
+        mediaPositionMs: Math.max(
+          0,
+          Math.round((liveSubStart ?? currentTime) * 1000),
+        ),
+      });
+    }
+
+    const pending = candidates.filter(
+      (c) =>
+        !seenCuesRef.current.has(c.key) && !inFlightCuesRef.current.has(c.key),
+    );
+    if (pending.length === 0) return;
+
+    const unitAtSend = unit.uid;
+    for (const item of pending) {
+      inFlightCuesRef.current.add(item.key);
+    }
+
     void services
-      .ingestReadingEvents([
-        {
+      .ingestReadingEvents(
+        pending.map((item) => ({
           workUid,
-          unitUid: unit.uid,
+          unitUid: unitAtSend,
           category: workCategory,
           subcategory: workSubcategory,
-          rawText: displayedSubText,
+          rawText: item.rawText,
+          mediaPositionMs: item.mediaPositionMs,
           source: "kyaru:video",
-          externalLineId: displayedSubKey,
-        },
-      ])
-      .then((snap) => onLiveStats?.(snap))
-      .catch(() => {});
+          externalLineId: item.key,
+        })),
+      )
+      .then((snap) => {
+        for (const item of pending) {
+          seenCuesRef.current.add(item.key);
+        }
+        onLiveStats?.(snap);
+      })
+      .catch(() => {
+        // Leave out of seenCuesRef so transient failures can retry.
+      })
+      .finally(() => {
+        for (const item of pending) {
+          inFlightCuesRef.current.delete(item.key);
+        }
+      });
   }, [
-    displayedSubKey,
-    displayedSubText,
+    activeCues,
+    currentTime,
     isPlaying,
+    liveSubStart,
+    liveSubText,
     onLiveStats,
     services,
     unit.uid,
@@ -393,26 +473,46 @@ export function VideoPlayer({
     workUid,
   ]);
 
-  // Clock-paced Watching heartbeat every 15s while playing
+  // Clock-paced Watching heartbeat every 15s while playing, with partial flush on pause/unmount
   useEffect(() => {
-    if (!isPlaying) return;
-    const interval = window.setInterval(() => {
-      if (document.hidden) return;
+    if (!isPlaying) {
+      lastHeartbeatAtRef.current = null;
+      return;
+    }
+    lastHeartbeatAtRef.current = Date.now();
+    const sendHeartbeat = (elapsedMs: number) => {
+      if (document.hidden || elapsedMs < 1_000) return;
+      const wallDeltaMs = Math.min(30_000, Math.round(elapsedMs));
       void services
         .ingestHeartbeat({
           workUid,
           unitUid: unit.uid,
           category: workCategory,
-          wallDeltaMs: 15_000,
-          mediaDurationDeltaMs: Math.round(15_000 * playbackRate),
+          wallDeltaMs,
+          mediaDurationDeltaMs: Math.round(wallDeltaMs * playbackRate),
           playbackSpeed: playbackRate,
           paused: false,
           focused: true,
         })
         .then((snap) => onLiveStats?.(snap))
         .catch(() => {});
+    };
+
+    const interval = window.setInterval(() => {
+      const now = Date.now();
+      const prev = lastHeartbeatAtRef.current ?? now - 15_000;
+      lastHeartbeatAtRef.current = now;
+      sendHeartbeat(now - prev);
     }, 15_000);
-    return () => window.clearInterval(interval);
+
+    return () => {
+      window.clearInterval(interval);
+      if (lastHeartbeatAtRef.current != null) {
+        const elapsed = Date.now() - lastHeartbeatAtRef.current;
+        lastHeartbeatAtRef.current = null;
+        sendHeartbeat(elapsed);
+      }
+    };
   }, [
     isPlaying,
     onLiveStats,
