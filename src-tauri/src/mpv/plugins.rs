@@ -738,7 +738,10 @@ pub fn extract_curated_archive(
         if entry.is_dir() || entry.is_symlink() || entry.enclosed_name().is_none() {
             continue;
         }
-        let Some(clean_raw) = sanitize_zip_rel_path(entry.name()) else {
+        let Ok(raw_name) = entry.name() else {
+            continue;
+        };
+        let Some(clean_raw) = sanitize_zip_rel_path(&raw_name) else {
             continue;
         };
         let Some(rel) = strip_top_level_dir(&clean_raw) else {

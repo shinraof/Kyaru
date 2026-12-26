@@ -597,7 +597,10 @@ fn list_zip_subtitle_entries(zip_bytes: &[u8]) -> Result<Vec<JimakuArchiveEntry>
         if file.is_dir() || file.is_symlink() || file.enclosed_name().is_none() {
             continue;
         }
-        let Some(safe_path) = sanitize_archive_member(file.name()) else {
+        let Ok(raw_name) = file.name() else {
+            continue;
+        };
+        let Some(safe_path) = sanitize_archive_member(&raw_name) else {
             continue;
         };
         let ext = file_extension_lower(&safe_path);
@@ -661,7 +664,10 @@ fn extract_zip_subtitle_member(
         if file.is_dir() || file.is_symlink() || file.enclosed_name().is_none() {
             continue;
         }
-        if sanitize_archive_member(file.name()).as_deref() == Some(chosen.member_path.as_str()) {
+        let Ok(raw_name) = file.name() else {
+            continue;
+        };
+        if sanitize_archive_member(&raw_name).as_deref() == Some(chosen.member_path.as_str()) {
             found_idx = Some(idx);
             break;
         }

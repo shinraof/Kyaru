@@ -3635,7 +3635,7 @@ fn write_sanitized_start_tag(
         }
         let owned_val = match attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
             Ok(v) => v.into_owned(),
-            Err(_) => decode_xml_or_html_text(&String::from_utf8_lossy(&attr.value)),
+            Err(_) => decode_xml_or_html_text(&attr.value),
         };
         let val = owned_val.as_str();
 

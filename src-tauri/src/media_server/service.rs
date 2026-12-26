@@ -756,7 +756,7 @@ impl MediaServerController {
                     let tracking = if let Some(ex) = existing {
                         ex.tracking_status
                     } else if ep.watched && sync_two_way {
-                        TrackingStatus::Completed
+                        TrackingStatus::Complete
                     } else {
                         TrackingStatus::Ongoing
                     };

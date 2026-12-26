@@ -1379,7 +1379,10 @@ fn count_epub_chars(epub_bytes: &[u8]) -> i64 {
         let Ok(mut entry) = archive.by_index(i) else {
             continue;
         };
-        let name = entry.name().to_string();
+        let Ok(raw_name) = entry.name() else {
+            continue;
+        };
+        let name = raw_name.into_owned();
         if name.starts_with("OEBPS/ch_") && name.ends_with(".xhtml") {
             let mut content = String::new();
             if std::io::Read::read_to_string(&mut entry, &mut content).is_ok() {
