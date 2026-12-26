@@ -22,6 +22,7 @@ import {
   Edit3,
   Gauge,
   GitBranch,
+  GitMerge,
   ImagePlus,
   Link2,
   MoreHorizontal,
@@ -41,6 +42,7 @@ import { DiffMergeModal } from "../importers/DiffMergeModal";
 import { findRefreshableSource, type ProviderId } from "../importers";
 import type {
   AppServices,
+  MergeWorksResult,
   SessionSummary,
   TrackingStatus,
   Unit,
@@ -52,6 +54,7 @@ import type {
 import { useTheme } from "../theme/ThemeContext";
 import { CoverImage } from "./CoverImage";
 import { CreateVariantModal } from "./CreateVariantModal";
+import { MergeWorkModal } from "./MergeWorkModal";
 import { groupByTagNamespace } from "./tagGroups";
 import {
   resolveEffectiveCharacterTarget,
@@ -71,10 +74,12 @@ interface WorkDetailViewProps {
   services: AppServices;
   workUid: string;
   latestDetail?: WorkDetail | null;
+  allWorks?: WorkSummary[];
   navigationWorks?: NavigationWorkItem[];
   siblingVariants?: WorkSummary[];
   onSelectWork?: (workUid: string) => void;
   onVariantCreated?: (detail: WorkDetail) => void;
+  onWorkMerged?: (result: MergeWorksResult) => void;
   onSessionsChanged?: () => void;
   onBack: () => void;
   onEditWork: (detail: WorkDetail) => void;
@@ -112,10 +117,12 @@ export function WorkDetailView({
   services,
   workUid,
   latestDetail,
+  allWorks,
   navigationWorks = [],
   siblingVariants = [],
   onSelectWork,
   onVariantCreated,
+  onWorkMerged,
   onSessionsChanged,
   onBack,
   onEditWork,
@@ -131,6 +138,7 @@ export function WorkDetailView({
   const [showSpeedModal, setShowSpeedModal] = useState(false);
   const [speedSaving, setSpeedSaving] = useState(false);
   const [showVariantModal, setShowVariantModal] = useState(false);
+  const [showMergeModal, setShowMergeModal] = useState(false);
   const [showOverflowMenu, setShowOverflowMenu] = useState(false);
   const overflowRef = useRef<HTMLDivElement>(null);
   const [quickBusy, setQuickBusy] = useState(false);
@@ -664,6 +672,19 @@ export function WorkDetailView({
                   >
                     <GitBranch className="h-4 w-4" />
                     <span>Create Variant</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={allWorks !== undefined && allWorks.length < 2}
+                    onClick={() => {
+                      setShowOverflowMenu(false);
+                      setShowMergeModal(true);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+                  >
+                    <GitMerge className="h-4 w-4" />
+                    <span>Merge Works</span>
                   </button>
                   {showSpeedButton && (
                     <button
@@ -1510,6 +1531,27 @@ export function WorkDetailView({
           }
           onConfirm={handleCreateVariant}
           onClose={() => setShowVariantModal(false)}
+        />
+      )}
+      {showMergeModal && detail && (
+        <MergeWorkModal
+          services={services}
+          initialWork={
+            allWorks?.find((w) => w.uid === detail.work.uid) ??
+            toWorkSummary(detail)
+          }
+          allWorks={allWorks}
+          onMerged={(result) => {
+            setShowMergeModal(false);
+            if (result.targetWork.work.uid === workUid) {
+              setDetail(result.targetWork);
+              onDetailChange(result.targetWork);
+              onTitleChange(result.targetWork.work.title);
+              void loadDetail();
+            }
+            onWorkMerged?.(result);
+          }}
+          onClose={() => setShowMergeModal(false)}
         />
       )}
       {importModalSource.open && (

@@ -28,6 +28,8 @@ import type {
   MangaVolumeManifest,
   ManualSessionInput,
   MediaAssetInfo,
+  MergeWorksInput,
+  MergeWorksResult,
   MiningEventInput,
   ReadingEventInput,
   RelinkWorkAssetsResult,
@@ -125,6 +127,12 @@ export function createWebServices(baseUrl = ""): AppServices {
     deleteWork(workUid: string): Promise<void> {
       return requestJson<void>(api(`/works/${encodeURIComponent(workUid)}`), {
         method: "DELETE",
+      });
+    },
+    mergeWorks(input: MergeWorksInput): Promise<MergeWorksResult> {
+      return requestJson<MergeWorksResult>(api("/works/merge"), {
+        method: "POST",
+        body: JSON.stringify(input),
       });
     },
     upsertUnit(input: UpsertUnitInput): Promise<Unit> {

@@ -1,4 +1,11 @@
-import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type RefObject,
+} from "react";
+import { createPortal } from "react-dom";
 import { Plus, RotateCcw, Tag as TagIcon, Trash2, X } from "lucide-react";
 import type {
   MediaCategory,
@@ -30,6 +37,7 @@ const TRACKING_STATUS_CHIPS: TrackingStatus[] = [
 ];
 
 interface FilterBuilderProps {
+  anchorRef?: RefObject<HTMLElement | null>;
   selectedCategories: MediaCategory[];
   selectedTrackingStatuses: TrackingStatus[];
   selectedTagUids: string[];
@@ -97,6 +105,7 @@ function parseField(raw: string): FilterField {
 }
 
 export function FilterBuilder({
+  anchorRef,
   selectedCategories,
   selectedTrackingStatuses,
   selectedTagUids,
@@ -130,7 +139,7 @@ export function FilterBuilder({
 
   useLayoutEffect(() => {
     const updatePosition = () => {
-      const anchor = panelRef.current?.parentElement;
+      const anchor = anchorRef?.current ?? panelRef.current?.parentElement;
       if (!anchor) return;
       const rect = anchor.getBoundingClientRect();
       const margin = 12;
@@ -152,7 +161,7 @@ export function FilterBuilder({
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
     };
-  }, []);
+  }, [anchorRef]);
 
   const handleTagSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -187,9 +196,12 @@ export function FilterBuilder({
     onChange(rules.filter((r) => r.id !== id));
   };
 
-  return (
+  const panel = (
     <div
       ref={panelRef}
+      data-filter-popover="true"
+      onClick={(e) => e.stopPropagation()}
+      onMouseDown={(e) => e.stopPropagation()}
       style={
         pos
           ? {
@@ -204,7 +216,7 @@ export function FilterBuilder({
               maxWidth: "calc(100vw - 24px)",
             }
       }
-      className="fixed z-40 overflow-y-auto rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-4 shadow-2xl"
+      className="fixed z-50 overflow-y-auto rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-4 shadow-2xl"
     >
       <div className="mb-3 flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold text-[var(--text-primary)]">
@@ -612,4 +624,8 @@ export function FilterBuilder({
       )}
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(panel, document.body)
+    : panel;
 }

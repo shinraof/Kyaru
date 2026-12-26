@@ -269,4 +269,138 @@ describe("LibraryView upgrades", () => {
 
     confirmSpy.mockRestore();
   });
+
+  it("portals FilterBuilder directly under document.body with fixed z-50 and handles clicks without closing or clicking through", async () => {
+    const { book } = await setupSeededLibrary();
+
+    const filtersBtn = screen.getByRole("button", { name: /^Filters/i });
+    const toolbarEl = filtersBtn.closest(".backdrop-blur-md") as HTMLElement | null;
+    expect(toolbarEl).not.toBeNull();
+    expect(toolbarEl!.className).toContain("relative");
+    expect(toolbarEl!.className).toContain("z-20");
+
+    fireEvent.click(filtersBtn);
+
+    const popoverEl = document.querySelector(
+      "[data-filter-popover='true']",
+    ) as HTMLElement | null;
+    expect(popoverEl).not.toBeNull();
+    expect(popoverEl!.parentElement).toBe(document.body);
+    expect(popoverEl!.className).toContain("fixed");
+    expect(popoverEl!.className).toContain("z-50");
+
+    // Simulate full mouseDown + click on a filter chip inside the portaled popover
+    const statusGroup = within(popoverEl!).getByRole("group", {
+      name: "Status filters",
+    });
+    const ongoingChip = within(statusGroup).getByRole("button", {
+      name: "Ongoing",
+    });
+    fireEvent.mouseDown(ongoingChip);
+    fireEvent.click(ongoingChip);
+
+    // Popover must remain open and NOT navigate into any underlying work card
+    expect(document.querySelector("[data-filter-popover='true']")).not.toBeNull();
+    expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+    expect(screen.getByRole("button", { name: /^Filters\s*1$/i })).toBeTruthy();
+
+    // Clicking outside the popover closes it
+    fireEvent.mouseDown(document.body);
+    await waitFor(() => {
+      expect(document.querySelector("[data-filter-popover='true']")).toBeNull();
+    });
+
+    // Underlying card is still clickable after closing
+    expect(screen.getByText(book.title)).toBeTruthy();
+  });
+
+  it("merges two media entries from context menu and WorkDetailView with direction swapping", async () => {
+    const { services } = await setupSeededLibrary();
+    const initialSnap = await services.getLibrarySnapshot({ includeArchived: true });
+    const bookworm = initialSnap.works.find((w) => w.uid === "work-bookworm")!;
+    const yotsuba = initialSnap.works.find((w) => w.uid === "work-yotsuba")!;
+    const initialBookwormSessions = await services.listWorkSessions(bookworm.uid, 100);
+    const initialYotsubaSessions = await services.listWorkSessions(yotsuba.uid, 100);
+
+    // 1) Open MergeWorkModal via right-click context menu on Yotsuba
+    const yotsubaCard = screen.getByText(yotsuba.title).closest("button")!;
+    fireEvent.contextMenu(yotsubaCard, { clientX: 160, clientY: 180 });
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Merge with another work..." }),
+    );
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Merge Media Entries",
+    });
+
+    // Select Bookworm from candidate list
+    const searchInput = within(dialog).getByLabelText("Search media entries to merge");
+    fireEvent.change(searchInput, { target: { value: bookworm.title } });
+    const bookwormOption = within(dialog).getByRole("option", {
+      name: new RegExp(bookworm.title),
+    });
+    fireEvent.click(bookwormOption);
+
+    // Initially Keep = Yotsuba, Merge & Remove = Bookworm; swap so Keep = Bookworm, Remove = Yotsuba
+    expect(
+      dialog.querySelector("[data-merge-slot='keep']")?.textContent,
+    ).toContain(yotsuba.title);
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Swap merge direction" }),
+    );
+    expect(
+      dialog.querySelector("[data-merge-slot='keep']")?.textContent,
+    ).toContain(bookworm.title);
+    expect(
+      dialog.querySelector("[data-merge-slot='remove']")?.textContent,
+    ).toContain(yotsuba.title);
+
+    // Confirm merge
+    fireEvent.click(within(dialog).getByRole("button", { name: "Merge Entries" }));
+
+    await waitFor(async () => {
+      expect(screen.queryByRole("dialog", { name: "Merge Media Entries" })).toBeNull();
+      expect(screen.queryByText(yotsuba.title)).toBeNull();
+      expect(screen.getByText(bookworm.title)).toBeTruthy();
+
+      const mergedDetail = await services.getWorkDetail(bookworm.uid);
+      // Yotsuba had tag-sol ("Slice of Life") which should now be on Bookworm
+      expect(mergedDetail.tags.some((t) => t.uid === "tag-sol")).toBe(true);
+      const combinedSessions = await services.listWorkSessions(bookworm.uid, 100);
+      expect(combinedSessions.length).toBe(
+        initialBookwormSessions.length + initialYotsubaSessions.length,
+      );
+    });
+
+    // 2) Open Bookworm detail view, merge it INTO Frieren via overflow menu + Swap direction,
+    //    and confirm WorkDetailView switches to the surviving target work (Frieren).
+    const frieren = initialSnap.works.find((w) => w.uid === "work-frieren")!;
+    fireEvent.click(screen.getByText(bookworm.title).closest("button")!);
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1, name: bookworm.title })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "More work actions" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Merge Works" }));
+
+    const detailDialog = await screen.findByRole("dialog", {
+      name: "Merge Media Entries",
+    });
+    const frierenOption = within(detailDialog).getByRole("option", {
+      name: new RegExp(frieren.title),
+    });
+    fireEvent.click(frierenOption);
+
+    // Swap so Bookworm is merged into Frieren (Frieren survives)
+    fireEvent.click(
+      within(detailDialog).getByRole("button", { name: "Swap merge direction" }),
+    );
+    fireEvent.click(
+      within(detailDialog).getByRole("button", { name: "Merge Entries" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1, name: frieren.title })).toBeTruthy();
+    });
+  });
 });

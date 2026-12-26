@@ -207,6 +207,22 @@ export interface WorkDetail {
   units: Unit[];
 }
 
+export interface MergeWorksInput {
+  sourceWorkUid: string;
+  targetWorkUid: string;
+}
+
+export interface MergeWorksResult {
+  targetWork: WorkDetail;
+  mergedSourceWorkUid: string;
+  movedUnits: number;
+  mergedUnits: number;
+  movedSessions: number;
+  movedMilestones: number;
+  movedEvents: number;
+  addedTags: number;
+}
+
 export type DatePrecision = "day" | "month" | "year";
 export type RangeBucket = "day" | "week" | "month" | "year";
 export type RangeGroupBy = "category" | "subcategory" | "tag" | "work";
@@ -455,6 +471,7 @@ export interface AppServices {
   updateWork(input: UpdateWorkInput): Promise<WorkDetail>;
   applyMetadataImport(input: ApplyMetadataImportInput): Promise<WorkDetail>;
   deleteWork(workUid: string): Promise<void>;
+  mergeWorks(input: MergeWorksInput): Promise<MergeWorksResult>;
   upsertUnit(input: UpsertUnitInput): Promise<Unit>;
   deleteUnit(unitUid: string): Promise<void>;
   listTags(): Promise<Tag[]>;

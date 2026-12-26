@@ -18,6 +18,12 @@ describe("Media Server integration (Jellyfin & Plex)", () => {
       expect(screen.getByText(/No media servers connected yet/i)).toBeTruthy();
     });
 
+    expect(screen.queryByRole("button", { name: /Add Server/i })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /Connect Jellyfin/i }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Connect Plex/i })).toBeTruthy();
+
     fireEvent.click(screen.getByRole("button", { name: /Connect Jellyfin/i }));
     expect(screen.queryByText(/Emby/i)).toBeNull();
 
@@ -37,6 +43,12 @@ describe("Media Server integration (Jellyfin & Plex)", () => {
       expect(screen.getByText("Living Room Jellyfin")).toBeTruthy();
     });
 
+    expect(screen.queryByRole("button", { name: /Add Server/i })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /Connect Jellyfin/i }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Connect Plex/i })).toBeTruthy();
+
     const syncToggle = screen.getByLabelText(
       /Two-way playback & watched status sync/i,
     ) as HTMLInputElement;
@@ -51,6 +63,12 @@ describe("Media Server integration (Jellyfin & Plex)", () => {
         }),
       );
     });
+
+    // Header Connect Plex button still opens the Plex guided flow when a server exists
+    fireEvent.click(screen.getByRole("button", { name: /Connect Plex/i }));
+    expect(
+      screen.getByRole("button", { name: /Start Plex Sign-In/i }),
+    ).toBeTruthy();
   });
 
   it("browses connected server libraries and imports selected episodes", async () => {

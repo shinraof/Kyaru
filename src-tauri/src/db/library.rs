@@ -10,8 +10,9 @@ use uuid::Uuid;
 use super::error::DbError;
 use super::models::{
     ApplyMetadataImportInput, CreateTagInput, CreateWorkInput, LibrarySnapshot,
-    LibrarySnapshotRequest, LibraryUiPreferences, MediaCategory, Tag, TagNamespace, TrackingStatus,
-    Unit, UnitKind, UpdateWorkInput, UpsertUnitInput, Work, WorkDetail, WorkStatus, WorkSummary,
+    LibrarySnapshotRequest, LibraryUiPreferences, MediaCategory, MergeWorksInput, MergeWorksResult,
+    Tag, TagNamespace, TrackingStatus, Unit, UnitKind, UpdateWorkInput, UpsertUnitInput, Work,
+    WorkDetail, WorkStatus, WorkSummary,
 };
 
 fn now_ms() -> i64 {
@@ -579,6 +580,421 @@ pub fn delete_work(conn: &mut Connection, work_uid: &str) -> Result<(), DbError>
     tx.execute("DELETE FROM works WHERE id = ?1", params![work_id])?;
     tx.commit()?;
     Ok(())
+}
+
+fn has_meaningful_reader_progress(p: &crate::media_assets::UnitReaderProgress) -> bool {
+    p.updated_at > 0
+        || p.percent_complete > 0.0
+        || p.last_opened_at.is_some()
+        || p.epub.is_some()
+        || p.manga.is_some()
+        || p.playback.is_some()
+        || !p.extra.is_empty()
+}
+
+fn pick_richer_reader_progress_json(target_raw: &str, source_raw: &str) -> String {
+    let tgt_trim = target_raw.trim();
+    let src_trim = source_raw.trim();
+    let tgt_empty = tgt_trim.is_empty() || tgt_trim == "{}";
+    let src_empty = src_trim.is_empty() || src_trim == "{}";
+
+    if src_empty {
+        return if tgt_empty {
+            "{}".to_string()
+        } else {
+            target_raw.to_string()
+        };
+    }
+    if tgt_empty {
+        return source_raw.to_string();
+    }
+
+    let tgt = crate::media_assets::parse_unit_progress(tgt_trim);
+    let src = crate::media_assets::parse_unit_progress(src_trim);
+
+    let tgt_has = has_meaningful_reader_progress(&tgt);
+    let src_has = has_meaningful_reader_progress(&src);
+    if !tgt_has && src_has {
+        return source_raw.to_string();
+    }
+    if tgt_has && !src_has {
+        return target_raw.to_string();
+    }
+
+    if src.updated_at > tgt.updated_at {
+        return source_raw.to_string();
+    }
+    if tgt.updated_at > src.updated_at {
+        return target_raw.to_string();
+    }
+    if src.percent_complete > tgt.percent_complete {
+        return source_raw.to_string();
+    }
+    target_raw.to_string()
+}
+
+pub fn merge_works(
+    conn: &mut Connection,
+    device_id: &str,
+    input: MergeWorksInput,
+) -> Result<MergeWorksResult, DbError> {
+    let source_uid = input.source_work_uid.trim().to_string();
+    let target_uid = input.target_work_uid.trim().to_string();
+    if source_uid.is_empty() || target_uid.is_empty() {
+        return Err(DbError::Validation(
+            "Both sourceWorkUid and targetWorkUid are required".to_string(),
+        ));
+    }
+    if source_uid == target_uid {
+        return Err(DbError::Validation(
+            "Cannot merge a work into itself".to_string(),
+        ));
+    }
+
+    let now = now_ms();
+    let tx = conn.transaction()?;
+
+    let source: Work = tx
+        .query_row(
+            "SELECT * FROM works WHERE uid = ?1",
+            params![source_uid],
+            work_from_row,
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("Source work {source_uid} not found")))?;
+
+    let target: Work = tx
+        .query_row(
+            "SELECT * FROM works WHERE uid = ?1",
+            params![target_uid],
+            work_from_row,
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound(format!("Target work {target_uid} not found")))?;
+
+    // Invalidate rollups for both works before mutating any rows.
+    invalidate_work_rollup_dates(&tx, source.id)?;
+    invalidate_work_rollup_dates(&tx, target.id)?;
+    let extra_dates: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT logical_date FROM reading_events WHERE work_id = ?1
+             UNION
+             SELECT DISTINCT logical_date FROM lookup_events WHERE work_id = ?1
+             UNION
+             SELECT DISTINCT logical_date FROM mining_events WHERE work_id = ?1
+             UNION
+             SELECT DISTINCT logical_date FROM work_daily_rollups WHERE work_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![source.id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for d in extra_dates {
+        crate::telemetry::rollups::invalidate_rollup_date(&tx, &d)?;
+    }
+
+    // Merge work metadata onto target (non-destructive: target wins when non-empty).
+    let next_description = if target.description.trim().is_empty() {
+        source.description.clone()
+    } else {
+        target.description.clone()
+    };
+    let next_cover = target
+        .cover_blob_sha256
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .or_else(|| {
+            source
+                .cover_blob_sha256
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+        });
+    let next_char_target = if target.character_count_target == 0 {
+        source.character_count_target.max(0)
+    } else {
+        target.character_count_target
+    };
+    let next_unit_target = if target.unit_count_target == 0 {
+        source.unit_count_target.max(0)
+    } else {
+        target.unit_count_target
+    };
+    let target_sub_blank = target.subcategory.trim().is_empty()
+        || target.subcategory.trim().eq_ignore_ascii_case("Unknown");
+    let source_sub_valid = !source.subcategory.trim().is_empty()
+        && !source.subcategory.trim().eq_ignore_ascii_case("Unknown");
+    let next_subcategory = if target_sub_blank && source_sub_valid {
+        source.subcategory.trim().to_string()
+    } else {
+        target.subcategory.clone()
+    };
+
+    let mut merged_extra = target.extra_data.clone();
+    for (raw_k, src_val) in &source.extra_data {
+        let k = raw_k.trim();
+        if k.is_empty() {
+            continue;
+        }
+        let lower = k.to_lowercase();
+        if let Some(existing_key) = merged_extra
+            .keys()
+            .find(|ek| ek.trim().to_lowercase() == lower)
+            .cloned()
+        {
+            let target_empty = merged_extra
+                .get(&existing_key)
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true);
+            if target_empty && !src_val.trim().is_empty() {
+                merged_extra.insert(existing_key, src_val.clone());
+            }
+        } else {
+            merged_extra.insert(k.to_string(), src_val.clone());
+        }
+    }
+    let extra_json = normalize_and_serialize_extra_data(&merged_extra)?;
+    let next_created_at = target.created_at.min(source.created_at);
+
+    tx.execute(
+        "UPDATE works SET
+            description = ?2,
+            cover_blob_sha256 = ?3,
+            character_count_target = ?4,
+            unit_count_target = ?5,
+            subcategory = ?6,
+            extra_data = ?7,
+            created_at = ?8,
+            updated_at = ?9,
+            updated_by_device_id = ?10
+         WHERE id = ?1",
+        params![
+            target.id,
+            next_description,
+            next_cover,
+            next_char_target,
+            next_unit_target,
+            next_subcategory,
+            extra_json,
+            next_created_at,
+            now,
+            device_id,
+        ],
+    )?;
+
+    // Union work_tags onto target.
+    let added_tags = tx.execute(
+        "INSERT OR IGNORE INTO work_tags (work_id, tag_id, updated_at)
+         SELECT ?1, tag_id, ?2 FROM work_tags WHERE work_id = ?3",
+        params![target.id, now, source.id],
+    )?;
+
+    // Merge or move source units onto target.
+    let max_sort: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(sort_index), -1) FROM units WHERE work_id = ?1",
+        params![target.id],
+        |r| r.get(0),
+    )?;
+    let mut next_sort_index = max_sort + 1;
+
+    let source_units: Vec<Unit> = {
+        let mut stmt = tx.prepare(
+            "SELECT * FROM units WHERE work_id = ?1 ORDER BY sort_index ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![source.id], unit_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut moved_units = 0usize;
+    let mut merged_units = 0usize;
+
+    for src_unit in source_units {
+        let matching_target: Option<Unit> = tx
+            .query_row(
+                "SELECT * FROM units
+                 WHERE work_id = ?1 AND unit_kind = ?2 AND number_label = ?3 AND title = ?4",
+                params![
+                    target.id,
+                    src_unit.unit_kind.as_str(),
+                    src_unit.number_label,
+                    src_unit.title,
+                ],
+                unit_from_row,
+            )
+            .optional()?;
+
+        if let Some(tgt_unit) = matching_target {
+            let next_chars = tgt_unit.character_count.max(src_unit.character_count);
+            let next_pages = tgt_unit.page_count.max(src_unit.page_count);
+            let next_dur = tgt_unit.duration_seconds.max(src_unit.duration_seconds);
+            let next_unit_cover = tgt_unit
+                .cover_blob_sha256
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .or_else(|| {
+                    src_unit
+                        .cover_blob_sha256
+                        .as_ref()
+                        .filter(|s| !s.trim().is_empty())
+                        .cloned()
+                });
+            let next_media_uri = tgt_unit
+                .media_asset_uri
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .or_else(|| {
+                    src_unit
+                        .media_asset_uri
+                        .as_ref()
+                        .filter(|s| !s.trim().is_empty())
+                        .cloned()
+                });
+            let next_media_sha = tgt_unit
+                .media_asset_sha256
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .or_else(|| {
+                    src_unit
+                        .media_asset_sha256
+                        .as_ref()
+                        .filter(|s| !s.trim().is_empty())
+                        .cloned()
+                });
+            let next_progress = pick_richer_reader_progress_json(
+                &tgt_unit.reader_progress_json,
+                &src_unit.reader_progress_json,
+            );
+
+            tx.execute(
+                "UPDATE units SET
+                    character_count = ?2,
+                    page_count = ?3,
+                    duration_seconds = ?4,
+                    cover_blob_sha256 = ?5,
+                    media_asset_uri = ?6,
+                    media_asset_sha256 = ?7,
+                    reader_progress_json = ?8,
+                    updated_at = ?9,
+                    updated_by_device_id = ?10
+                 WHERE id = ?1",
+                params![
+                    tgt_unit.id,
+                    next_chars,
+                    next_pages,
+                    next_dur,
+                    next_unit_cover,
+                    next_media_uri,
+                    next_media_sha,
+                    next_progress,
+                    now,
+                    device_id,
+                ],
+            )?;
+
+            tx.execute(
+                "UPDATE sessions
+                 SET unit_id = ?1, unit_uid = ?2, updated_at = ?3, updated_by_device_id = ?4
+                 WHERE unit_id = ?5 OR unit_uid = ?6",
+                params![
+                    tgt_unit.id,
+                    tgt_unit.uid,
+                    now,
+                    device_id,
+                    src_unit.id,
+                    src_unit.uid,
+                ],
+            )?;
+            tx.execute(
+                "UPDATE reading_events SET unit_id = ?1 WHERE unit_id = ?2",
+                params![tgt_unit.id, src_unit.id],
+            )?;
+            tx.execute(
+                "UPDATE lookup_events SET unit_id = ?1 WHERE unit_id = ?2",
+                params![tgt_unit.id, src_unit.id],
+            )?;
+            tx.execute(
+                "UPDATE mining_events SET unit_id = ?1 WHERE unit_id = ?2",
+                params![tgt_unit.id, src_unit.id],
+            )?;
+            tx.execute(
+                "UPDATE milestones
+                 SET unit_uid = ?1, updated_at = ?2, updated_by_device_id = ?3
+                 WHERE unit_uid = ?4",
+                params![tgt_unit.uid, now, device_id, src_unit.uid],
+            )?;
+
+            tx.execute("DELETE FROM units WHERE id = ?1", params![src_unit.id])?;
+            merged_units += 1;
+        } else {
+            tx.execute(
+                "UPDATE units
+                 SET work_id = ?1, work_uid = ?2, sort_index = ?3, updated_at = ?4, updated_by_device_id = ?5
+                 WHERE id = ?6",
+                params![
+                    target.id,
+                    target.uid,
+                    next_sort_index,
+                    now,
+                    device_id,
+                    src_unit.id,
+                ],
+            )?;
+            next_sort_index += 1;
+            moved_units += 1;
+        }
+    }
+
+    // Repoint remaining work-level references from source to target.
+    let moved_milestones = tx.execute(
+        "UPDATE milestones
+         SET work_id = ?1, work_uid = ?2, updated_at = ?3, updated_by_device_id = ?4
+         WHERE work_id = ?5",
+        params![target.id, target.uid, now, device_id, source.id],
+    )?;
+    let moved_sessions = tx.execute(
+        "UPDATE sessions
+         SET work_id = ?1, work_uid = ?2, updated_at = ?3, updated_by_device_id = ?4
+         WHERE work_id = ?5",
+        params![target.id, target.uid, now, device_id, source.id],
+    )?;
+    let moved_reading_events = tx.execute(
+        "UPDATE reading_events SET work_id = ?1 WHERE work_id = ?2",
+        params![target.id, source.id],
+    )?;
+    let moved_lookup_events = tx.execute(
+        "UPDATE lookup_events SET work_id = ?1 WHERE work_id = ?2",
+        params![target.id, source.id],
+    )?;
+    let moved_mining_events = tx.execute(
+        "UPDATE mining_events SET work_id = ?1 WHERE work_id = ?2",
+        params![target.id, source.id],
+    )?;
+    let moved_events = moved_reading_events + moved_lookup_events + moved_mining_events;
+
+    tx.execute(
+        "UPDATE words SET first_seen_work_id = ?1 WHERE first_seen_work_id = ?2",
+        params![target.id, source.id],
+    )?;
+
+    // Delete source work so trg_tombstone_works fires and leftover tags/rollups cascade-delete.
+    tx.execute("DELETE FROM works WHERE id = ?1", params![source.id])?;
+
+    let target_work = get_work_detail(&tx, &target.uid)?;
+    tx.commit()?;
+
+    Ok(MergeWorksResult {
+        target_work,
+        merged_source_work_uid: source.uid,
+        moved_units,
+        merged_units,
+        moved_sessions,
+        moved_milestones,
+        moved_events,
+        added_tags,
+    })
 }
 
 pub fn upsert_unit(
@@ -1896,5 +2312,456 @@ mod tests {
             .unwrap();
         assert_eq!(clamped_low.view_mode, "list");
         assert_eq!(clamped_low.grid_zoom, 75);
+    }
+
+    #[tokio::test]
+    async fn merge_works_merges_metadata_units_tags_history_and_tombstones_source() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("kyaru.db")).expect("open db");
+        let dev = db.device_id().to_string();
+
+        let (source_uid, target_uid, tgt_u1_uid, src_u1_uid, src_u2_uid, tag_shared_uid, tag_tgt_uid, tag_src_uid, early_created_at) = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| {
+                    let tag_shared = create_tag(
+                        conn,
+                        &dev,
+                        CreateTagInput {
+                            namespace: TagNamespace::Genre,
+                            name: "Fantasy".into(),
+                            color: "#7c3aed".into(),
+                        },
+                    )?;
+                    let tag_tgt = create_tag(
+                        conn,
+                        &dev,
+                        CreateTagInput {
+                            namespace: TagNamespace::Tag,
+                            name: "Isekai".into(),
+                            color: "#2563eb".into(),
+                        },
+                    )?;
+                    let tag_src = create_tag(
+                        conn,
+                        &dev,
+                        CreateTagInput {
+                            namespace: TagNamespace::Tag,
+                            name: "Drama".into(),
+                            color: "#dc2626".into(),
+                        },
+                    )?;
+
+                    let mut target_extra = BTreeMap::new();
+                    target_extra.insert("Difficulty".into(), "6/10".into());
+                    target_extra.insert("EmptyKey".into(), "".into());
+
+                    let target = create_work(
+                        conn,
+                        &dev,
+                        CreateWorkInput {
+                            title: "Re:Zero".into(),
+                            variant: "LN".into(),
+                            category: MediaCategory::Reading,
+                            subcategory: "Unknown".into(),
+                            status: WorkStatus::Active,
+                            tracking_status: TrackingStatus::Ongoing,
+                            language: "Japanese".into(),
+                            description: "   ".into(),
+                            cover_blob_sha256: None,
+                            character_count_target: 0,
+                            unit_count_target: 0,
+                            extra_data: target_extra,
+                            tag_uids: vec![tag_shared.uid.clone(), tag_tgt.uid.clone()],
+                        },
+                    )?;
+
+                    let mut source_extra = BTreeMap::new();
+                    source_extra.insert("difficulty".into(), "9/10".into());
+                    source_extra.insert("emptykey".into(), "filled-from-source".into());
+                    source_extra.insert("Author".into(), "Nagatsuki".into());
+
+                    let source = create_work(
+                        conn,
+                        &dev,
+                        CreateWorkInput {
+                            title: "Re:Zero (Dup)".into(),
+                            variant: "".into(),
+                            category: MediaCategory::Reading,
+                            subcategory: "Light Novel".into(),
+                            status: WorkStatus::Active,
+                            tracking_status: TrackingStatus::Ongoing,
+                            language: "Japanese".into(),
+                            description: "Filled synopsis".into(),
+                            cover_blob_sha256: Some("b".repeat(64)),
+                            character_count_target: 240_000,
+                            unit_count_target: 12,
+                            extra_data: source_extra,
+                            tag_uids: vec![tag_shared.uid.clone(), tag_src.uid.clone()],
+                        },
+                    )?;
+
+                    let early_ts = target.work.created_at - 86_400_000;
+                    conn.execute(
+                        "UPDATE works SET created_at = ?1 WHERE id = ?2",
+                        params![early_ts, source.work.id],
+                    )?;
+
+                    // Overlapping Vol 1 on both target and source; distinct Vol 2 only on source.
+                    let tgt_u1 = upsert_unit(
+                        conn,
+                        &dev,
+                        UpsertUnitInput {
+                            uid: None,
+                            work_uid: target.work.uid.clone(),
+                            unit_kind: UnitKind::Volume,
+                            sort_index: 3,
+                            number_label: "1".into(),
+                            title: "Vol 1".into(),
+                            character_count: 50_000,
+                            page_count: 100,
+                            duration_seconds: 0,
+                            cover_blob_sha256: None,
+                            tracking_status: TrackingStatus::Ongoing,
+                        },
+                    )?;
+                    let src_u1 = upsert_unit(
+                        conn,
+                        &dev,
+                        UpsertUnitInput {
+                            uid: None,
+                            work_uid: source.work.uid.clone(),
+                            unit_kind: UnitKind::Volume,
+                            sort_index: 0,
+                            number_label: "1".into(),
+                            title: "Vol 1".into(),
+                            character_count: 85_000,
+                            page_count: 250,
+                            duration_seconds: 120,
+                            cover_blob_sha256: Some("c".repeat(64)),
+                            tracking_status: TrackingStatus::Complete,
+                        },
+                    )?;
+                    let src_u2 = upsert_unit(
+                        conn,
+                        &dev,
+                        UpsertUnitInput {
+                            uid: None,
+                            work_uid: source.work.uid.clone(),
+                            unit_kind: UnitKind::Volume,
+                            sort_index: 1,
+                            number_label: "2".into(),
+                            title: "Vol 2".into(),
+                            character_count: 90_000,
+                            page_count: 280,
+                            duration_seconds: 0,
+                            cover_blob_sha256: None,
+                            tracking_status: TrackingStatus::NotStarted,
+                        },
+                    )?;
+
+                    conn.execute(
+                        "UPDATE units SET reader_progress_json = ?1 WHERE id = ?2",
+                        params![
+                            r#"{"schemaVersion":1,"percentComplete":0.2,"updatedAt":1000}"#,
+                            tgt_u1.id
+                        ],
+                    )?;
+                    conn.execute(
+                        "UPDATE units SET media_asset_uri = ?1, media_asset_sha256 = ?2, reader_progress_json = ?3 WHERE id = ?4",
+                        params![
+                            "/books/rezero_v1.epub",
+                            "d".repeat(64),
+                            r#"{"schemaVersion":1,"percentComplete":0.75,"updatedAt":5000}"#,
+                            src_u1.id
+                        ],
+                    )?;
+
+                    // Milestones on source (one on overlapping unit, one on distinct unit).
+                    conn.execute(
+                        "INSERT INTO milestones (uid, work_id, work_uid, unit_uid, name, duration_minutes, characters, date, updated_at, updated_by_device_id)
+                         VALUES ('ms-1', ?1, ?2, ?3, 'Finished Vol 1', 120, 85000, '2026-11-10', 100, 'dev'),
+                                ('ms-2', ?1, ?2, ?4, 'Started Vol 2', 30, 10000, '2026-11-11', 101, 'dev')",
+                        params![source.work.id, source.work.uid, src_u1.uid, src_u2.uid],
+                    )?;
+
+                    // Sessions on source (one on overlapping unit, one on distinct unit).
+                    conn.execute(
+                        "INSERT INTO sessions (uid, work_id, work_uid, unit_id, unit_uid, source, category, anchor_date, date_precision, active_reading_seconds, characters_read, updated_at, updated_by_device_id)
+                         VALUES ('sess-src-1', ?1, ?2, ?3, ?4, 'kyaru:epub', 'Reading', '2026-11-10', 'day', 1800.0, 5000, 100, 'dev'),
+                                ('sess-src-2', ?1, ?2, ?5, ?6, 'kyaru:epub', 'Reading', '2026-11-11', 'day', 900.0, 2500, 101, 'dev')",
+                        params![
+                            source.work.id,
+                            source.work.uid,
+                            src_u1.id,
+                            src_u1.uid,
+                            src_u2.id,
+                            src_u2.uid
+                        ],
+                    )?;
+
+                    // Word + reading/lookup/mining events on source.
+                    conn.execute(
+                        "INSERT INTO words (headword, reading, first_seen_work_id) VALUES ('異世界', 'いせかい', ?1)",
+                        params![source.work.id],
+                    )?;
+                    let word_id = conn.last_insert_rowid();
+
+                    conn.execute(
+                        "INSERT INTO reading_events (uid, session_uid, work_id, unit_id, timestamp_ms, logical_date, raw_text, cleaned_char_count)
+                         VALUES ('rev-src-1', 'sess-src-1', ?1, ?2, 1000, '2026-11-10', '異世界転生', 5)",
+                        params![source.work.id, src_u1.id],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO word_occurrences (word_id, reading_event_uid, occurrence_count)
+                         VALUES (?1, 'rev-src-1', 3)",
+                        params![word_id],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO lookup_events (uid, session_uid, work_id, unit_id, reading_event_uid, word_id, headword, timestamp_ms, logical_date)
+                         VALUES ('lkp-src-1', 'sess-src-1', ?1, ?2, 'rev-src-1', ?3, '異世界', 1001, '2026-11-10')",
+                        params![source.work.id, src_u1.id, word_id],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO mining_events (uid, session_uid, work_id, unit_id, reading_event_uid, lookup_event_uid, word_id, headword, timestamp_ms, logical_date)
+                         VALUES ('min-src-1', 'sess-src-2', ?1, ?2, 'rev-src-1', 'lkp-src-1', ?3, '異世界', 1002, '2026-11-12')",
+                        params![source.work.id, src_u2.id, word_id],
+                    )?;
+
+                    // Pre-existing rollups for source dates to verify invalidation.
+                    conn.execute(
+                        "INSERT INTO daily_rollups (logical_date, rollup_config_hash, updated_at_ms)
+                         VALUES ('2026-11-10', 'h', 1), ('2026-11-12', 'h', 1)",
+                        [],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO work_daily_rollups (logical_date, work_id, unit_id_or_zero, category, chars_read)
+                         VALUES ('2026-11-10', ?1, 0, 'Reading', 5000)",
+                        params![source.work.id],
+                    )?;
+
+                    Ok((
+                        source.work.uid,
+                        target.work.uid,
+                        tgt_u1.uid,
+                        src_u1.uid,
+                        src_u2.uid,
+                        tag_shared.uid,
+                        tag_tgt.uid,
+                        tag_src.uid,
+                        early_ts,
+                    ))
+                }
+            })
+            .await
+            .expect("seed works for merge");
+
+        // Self-merge must fail with Validation.
+        let self_err = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                let uid = target_uid.clone();
+                move |conn| {
+                    merge_works(
+                        conn,
+                        &dev,
+                        MergeWorksInput {
+                            source_work_uid: uid.clone(),
+                            target_work_uid: uid,
+                        },
+                    )
+                }
+            })
+            .await;
+        assert!(matches!(self_err, Err(DbError::Validation(_))));
+
+        // Merge source into target (with surrounding whitespace to verify trimming).
+        let res = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                let s_uid = source_uid.clone();
+                let t_uid = target_uid.clone();
+                move |conn| {
+                    merge_works(
+                        conn,
+                        &dev,
+                        MergeWorksInput {
+                            source_work_uid: format!("  {s_uid}  "),
+                            target_work_uid: format!(" {t_uid} "),
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("merge works");
+
+        assert_eq!(res.merged_source_work_uid, source_uid);
+        assert_eq!(res.moved_units, 1);
+        assert_eq!(res.merged_units, 1);
+        assert_eq!(res.moved_sessions, 2);
+        assert_eq!(res.moved_milestones, 2);
+        assert_eq!(res.moved_events, 3);
+        assert_eq!(res.added_tags, 1);
+
+        // Metadata merged non-destructively onto target.
+        let w = &res.target_work.work;
+        assert_eq!(w.uid, target_uid);
+        assert_eq!(w.description, "Filled synopsis");
+        assert_eq!(w.cover_blob_sha256.as_deref(), Some("b".repeat(64).as_str()));
+        assert_eq!(w.character_count_target, 240_000);
+        assert_eq!(w.unit_count_target, 12);
+        assert_eq!(w.subcategory, "Light Novel");
+        assert_eq!(w.created_at, early_created_at);
+        assert_eq!(w.extra_data.get("Difficulty").map(String::as_str), Some("6/10"));
+        assert_eq!(
+            w.extra_data.get("EmptyKey").map(String::as_str),
+            Some("filled-from-source")
+        );
+        assert_eq!(w.extra_data.get("Author").map(String::as_str), Some("Nagatsuki"));
+        assert_eq!(w.extra_data.len(), 3);
+
+        // Tags unioned cleanly.
+        let tag_uids: HashSet<&str> = res.target_work.tags.iter().map(|t| t.uid.as_str()).collect();
+        assert_eq!(tag_uids.len(), 3);
+        assert!(tag_uids.contains(tag_shared_uid.as_str()));
+        assert!(tag_uids.contains(tag_tgt_uid.as_str()));
+        assert!(tag_uids.contains(tag_src_uid.as_str()));
+
+        // Units: merged Vol 1 + moved Vol 2 appended after target's sort_index.
+        assert_eq!(res.target_work.units.len(), 2);
+        let merged_v1 = res
+            .target_work
+            .units
+            .iter()
+            .find(|u| u.uid == tgt_u1_uid)
+            .expect("merged vol 1");
+        assert_eq!(merged_v1.character_count, 85_000);
+        assert_eq!(merged_v1.page_count, 250);
+        assert_eq!(merged_v1.duration_seconds, 120);
+        assert_eq!(
+            merged_v1.cover_blob_sha256.as_deref(),
+            Some("c".repeat(64).as_str())
+        );
+        assert_eq!(
+            merged_v1.media_asset_uri.as_deref(),
+            Some("/books/rezero_v1.epub")
+        );
+        assert_eq!(
+            merged_v1.media_asset_sha256.as_deref(),
+            Some("d".repeat(64).as_str())
+        );
+        let merged_prog = crate::media_assets::parse_unit_progress(&merged_v1.reader_progress_json);
+        assert_eq!(merged_prog.updated_at, 5000);
+        assert!((merged_prog.percent_complete - 0.75).abs() < 1e-6);
+
+        let moved_v2 = res
+            .target_work
+            .units
+            .iter()
+            .find(|u| u.uid == src_u2_uid)
+            .expect("moved vol 2");
+        assert_eq!(moved_v2.work_uid, target_uid);
+        assert_eq!(moved_v2.sort_index, 4);
+
+        // Source work is deleted & tombstoned, child telemetry & words repointed, rollups invalidated.
+        let source_lookup = db
+            .read({
+                let s_uid = source_uid.clone();
+                move |conn| get_work_detail(conn, &s_uid)
+            })
+            .await;
+        assert!(matches!(source_lookup, Err(DbError::NotFound(_))));
+
+        let target_id = res.target_work.work.id;
+        let tgt_u1_id = merged_v1.id;
+        let moved_v2_id = moved_v2.id;
+        db.read(move |conn| {
+            let tombstones: Vec<(String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT entity_kind, entity_uid FROM sync_tombstones",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            assert!(tombstones.contains(&("work".into(), source_uid.clone())));
+            assert!(tombstones.contains(&("unit".into(), src_u1_uid.clone())));
+            assert!(!tombstones.contains(&("unit".into(), src_u2_uid.clone())));
+            assert!(!tombstones.iter().any(|(k, _)| k == "session" || k == "reading_event"));
+
+            let s1: (i64, String, Option<i64>, Option<String>) = conn.query_row(
+                "SELECT work_id, work_uid, unit_id, unit_uid FROM sessions WHERE uid = 'sess-src-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            assert_eq!(s1, (target_id, target_uid.clone(), Some(tgt_u1_id), Some(tgt_u1_uid.clone())));
+
+            let s2: (i64, String, Option<i64>, Option<String>) = conn.query_row(
+                "SELECT work_id, work_uid, unit_id, unit_uid FROM sessions WHERE uid = 'sess-src-2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            assert_eq!(s2, (target_id, target_uid.clone(), Some(moved_v2_id), Some(src_u2_uid.clone())));
+
+            let ms1: (i64, String, Option<String>) = conn.query_row(
+                "SELECT work_id, work_uid, unit_uid FROM milestones WHERE uid = 'ms-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(ms1, (target_id, target_uid.clone(), Some(tgt_u1_uid.clone())));
+
+            let ms2: (i64, String, Option<String>) = conn.query_row(
+                "SELECT work_id, work_uid, unit_uid FROM milestones WHERE uid = 'ms-2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(ms2, (target_id, target_uid.clone(), Some(src_u2_uid.clone())));
+
+            let rev: (i64, Option<i64>) = conn.query_row(
+                "SELECT work_id, unit_id FROM reading_events WHERE uid = 'rev-src-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(rev, (target_id, Some(tgt_u1_id)));
+
+            let lkp: (i64, Option<i64>) = conn.query_row(
+                "SELECT work_id, unit_id FROM lookup_events WHERE uid = 'lkp-src-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(lkp, (target_id, Some(tgt_u1_id)));
+
+            let min_ev: (i64, Option<i64>) = conn.query_row(
+                "SELECT work_id, unit_id FROM mining_events WHERE uid = 'min-src-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(min_ev, (target_id, Some(moved_v2_id)));
+
+            let first_seen_work: Option<i64> = conn.query_row(
+                "SELECT first_seen_work_id FROM words WHERE headword = '異世界'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(first_seen_work, Some(target_id));
+
+            let stats: (i64, i64, i64) = conn.query_row(
+                "SELECT occurrence_count, lookup_count, mined_count FROM word_stats_cache LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(stats, (3, 1, 1));
+
+            let remaining_rollups: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM daily_rollups WHERE logical_date IN ('2026-11-10', '2026-11-12')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(remaining_rollups, 0);
+            Ok(())
+        })
+        .await
+        .expect("verify merged db rows");
     }
 }

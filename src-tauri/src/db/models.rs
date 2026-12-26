@@ -487,6 +487,26 @@ pub struct WorkDetail {
     pub units: Vec<Unit>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeWorksInput {
+    pub source_work_uid: String,
+    pub target_work_uid: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeWorksResult {
+    pub target_work: WorkDetail,
+    pub merged_source_work_uid: String,
+    pub moved_units: usize,
+    pub merged_units: usize,
+    pub moved_sessions: usize,
+    pub moved_milestones: usize,
+    pub moved_events: usize,
+    pub added_tags: usize,
+}
+
 fn default_library_view_mode() -> String {
     "grid".to_string()
 }

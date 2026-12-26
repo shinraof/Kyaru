@@ -16,6 +16,7 @@ import {
   Download,
   Filter,
   GitBranch,
+  GitMerge,
   Layers,
   LayoutGrid,
   List,
@@ -35,6 +36,7 @@ import type {
   CreateWorkInput,
   LibraryUiPreferences,
   MediaCategory,
+  MergeWorksResult,
   Tag,
   TagNamespace,
   TrackingStatus,
@@ -52,6 +54,7 @@ import {
   type LibraryFilterState,
 } from "./filterEngine";
 import { LibraryContextMenu, type ContextMenuItem } from "./LibraryContextMenu";
+import { MergeWorkModal } from "./MergeWorkModal";
 import {
   applyLibrarySort,
   buildVirtualLibraryRows,
@@ -188,6 +191,9 @@ export function LibraryView({
   const [quickLogWorkUid, setQuickLogWorkUid] = useState<string | null>(null);
   const [variantSourceDetail, setVariantSourceDetail] =
     useState<WorkDetail | null>(null);
+  const [mergeInitialWork, setMergeInitialWork] = useState<WorkSummary | null>(
+    null,
+  );
 
   const filterPopoverRef = useRef<HTMLDivElement>(null);
   const sortPopoverRef = useRef<HTMLDivElement>(null);
@@ -199,7 +205,14 @@ export function LibraryView({
     const handleMouseDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
-      if (showFilterPopover && filterPopoverRef.current?.contains(target)) return;
+      if (
+        showFilterPopover &&
+        (filterPopoverRef.current?.contains(target) ||
+          (target instanceof Element &&
+            Boolean(target.closest("[data-filter-popover='true']"))))
+      ) {
+        return;
+      }
       if (showSortPopover && sortPopoverRef.current?.contains(target)) return;
       setShowFilterPopover(false);
       setShowSortPopover(false);
@@ -631,6 +644,24 @@ export function LibraryView({
     setSelectedWorkUid(created.work.uid);
   };
 
+  const handleWorkMerged = useCallback(
+    (result: MergeWorksResult) => {
+      setWorks((prev) =>
+        prev.filter((w) => w.uid !== result.mergedSourceWorkUid),
+      );
+      syncSummaryFromDetail(result.targetWork);
+      setLatestEditedDetail(result.targetWork);
+      setSelectedWorkUid((prev) =>
+        prev === result.mergedSourceWorkUid ||
+        prev === result.targetWork.work.uid
+          ? result.targetWork.work.uid
+          : prev,
+      );
+      void refreshLibrary();
+    },
+    [refreshLibrary, syncSummaryFromDetail],
+  );
+
   const handleWorkContextMenu = (
     e: ReactMouseEvent,
     work: WorkSummary,
@@ -673,6 +704,13 @@ export function LibraryView({
       label: "Create Variant",
       icon: <GitBranch className="h-3.5 w-3.5" />,
       onSelect: () => void handleContextCreateVariant(work),
+    });
+    items.push({
+      id: "merge-work",
+      label: "Merge with another work...",
+      icon: <GitMerge className="h-3.5 w-3.5" />,
+      disabled: works.length < 2,
+      onSelect: () => setMergeInitialWork(work),
     });
     items.push({
       id: "delete",
@@ -746,6 +784,7 @@ export function LibraryView({
           services={services}
           workUid={selectedWorkUid}
           latestDetail={latestEditedDetail}
+          allWorks={works}
           navigationWorks={navigationWorks}
           siblingVariants={siblingVariants}
           onSelectWork={(uid) => {
@@ -757,6 +796,7 @@ export function LibraryView({
             setLatestEditedDetail(created);
             setSelectedWorkUid(created.work.uid);
           }}
+          onWorkMerged={handleWorkMerged}
           onSessionsChanged={() => void refreshLibrary()}
           onBack={() => setSelectedWorkUid(null)}
           onEditWork={(detail) => {
@@ -774,7 +814,7 @@ export function LibraryView({
 
       {/* Keep collection pane mounted (hidden while in detail view) so scroll position and ResizeObserver persist */}
       <div className={selectedWorkUid ? "hidden" : "flex h-full flex-col"}>
-        <div className="space-y-2.5 border-b border-[var(--m3-outline-variant)]/25 bg-[var(--m3-surface-lowest)]/95 px-4 py-3.5 backdrop-blur-md sm:px-6">
+        <div className="relative z-20 space-y-2.5 border-b border-[var(--m3-outline-variant)]/25 bg-[var(--m3-surface-lowest)]/95 px-4 py-3.5 backdrop-blur-md sm:px-6">
           {/* Row 1: Search Pill + Creation Cluster */}
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="relative flex min-w-[220px] max-w-lg flex-1 items-center">
@@ -999,6 +1039,7 @@ export function LibraryView({
                 </button>
                 {showFilterPopover && (
                   <FilterBuilder
+                    anchorRef={filterPopoverRef}
                     selectedCategories={filterState.selectedCategories}
                     selectedTrackingStatuses={filterState.selectedTrackingStatuses}
                     selectedTagUids={filterState.selectedTagUids}
@@ -1518,6 +1559,15 @@ export function LibraryView({
           existingVariants={variantExistingNames}
           onConfirm={handleConfirmVariant}
           onClose={() => setVariantSourceDetail(null)}
+        />
+      )}
+      {mergeInitialWork && (
+        <MergeWorkModal
+          services={services}
+          initialWork={mergeInitialWork}
+          allWorks={works}
+          onMerged={handleWorkMerged}
+          onClose={() => setMergeInitialWork(null)}
         />
       )}
       {showWorkModal && (

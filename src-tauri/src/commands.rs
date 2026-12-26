@@ -7,8 +7,8 @@ use crate::covers::CoverStore;
 use crate::db::library;
 use crate::db::models::{
     ApplyMetadataImportInput, CreateTagInput, CreateWorkInput, LibrarySnapshot,
-    LibrarySnapshotRequest, LibraryUiPreferences, Tag, Unit, UpdateWorkInput, UpsertUnitInput,
-    WorkDetail,
+    LibrarySnapshotRequest, LibraryUiPreferences, MergeWorksInput, MergeWorksResult, Tag, Unit,
+    UpdateWorkInput, UpsertUnitInput, WorkDetail,
 };
 use crate::db::{DbError, DbHandle, DbPriority};
 use crate::http_server::{HttpServerController, HttpServerStatus};
@@ -111,6 +111,30 @@ pub async fn delete_work(
         let _ = crate::telemetry::rollups::rebuild_stale_rollups(&db_bg).await;
     });
     Ok(())
+}
+
+#[tauri::command]
+pub async fn merge_works(
+    db: State<'_, DbHandle>,
+    telemetry: State<'_, TelemetryRuntime>,
+    media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    input: MergeWorksInput,
+) -> Result<MergeWorksResult, DbError> {
+    let device_id = db.device_id().to_string();
+    let store = media_assets.inner().clone();
+    let result = db
+        .write(DbPriority::High, move |conn| {
+            let merged = library::merge_works(conn, &device_id, input)?;
+            let _ = store.prune_unreferenced_managed_from_db(conn);
+            Ok(merged)
+        })
+        .await?;
+    telemetry.notify_work_deleted(&result.merged_source_work_uid);
+    let db_bg = db.inner().clone();
+    tokio::spawn(async move {
+        let _ = crate::telemetry::rollups::rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(result)
 }
 
 #[tauri::command]

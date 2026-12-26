@@ -69,6 +69,7 @@ export function createAutoWebServices(options?: {
     applyMetadataImport: (input) =>
       resolveBackend().then((s) => s.applyMetadataImport(input)),
     deleteWork: (workUid) => resolveBackend().then((s) => s.deleteWork(workUid)),
+    mergeWorks: (input) => resolveBackend().then((s) => s.mergeWorks(input)),
     upsertUnit: (input) => resolveBackend().then((s) => s.upsertUnit(input)),
     deleteUnit: (unitUid) => resolveBackend().then((s) => s.deleteUnit(unitUid)),
     listTags: () => resolveBackend().then((s) => s.listTags()),

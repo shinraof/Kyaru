@@ -50,6 +50,8 @@ import type {
   MediaAssetKind,
   MediaAssetSourceKind,
   MediaCategory,
+  MergeWorksInput,
+  MergeWorksResult,
   MiningEventInput,
   NlpBackfillResult,
   NoveltyBucketPoint,
@@ -2223,6 +2225,212 @@ export function createMockServices(): AppServices {
       for (const [uUid, u] of units.entries()) {
         if (u.workUid === workUid) units.delete(uUid);
       }
+    },
+
+    async mergeWorks(input: MergeWorksInput): Promise<MergeWorksResult> {
+      const { sourceWorkUid, targetWorkUid } = input;
+      if (!sourceWorkUid || !targetWorkUid) {
+        throw new Error("Both sourceWorkUid and targetWorkUid are required.");
+      }
+      if (sourceWorkUid === targetWorkUid) {
+        throw new Error("Cannot merge a work into itself.");
+      }
+      const source = works.get(sourceWorkUid);
+      const target = works.get(targetWorkUid);
+      if (!source) {
+        throw new Error(`Source work not found: ${sourceWorkUid}`);
+      }
+      if (!target) {
+        throw new Error(`Target work not found: ${targetWorkUid}`);
+      }
+
+      const ts = Date.now();
+      const mergedExtraData: Record<string, string> = { ...target.extraData };
+      const existingLowerKeys = new Set(
+        Object.keys(mergedExtraData).map((k) => k.trim().toLowerCase()),
+      );
+      for (const [k, v] of Object.entries(source.extraData)) {
+        const lower = k.trim().toLowerCase();
+        if (!existingLowerKeys.has(lower)) {
+          mergedExtraData[k] = v;
+          existingLowerKeys.add(lower);
+        }
+      }
+
+      const targetSubTrimmed = target.subcategory.trim();
+      const updatedTarget: Work = {
+        ...target,
+        subcategory:
+          (!targetSubTrimmed || targetSubTrimmed.toLowerCase() === "unknown") &&
+          source.subcategory.trim()
+            ? source.subcategory
+            : target.subcategory,
+        language: target.language.trim() ? target.language : source.language,
+        description: target.description.trim()
+          ? target.description
+          : source.description,
+        coverBlobSha256: target.coverBlobSha256 ?? source.coverBlobSha256,
+        characterCountTarget:
+          target.characterCountTarget > 0
+            ? target.characterCountTarget
+            : source.characterCountTarget,
+        unitCountTarget:
+          target.unitCountTarget > 0
+            ? target.unitCountTarget
+            : source.unitCountTarget,
+        extraData: mergedExtraData,
+        updatedAt: ts,
+      };
+      works.set(targetWorkUid, updatedTarget);
+
+      // Merge tags (union)
+      const targetTagSet = new Set(workTags.get(targetWorkUid) ?? []);
+      const sourceTagList = workTags.get(sourceWorkUid) ?? [];
+      let addedTags = 0;
+      for (const tagUid of sourceTagList) {
+        if (!targetTagSet.has(tagUid)) {
+          targetTagSet.add(tagUid);
+          addedTags += 1;
+        }
+      }
+      workTags.set(targetWorkUid, Array.from(targetTagSet));
+
+      // Merge / re-parent units
+      const targetUnits = Array.from(units.values()).filter(
+        (u) => u.workUid === targetWorkUid,
+      );
+      const sourceUnits = Array.from(units.values())
+        .filter((u) => u.workUid === sourceWorkUid)
+        .sort((a, b) => a.sortIndex - b.sortIndex || a.uid.localeCompare(b.uid));
+      let maxSortIndex = targetUnits.reduce(
+        (max, u) => Math.max(max, u.sortIndex),
+        0,
+      );
+      const unitUidRemap = new Map<string, string>();
+      const statusRank = (status: Unit["trackingStatus"]): number => {
+        switch (status) {
+          case "Complete":
+            return 4;
+          case "Ongoing":
+            return 3;
+          case "Paused":
+            return 2;
+          case "Dropped":
+            return 1;
+          default:
+            return 0;
+        }
+      };
+
+      let movedUnits = 0;
+      let mergedUnits = 0;
+      for (const srcUnit of sourceUnits) {
+        const srcNum = srcUnit.numberLabel.trim().toLowerCase();
+        const srcTitle = srcUnit.title.trim().toLowerCase();
+        const matched = targetUnits.find((tu) => {
+          if (tu.unitKind !== srcUnit.unitKind) return false;
+          const tuNum = tu.numberLabel.trim().toLowerCase();
+          if (srcNum && tuNum) return srcNum === tuNum;
+          const tuTitle = tu.title.trim().toLowerCase();
+          return Boolean(srcTitle && tuTitle && srcTitle === tuTitle);
+        });
+
+        if (matched) {
+          const targetHasProgress =
+            matched.readerProgressJson.trim().length > 2 &&
+            matched.readerProgressJson.trim() !== "{}";
+          const nextUnit: Unit = {
+            ...matched,
+            title: matched.title.trim() ? matched.title : srcUnit.title,
+            characterCount:
+              matched.characterCount > 0
+                ? matched.characterCount
+                : srcUnit.characterCount,
+            pageCount:
+              matched.pageCount > 0 ? matched.pageCount : srcUnit.pageCount,
+            durationSeconds:
+              matched.durationSeconds > 0
+                ? matched.durationSeconds
+                : srcUnit.durationSeconds,
+            coverBlobSha256: matched.coverBlobSha256 ?? srcUnit.coverBlobSha256,
+            mediaAssetUri: matched.mediaAssetUri ?? srcUnit.mediaAssetUri,
+            mediaAssetSha256:
+              matched.mediaAssetSha256 ?? srcUnit.mediaAssetSha256,
+            readerProgressJson: targetHasProgress
+              ? matched.readerProgressJson
+              : srcUnit.readerProgressJson,
+            trackingStatus:
+              statusRank(srcUnit.trackingStatus) >
+              statusRank(matched.trackingStatus)
+                ? srcUnit.trackingStatus
+                : matched.trackingStatus,
+            updatedAt: ts,
+          };
+          units.set(matched.uid, nextUnit);
+          units.delete(srcUnit.uid);
+          unitUidRemap.set(srcUnit.uid, matched.uid);
+          mergedUnits += 1;
+        } else {
+          maxSortIndex += 1;
+          const movedUnit: Unit = {
+            ...srcUnit,
+            workUid: targetWorkUid,
+            sortIndex: maxSortIndex,
+            updatedAt: ts,
+          };
+          units.set(srcUnit.uid, movedUnit);
+          targetUnits.push(movedUnit);
+          movedUnits += 1;
+        }
+      }
+
+      // Move sessions
+      let movedSessions = 0;
+      for (const s of sessions) {
+        if (s.workUid === sourceWorkUid) {
+          s.workUid = targetWorkUid;
+          s.workTitle = updatedTarget.title;
+          s.workVariant = updatedTarget.variant;
+          if (s.unitUid && unitUidRemap.has(s.unitUid)) {
+            const mappedUid = unitUidRemap.get(s.unitUid)!;
+            s.unitUid = mappedUid;
+            const mappedUnit = units.get(mappedUid);
+            if (mappedUnit) {
+              s.unitLabel = mappedUnit.numberLabel
+                ? `#${mappedUnit.numberLabel}`
+                : mappedUnit.title || s.unitLabel;
+            }
+          }
+          movedSessions += 1;
+        }
+      }
+
+      // Move sentences / reading events
+      let movedEvents = 0;
+      for (const sent of mockSentences) {
+        if (sent.workUid === sourceWorkUid) {
+          sent.workUid = targetWorkUid;
+          sent.workTitle = updatedTarget.title;
+          if (sent.unitUid && unitUidRemap.has(sent.unitUid)) {
+            sent.unitUid = unitUidRemap.get(sent.unitUid)!;
+          }
+          movedEvents += 1;
+        }
+      }
+
+      works.delete(sourceWorkUid);
+      workTags.delete(sourceWorkUid);
+
+      return {
+        targetWork: buildWorkDetail(targetWorkUid),
+        mergedSourceWorkUid: sourceWorkUid,
+        movedUnits,
+        mergedUnits,
+        movedSessions,
+        movedMilestones: 0,
+        movedEvents,
+        addedTags,
+      };
     },
 
     async upsertUnit(input: UpsertUnitInput): Promise<Unit> {

@@ -18,7 +18,7 @@ use crate::covers::CoverStore;
 use crate::db::library;
 use crate::db::models::{
     ApplyMetadataImportInput, CreateTagInput, CreateWorkInput, LibrarySnapshotRequest,
-    LibraryUiPreferences, UpdateWorkInput, UpsertUnitInput,
+    LibraryUiPreferences, MergeWorksInput, UpdateWorkInput, UpsertUnitInput,
 };
 use crate::db::{DbError, DbHandle, DbPriority};
 use crate::http_server::HttpServerStatus;
@@ -322,6 +322,7 @@ pub fn build_router_with_services(
         .route("/api/v1/library/preferences", library_prefs_route)
         .route("/api/v1/works", post(create_work))
         .route("/api/v1/works/import", post(apply_metadata_import))
+        .route("/api/v1/works/merge", post(merge_works))
         .route(
             "/api/v1/works/{uid}",
             get(get_work_detail).put(update_work).delete(delete_work),
@@ -1010,6 +1011,35 @@ async fn delete_work(
         let _ = rebuild_stale_rollups(&db_bg).await;
     });
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn merge_works(
+    State(state): State<AppState>,
+    Json(input): Json<MergeWorksInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let store = state.media_assets.clone();
+    let mut result = state
+        .db
+        .write(DbPriority::High, move |conn| {
+            let merged = library::merge_works(conn, &device_id, input)?;
+            let _ = store.prune_unreferenced_managed_from_db(conn);
+            Ok(merged)
+        })
+        .await?;
+    state
+        .telemetry
+        .notify_work_deleted(&result.merged_source_work_uid);
+    if state.allow_lan {
+        for unit in &mut result.target_work.units {
+            media_assets::sanitize_unit_for_lan(unit);
+        }
+    }
+    let db_bg = state.db.clone();
+    tokio::spawn(async move {
+        let _ = rebuild_stale_rollups(&db_bg).await;
+    });
+    Ok(Json(result))
 }
 
 async fn upsert_unit(
@@ -7452,5 +7482,219 @@ mod tests {
                 .unwrap();
         assert_eq!(exp_json["bookCount"], 0);
         assert!(exp_json["base64Zip"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn merge_works_http_roundtrip_lan_sanitization_and_csrf_guards() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+
+        let (src_uid, tgt_uid, auto_src_uid, auto_tgt_uid) = db
+            .write(DbPriority::High, |conn| {
+                let make_work = |title: &str| CreateWorkInput {
+                    title: title.into(),
+                    variant: "".into(),
+                    category: crate::db::models::MediaCategory::Reading,
+                    subcategory: "Novel".into(),
+                    status: crate::db::models::WorkStatus::Active,
+                    tracking_status: crate::db::models::TrackingStatus::Ongoing,
+                    language: "Japanese".into(),
+                    description: "".into(),
+                    cover_blob_sha256: None,
+                    character_count_target: 0,
+                    unit_count_target: 0,
+                    extra_data: std::collections::BTreeMap::new(),
+                    tag_uids: vec![],
+                };
+                let src = library::create_work(conn, "dev", make_work("Merge Source"))?;
+                let tgt = library::create_work(conn, "dev", make_work("Merge Target"))?;
+                let u = library::upsert_unit(
+                    conn,
+                    "dev",
+                    UpsertUnitInput {
+                        uid: None,
+                        work_uid: src.work.uid.clone(),
+                        unit_kind: crate::db::models::UnitKind::Volume,
+                        sort_index: 0,
+                        number_label: "1".into(),
+                        title: "Volume 1".into(),
+                        character_count: 50_000,
+                        page_count: 0,
+                        duration_seconds: 0,
+                        cover_blob_sha256: None,
+                        tracking_status: crate::db::models::TrackingStatus::Ongoing,
+                    },
+                )?;
+                conn.execute(
+                    "UPDATE units SET media_asset_uri = '/home/secret/books/vol1.epub' WHERE id = ?1",
+                    rusqlite::params![u.id],
+                )?;
+                conn.execute(
+                    "INSERT INTO sessions (uid, work_id, work_uid, unit_id, unit_uid, source, category, anchor_date, date_precision, active_reading_seconds, characters_read, updated_at, updated_by_device_id)
+                     VALUES ('sess-http-merge', ?1, ?2, ?3, ?4, 'manual', 'Reading', '2026-12-10', 'day', 600.0, 2000, 1000, 'dev')",
+                    rusqlite::params![src.work.id, src.work.uid, u.id, u.uid],
+                )?;
+
+                let auto_src = library::create_work(conn, "dev", make_work("Auto Merge Src"))?;
+                let auto_tgt = library::create_work(conn, "dev", make_work("Auto Merge Tgt"))?;
+                Ok((
+                    src.work.uid,
+                    tgt.work.uid,
+                    auto_src.work.uid,
+                    auto_tgt.work.uid,
+                ))
+            })
+            .await
+            .unwrap();
+
+        let lan_app = build_router_with_options(
+            db.clone(),
+            WebApiOptions {
+                allow_lan: true,
+                scope: ApiScope::Full,
+            },
+        );
+        let auto_app = build_router_with_options(
+            db.clone(),
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Automation,
+            },
+        );
+
+        // Mutating endpoint enforces CSRF proof just like other /api/v1/works mutations.
+        let no_csrf = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/works/merge")
+                    .header("host", "192.168.1.25:3031")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sourceWorkUid": src_uid,
+                            "targetWorkUid": tgt_uid,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+        // Self-merge returns 400 Bad Request.
+        let self_merge = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/works/merge")
+                    .header("host", "192.168.1.25:3031")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sourceWorkUid": tgt_uid,
+                            "targetWorkUid": tgt_uid,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(self_merge.status(), StatusCode::BAD_REQUEST);
+
+        // Roundtrip merge on LAN redacts local filesystem unit media paths.
+        let merge_resp = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/works/merge")
+                    .header("host", "192.168.1.25:3031")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sourceWorkUid": src_uid,
+                            "targetWorkUid": tgt_uid,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(merge_resp.status(), StatusCode::OK);
+        let merge_json: serde_json::Value = serde_json::from_slice(
+            &merge_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(merge_json["mergedSourceWorkUid"], src_uid);
+        assert_eq!(merge_json["targetWork"]["work"]["uid"], tgt_uid);
+        assert_eq!(merge_json["movedUnits"], 1);
+        assert_eq!(merge_json["mergedUnits"], 0);
+        assert_eq!(merge_json["movedSessions"], 1);
+        let unit_uri = merge_json["targetWork"]["units"][0]["mediaAssetUri"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !unit_uri.contains("/home/secret"),
+            "LAN merge response must sanitize local filesystem path, got: {unit_uri}"
+        );
+
+        // Source work is gone and target work owns the moved session.
+        let gone_resp = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/works/{src_uid}"))
+                    .header("host", "192.168.1.25:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gone_resp.status(), StatusCode::NOT_FOUND);
+
+        let sess_resp = lan_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/works/{tgt_uid}/sessions"))
+                    .header("host", "192.168.1.25:3031")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sess_resp.status(), StatusCode::OK);
+        let sess_json: serde_json::Value = serde_json::from_slice(
+            &sess_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(sess_json.as_array().unwrap().len(), 1);
+        assert_eq!(sess_json[0]["uid"], "sess-http-merge");
+
+        // Automation scope matches other /api/v1/works mutations (allowed with CSRF proof).
+        let auto_resp = auto_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/works/merge")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sourceWorkUid": auto_src_uid,
+                            "targetWorkUid": auto_tgt_uid,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_resp.status(), StatusCode::OK);
     }
 }

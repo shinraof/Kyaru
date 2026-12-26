@@ -854,6 +854,7 @@ pub fn run() {
             commands::update_work,
             commands::apply_metadata_import,
             commands::delete_work,
+            commands::merge_works,
             commands::upsert_unit,
             commands::delete_unit,
             commands::list_tags,

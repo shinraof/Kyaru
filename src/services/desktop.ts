@@ -33,6 +33,8 @@ import type {
   MangaVolumeManifest,
   ManualSessionInput,
   MediaAssetInfo,
+  MergeWorksInput,
+  MergeWorksResult,
   MiningEventInput,
   ReadingEventInput,
   RelinkWorkAssetsResult,
@@ -118,6 +120,9 @@ export function createDesktopServices(): AppServices {
     },
     deleteWork(workUid: string): Promise<void> {
       return invoke<void>("delete_work", { workUid });
+    },
+    mergeWorks(input: MergeWorksInput): Promise<MergeWorksResult> {
+      return invoke<MergeWorksResult>("merge_works", { input });
     },
     upsertUnit(input: UpsertUnitInput): Promise<Unit> {
       return invoke<Unit>("upsert_unit", { input });

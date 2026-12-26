@@ -413,15 +413,25 @@ export function MediaServersSettingsPanel({
             Connect self-hosted Jellyfin or Plex servers to browse anime, stream directly, auto-fetch Japanese subtitles, and optionally sync watched progress.
           </p>
         </div>
-        {!formOpen && (
-          <button
-            type="button"
-            onClick={() => openAddForm("jellyfin")}
-            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-2 text-xs font-semibold text-[var(--m3-on-primary)] transition hover:opacity-90 cursor-pointer"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            Add Server
-          </button>
+        {servers.length > 0 && !formOpen && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => openAddForm("jellyfin")}
+              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-3 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] transition hover:opacity-90 cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Connect Jellyfin
+            </button>
+            <button
+              type="button"
+              onClick={() => openAddForm("plex")}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Connect Plex
+            </button>
+          </div>
         )}
       </div>
 
