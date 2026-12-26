@@ -262,6 +262,32 @@ export function createDesktopServices(): AppServices {
         }
       }
     },
+    async isWindowFullscreen(): Promise<boolean> {
+      try {
+        return await getCurrentWindow().isFullscreen();
+      } catch {
+        return typeof document !== "undefined" && Boolean(document.fullscreenElement);
+      }
+    },
+    async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
+      try {
+        await getCurrentWindow().setFullscreen(fullscreen);
+        return fullscreen;
+      } catch {
+        if (typeof document !== "undefined") {
+          try {
+            if (fullscreen && !document.fullscreenElement) {
+              await document.documentElement.requestFullscreen?.();
+            } else if (!fullscreen && document.fullscreenElement) {
+              await document.exitFullscreen?.();
+            }
+          } catch {
+            // Fall back to viewport-filling fullscreen layout
+          }
+        }
+        return fullscreen;
+      }
+    },
     getLinguisticsSnapshot(req) {
       return invoke("get_linguistics_snapshot_cmd", { req: req ?? {} });
     },
@@ -865,6 +891,113 @@ export function createDesktopServices(): AppServices {
       return listen<WebnovelProgressEvent>("kyaru://webnovel-progress", (event) => {
         cb(event.payload);
       });
+    },
+    listMediaServers() {
+      return invoke("list_media_servers_cmd");
+    },
+    saveMediaServer(input) {
+      return invoke("save_media_server_cmd", { input });
+    },
+    deleteMediaServer(serverUid) {
+      return invoke("delete_media_server_cmd", { serverUid });
+    },
+    testMediaServer(serverUid) {
+      return invoke("test_media_server_cmd", { serverUid });
+    },
+    signInJellyfinServer(input) {
+      return invoke("sign_in_jellyfin_server_cmd", { input });
+    },
+    listJellyfinUsers(input) {
+      return invoke("list_jellyfin_users_cmd", { input });
+    },
+    startPlexPinAuth() {
+      return invoke("start_plex_pin_auth_cmd");
+    },
+    pollPlexPinAuth(pinId) {
+      return invoke("poll_plex_pin_auth_cmd", { pinId });
+    },
+    completePlexPinServer(input) {
+      return invoke("complete_plex_pin_server_cmd", { input });
+    },
+    listMediaServerLibraries(serverUid) {
+      return invoke("list_media_server_libraries_cmd", { serverUid });
+    },
+    listMediaServerSeries(serverUid, libraryId, searchQuery) {
+      return invoke("list_media_server_series_cmd", {
+        serverUid,
+        libraryId,
+        searchQuery: searchQuery ?? null,
+      });
+    },
+    getMediaServerSeriesDetail(serverUid, seriesId) {
+      return invoke("get_media_server_series_detail_cmd", {
+        serverUid,
+        seriesId,
+      });
+    },
+    getMediaServerPosterUrl(serverUid, itemId) {
+      return invoke("get_media_server_poster_url_cmd", { serverUid, itemId });
+    },
+    importMediaServerSeries(input) {
+      return invoke("import_media_server_series_cmd", { input });
+    },
+    refreshMediaServerWork(workUid) {
+      return invoke("refresh_media_server_work_cmd", { workUid });
+    },
+    prepareMediaServerPlayback(unitUid) {
+      return invoke("prepare_media_server_playback_cmd", { unitUid });
+    },
+    fetchMediaServerSubtitle(input) {
+      return invoke("fetch_media_server_subtitle_cmd", { input });
+    },
+    reportMediaServerProgress(input) {
+      return invoke("report_media_server_progress_cmd", { input });
+    },
+    getJimakuConfig() {
+      return invoke("get_jimaku_config_cmd");
+    },
+    saveJimakuConfig(input) {
+      return invoke("save_jimaku_config_cmd", { input });
+    },
+    testJimakuConnection(input) {
+      return invoke("test_jimaku_connection_cmd", { input: input ?? null });
+    },
+    searchJimakuEntries(input) {
+      return invoke("search_jimaku_entries_cmd", { input });
+    },
+    listJimakuEntryFiles(entryId, episode, nameFilter) {
+      return invoke("list_jimaku_entry_files_cmd", {
+        entryId,
+        episode: episode ?? null,
+        nameFilter: nameFilter ?? null,
+      });
+    },
+    inspectJimakuArchive(input) {
+      return invoke("inspect_jimaku_archive_cmd", { input });
+    },
+    downloadJimakuSubtitle(input) {
+      return invoke("download_jimaku_subtitle_cmd", { input });
+    },
+    getMpvPluginsOverview() {
+      return invoke("get_mpv_plugins_overview_cmd");
+    },
+    updateMpvPluginsConfig(input) {
+      return invoke("update_mpv_plugins_config_cmd", { input });
+    },
+    installMpvPlugin(pluginId) {
+      return invoke("install_mpv_plugin_cmd", { pluginId });
+    },
+    setMpvPluginEnabled(pluginId, enabled) {
+      return invoke("set_mpv_plugin_enabled_cmd", { pluginId, enabled });
+    },
+    uninstallMpvPlugin(pluginId) {
+      return invoke("uninstall_mpv_plugin_cmd", { pluginId });
+    },
+    getMpvScriptOpt(name) {
+      return invoke("get_mpv_script_opt_cmd", { name });
+    },
+    saveMpvScriptOpt(input) {
+      return invoke("save_mpv_script_opt_cmd", { input });
     },
   };
 }

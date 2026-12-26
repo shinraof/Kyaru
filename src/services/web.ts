@@ -274,6 +274,23 @@ export function createWebServices(baseUrl = ""): AppServices {
     async setWindowTitle(viewLabel?: string): Promise<void> {
       document.title = formatWindowTitle(viewLabel);
     },
+    async isWindowFullscreen(): Promise<boolean> {
+      return typeof document !== "undefined" && Boolean(document.fullscreenElement);
+    },
+    async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
+      if (typeof document !== "undefined") {
+        try {
+          if (fullscreen && !document.fullscreenElement) {
+            await document.documentElement.requestFullscreen?.();
+          } else if (!fullscreen && document.fullscreenElement) {
+            await document.exitFullscreen?.();
+          }
+        } catch {
+          // Graceful fallback when iframe/browser blocks DOM Fullscreen API
+        }
+      }
+      return fullscreen;
+    },
     getLinguisticsSnapshot(req) {
       return requestJson(api("/linguistics/snapshot"), {
         method: "POST",
@@ -1212,6 +1229,216 @@ export function createWebServices(baseUrl = ""): AppServices {
       return () => {
         ws.close();
       };
+    },
+    listMediaServers() {
+      return requestJson(api("/media-servers"));
+    },
+    saveMediaServer(input) {
+      return requestJson(api("/media-servers"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    async deleteMediaServer(serverUid) {
+      await requestJson(api(`/media-servers/${encodeURIComponent(serverUid)}`), {
+        method: "DELETE",
+      });
+    },
+    testMediaServer(serverUid) {
+      return requestJson(
+        api(`/media-servers/${encodeURIComponent(serverUid)}/test`),
+        { method: "POST" },
+      );
+    },
+    signInJellyfinServer(input) {
+      return requestJson(api("/media-servers/jellyfin/sign-in"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    listJellyfinUsers(input) {
+      return requestJson(api("/media-servers/jellyfin/users"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    startPlexPinAuth() {
+      return requestJson(api("/media-servers/plex/pin"), { method: "POST" });
+    },
+    pollPlexPinAuth(pinId) {
+      return requestJson(
+        api(`/media-servers/plex/pin/${encodeURIComponent(String(pinId))}`),
+      );
+    },
+    completePlexPinServer(input) {
+      return requestJson(api("/media-servers/plex/complete"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    listMediaServerLibraries(serverUid) {
+      return requestJson(
+        api(`/media-servers/${encodeURIComponent(serverUid)}/libraries`),
+      );
+    },
+    listMediaServerSeries(serverUid, libraryId, searchQuery) {
+      const params = new URLSearchParams();
+      if (searchQuery && searchQuery.trim()) {
+        params.set("q", searchQuery.trim());
+      }
+      const qs = params.toString();
+      return requestJson(
+        api(
+          `/media-servers/${encodeURIComponent(serverUid)}/libraries/${encodeURIComponent(libraryId)}/series${qs ? `?${qs}` : ""}`,
+        ),
+      );
+    },
+    getMediaServerSeriesDetail(serverUid, seriesId) {
+      return requestJson(
+        api(
+          `/media-servers/${encodeURIComponent(serverUid)}/series/${encodeURIComponent(seriesId)}`,
+        ),
+      );
+    },
+    getMediaServerPosterUrl(serverUid, itemId) {
+      return Promise.resolve(
+        api(
+          `/media-servers/${encodeURIComponent(serverUid)}/poster/${encodeURIComponent(itemId)}`,
+        ),
+      );
+    },
+    importMediaServerSeries(input) {
+      return requestJson(api("/media-servers/import"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    refreshMediaServerWork(workUid) {
+      return requestJson(
+        api(`/media-servers/works/${encodeURIComponent(workUid)}/refresh`),
+        { method: "POST" },
+      );
+    },
+    prepareMediaServerPlayback(unitUid) {
+      return requestJson(
+        api(`/media-servers/units/${encodeURIComponent(unitUid)}/playback`),
+        { method: "POST" },
+      );
+    },
+    fetchMediaServerSubtitle(input) {
+      return requestJson(
+        api(
+          `/media-servers/units/${encodeURIComponent(input.unitUid)}/subtitles/fetch`,
+        ),
+        {
+          method: "POST",
+          body: JSON.stringify({ trackId: input.trackId }),
+        },
+      );
+    },
+    async reportMediaServerProgress(input) {
+      await requestJson(
+        api(
+          `/media-servers/units/${encodeURIComponent(input.unitUid)}/progress`,
+        ),
+        {
+          method: "POST",
+          body: JSON.stringify({
+            state: input.state,
+            positionSeconds: input.positionSeconds,
+            durationSeconds: input.durationSeconds,
+          }),
+        },
+      );
+    },
+    getJimakuConfig() {
+      return requestJson(api("/jimaku/config"));
+    },
+    saveJimakuConfig(input) {
+      return requestJson(api("/jimaku/config"), {
+        method: "PUT",
+        body: JSON.stringify(input),
+      });
+    },
+    testJimakuConnection(input) {
+      return requestJson(api("/jimaku/test"), {
+        method: "POST",
+        body: JSON.stringify(input ?? {}),
+      });
+    },
+    searchJimakuEntries(input) {
+      return requestJson(api("/jimaku/search"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    listJimakuEntryFiles(entryId, episode, nameFilter) {
+      const params = new URLSearchParams();
+      if (episode !== undefined && episode !== null) {
+        params.set("episode", String(episode));
+      }
+      if (nameFilter && nameFilter.trim()) {
+        params.set("name", nameFilter.trim());
+      }
+      const qs = params.toString();
+      return requestJson(
+        api(
+          `/jimaku/entries/${encodeURIComponent(String(entryId))}/files${qs ? `?${qs}` : ""}`,
+        ),
+      );
+    },
+    inspectJimakuArchive(input) {
+      return requestJson(api("/jimaku/inspect-archive"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    downloadJimakuSubtitle(input) {
+      return requestJson(api("/jimaku/download"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    getMpvPluginsOverview() {
+      return requestJson(api("/mpv/plugins"));
+    },
+    updateMpvPluginsConfig(input) {
+      return requestJson(api("/mpv/plugins/config"), {
+        method: "PUT",
+        body: JSON.stringify(input),
+      });
+    },
+    installMpvPlugin(pluginId) {
+      return requestJson(api("/mpv/plugins/install"), {
+        method: "POST",
+        body: JSON.stringify({ pluginId }),
+      });
+    },
+    setMpvPluginEnabled(pluginId, enabled) {
+      return requestJson(
+        api(`/mpv/plugins/${encodeURIComponent(pluginId)}/enabled`),
+        {
+          method: "PUT",
+          body: JSON.stringify({ enabled }),
+        },
+      );
+    },
+    uninstallMpvPlugin(pluginId) {
+      return requestJson(api(`/mpv/plugins/${encodeURIComponent(pluginId)}`), {
+        method: "DELETE",
+      });
+    },
+    getMpvScriptOpt(name) {
+      return requestJson(api(`/mpv/script-opts/${encodeURIComponent(name)}`));
+    },
+    saveMpvScriptOpt(input) {
+      return requestJson(
+        api(`/mpv/script-opts/${encodeURIComponent(input.name)}`),
+        {
+          method: "PUT",
+          body: JSON.stringify({ content: input.content }),
+        },
+      );
     },
   };
 }

@@ -9,12 +9,14 @@ import {
   Play,
   Radio,
   Search,
+  Server,
   Subtitles,
   X,
   Youtube,
 } from "lucide-react";
 import type {
   AppServices,
+  ImportMediaServerSeriesResult,
   ImportTorrentResult,
   WatchShelfWork,
   YoutubeImportResult,
@@ -22,6 +24,7 @@ import type {
   YtdlpStatus,
 } from "../services/types";
 import { formatTimestampSeconds } from "../reader/progress";
+import { MediaServerImportPanel } from "./MediaServerImportPanel";
 import { TorrentImportPanel } from "./TorrentImportPanel";
 
 export interface VideoImportModalProps {
@@ -31,9 +34,11 @@ export interface VideoImportModalProps {
   onClose: () => void;
   onImported: (result: YoutubeImportResult, openImmediately: boolean) => void;
   onTorrentImported?: (result: ImportTorrentResult) => void;
+  onMediaServerImported?: (result: ImportMediaServerSeriesResult) => void;
+  onOpenMediaServerSettings?: () => void;
 }
 
-type ImportTab = "youtube" | "local" | "torrent";
+type ImportTab = "youtube" | "local" | "mediaServer" | "torrent";
 
 export function VideoImportModal({
   services,
@@ -42,6 +47,8 @@ export function VideoImportModal({
   onClose,
   onImported,
   onTorrentImported,
+  onMediaServerImported,
+  onOpenMediaServerSettings,
 }: VideoImportModalProps) {
   const [tab, setTab] = useState<ImportTab>("youtube");
 
@@ -151,7 +158,11 @@ export function VideoImportModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-[28px] border border-[var(--border-subtle)] bg-[var(--m3-surface)] shadow-2xl">
+      <div
+        className={`flex max-h-[90vh] w-full flex-col overflow-hidden rounded-[28px] border border-[var(--border-subtle)] bg-[var(--m3-surface)] shadow-2xl ${
+          tab === "mediaServer" ? "max-w-2xl" : "max-w-xl"
+        }`}
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-6 py-4">
           <div className="flex items-center gap-2.5">
@@ -202,6 +213,21 @@ export function VideoImportModal({
             <Film className="h-3.5 w-3.5" />
             Local Video File
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab("mediaServer");
+              setError(null);
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition cursor-pointer ${
+              tab === "mediaServer"
+                ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                : "text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)]"
+            }`}
+          >
+            <Server className="h-3.5 w-3.5" />
+            Media Server
+          </button>
           {services.torrentsSupported && (
             <button
               type="button"
@@ -229,7 +255,23 @@ export function VideoImportModal({
             </div>
           )}
 
-          {tab === "torrent" ? (
+          {tab === "mediaServer" ? (
+            <MediaServerImportPanel
+              services={services}
+              existingShows={existingShows}
+              defaultWorkUid={defaultWorkUid}
+              onCancel={onClose}
+              onImported={(res) => onMediaServerImported?.(res)}
+              onOpenSettings={
+                onOpenMediaServerSettings
+                  ? () => {
+                      onClose();
+                      onOpenMediaServerSettings();
+                    }
+                  : undefined
+              }
+            />
+          ) : tab === "torrent" ? (
             <TorrentImportPanel
               services={services}
               existingShows={existingShows}

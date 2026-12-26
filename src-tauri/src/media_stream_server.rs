@@ -29,6 +29,8 @@ use crate::media_assets::{
     infer_mime_fallback, parse_single_byte_range, resolve_unit_backing_file, ByteRangeError,
     MediaAssetStore,
 };
+use crate::media_server::client::build_origin_locked_stream_client;
+use crate::media_server::{is_media_server_uri, MediaServerController};
 use crate::torrent::TorrentController;
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -42,6 +44,7 @@ struct Inner {
     db: DbHandle,
     store: MediaAssetStore,
     torrents: TorrentController,
+    media_servers: Option<MediaServerController>,
     token: String,
     port: OnceCell<u16>,
 }
@@ -53,13 +56,32 @@ impl LocalMediaStreamServer {
                 db,
                 store,
                 torrents,
+                media_servers: None,
                 token: Uuid::new_v4().simple().to_string(),
                 port: OnceCell::new(),
             }),
         }
     }
 
-    pub async fn unit_stream_url(&self, unit_uid: &str) -> Result<String, DbError> {
+    pub fn with_media_servers(
+        db: DbHandle,
+        store: MediaAssetStore,
+        torrents: TorrentController,
+        media_servers: MediaServerController,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                db,
+                store,
+                torrents,
+                media_servers: Some(media_servers),
+                token: Uuid::new_v4().simple().to_string(),
+                port: OnceCell::new(),
+            }),
+        }
+    }
+
+    async fn ensure_port(&self) -> Result<u16, DbError> {
         let port = self
             .inner
             .port
@@ -75,8 +97,21 @@ impl LocalMediaStreamServer {
                 Ok::<u16, DbError>(port)
             })
             .await?;
+        Ok(*port)
+    }
+
+    pub async fn unit_stream_url(&self, unit_uid: &str) -> Result<String, DbError> {
+        let port = self.ensure_port().await?;
         Ok(format!(
             "http://127.0.0.1:{port}/stream/{}/unit/{unit_uid}",
+            self.inner.token
+        ))
+    }
+
+    pub async fn poster_url(&self, server_uid: &str, item_id: &str) -> Result<String, DbError> {
+        let port = self.ensure_port().await?;
+        Ok(format!(
+            "http://127.0.0.1:{port}/stream/{}/poster/{server_uid}/{item_id}",
             self.inner.token
         ))
     }
@@ -85,6 +120,10 @@ impl LocalMediaStreamServer {
 fn build_router(server: LocalMediaStreamServer) -> Router {
     Router::new()
         .route("/stream/{token}/unit/{unit_uid}", any(stream_unit_handler))
+        .route(
+            "/stream/{token}/poster/{server_uid}/{item_id}",
+            any(stream_poster_handler),
+        )
         .with_state(server)
 }
 
@@ -170,6 +209,12 @@ async fn stream_unit_handler(
         Ok(u) => u,
         Err(_) => return text_response(StatusCode::NOT_FOUND, "Unit not found"),
     };
+
+    if let Some(uri) = unit.media_asset_uri.as_deref() {
+        if is_media_server_uri(uri) {
+            return proxy_media_server_unit(&server, &unit_uid, method, &headers).await;
+        }
+    }
 
     let Ok(Some(path)) = resolve_unit_backing_file(&unit, &server.inner.store) else {
         return text_response(StatusCode::NOT_FOUND, "No local or managed media asset bound");
@@ -286,6 +331,145 @@ async fn stream_unit_handler(
     builder
         .body(Body::from_stream(body_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn proxy_media_server_unit(
+    server: &LocalMediaStreamServer,
+    unit_uid: &str,
+    method: Method,
+    headers: &HeaderMap,
+) -> Response {
+    let Some(ms) = server.inner.media_servers.as_ref() else {
+        return text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Media server controller unavailable",
+        );
+    };
+    let target = match ms.resolve_upstream_stream_target(unit_uid).await {
+        Ok(t) => t,
+        Err(err) => {
+            return text_response(StatusCode::BAD_GATEWAY, &err.to_string());
+        }
+    };
+    let client = match build_origin_locked_stream_client(&target.base_url) {
+        Ok(c) => c,
+        Err(err) => {
+            return text_response(StatusCode::BAD_GATEWAY, &err.to_string());
+        }
+    };
+
+    let req_method = if method == Method::HEAD {
+        reqwest::Method::HEAD
+    } else {
+        reqwest::Method::GET
+    };
+    let mut upstream_req = client.request(req_method, &target.stream_url);
+    for (k, v) in &target.headers {
+        upstream_req = upstream_req.header(k.as_str(), v.as_str());
+    }
+    if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        upstream_req = upstream_req.header(header::RANGE, range);
+    }
+
+    let upstream_resp = match upstream_req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("Failed to connect to media server stream: {err}"),
+            );
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from)
+        .unwrap_or_else(|| target.mime_type.clone());
+    let content_length = upstream_resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let content_range = upstream_resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+
+    let mut builder = with_cors(
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CACHE_CONTROL, "no-store"),
+    );
+    if let Some(len) = content_length {
+        builder = builder.header(header::CONTENT_LENGTH, len);
+    }
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+    if method == Method::HEAD {
+        return builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let stream = upstream_resp.bytes_stream();
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn stream_poster_handler(
+    State(server): State<LocalMediaStreamServer>,
+    AxumPath((token, server_uid, item_id)): AxumPath<(String, String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if method == Method::OPTIONS {
+        return with_cors(Response::builder().status(StatusCode::NO_CONTENT))
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response());
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !is_allowed_loopback_host(host) {
+        return text_response(StatusCode::FORBIDDEN, "Forbidden host header");
+    }
+    if !constant_time_eq(token.as_bytes(), server.inner.token.as_bytes()) {
+        return text_response(StatusCode::FORBIDDEN, "Invalid media stream token");
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
+    }
+    let Some(ms) = server.inner.media_servers.as_ref() else {
+        return text_response(StatusCode::SERVICE_UNAVAILABLE, "Media servers unavailable");
+    };
+    match ms.fetch_poster_bytes(&server_uid, &item_id).await {
+        Ok((bytes, mime)) => {
+            let body = if method == Method::HEAD {
+                Body::empty()
+            } else {
+                Body::from(bytes)
+            };
+            with_cors(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, mime)
+                    .header(header::CACHE_CONTROL, "private, max-age=3600")
+                    .header("X-Content-Type-Options", "nosniff"),
+            )
+            .body(body)
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(_) => text_response(StatusCode::NOT_FOUND, "Poster not found"),
+    }
 }
 
 #[allow(clippy::result_large_err)]

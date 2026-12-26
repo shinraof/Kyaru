@@ -488,6 +488,8 @@ export interface AppServices {
   ): Promise<string>;
   loadCoverUrl(sha256: string): Promise<string | null>;
   setWindowTitle(viewLabel?: string): Promise<void>;
+  isWindowFullscreen(): Promise<boolean>;
+  setWindowFullscreen(fullscreen: boolean): Promise<boolean>;
 
   // Milestone 4 — NLP, Lookups, Anki & Goals
   getLinguisticsSnapshot(req?: LinguisticsQueryRequest): Promise<LinguisticsSnapshot>;
@@ -736,6 +738,78 @@ export interface AppServices {
   subscribeWebnovelProgress(
     cb: (event: WebnovelProgressEvent) => void,
   ): Promise<() => void>;
+
+  // Self-Hosted Media Servers (Jellyfin & Plex)
+  listMediaServers(): Promise<MediaServerSummary[]>;
+  saveMediaServer(input: SaveMediaServerInput): Promise<MediaServerSummary>;
+  deleteMediaServer(serverUid: string): Promise<void>;
+  testMediaServer(serverUid: string): Promise<MediaServerTestResult>;
+  signInJellyfinServer(
+    input: JellyfinSignInInput,
+  ): Promise<MediaServerSummary>;
+  listJellyfinUsers(
+    input: ListJellyfinUsersInput,
+  ): Promise<JellyfinUserOption[]>;
+  startPlexPinAuth(): Promise<PlexPinStartResult>;
+  pollPlexPinAuth(pinId: number): Promise<PlexPinPollResult>;
+  completePlexPinServer(
+    input: CompletePlexPinServerInput,
+  ): Promise<MediaServerSummary>;
+  listMediaServerLibraries(serverUid: string): Promise<MediaServerLibrary[]>;
+  listMediaServerSeries(
+    serverUid: string,
+    libraryId: string,
+    searchQuery?: string | null,
+  ): Promise<MediaServerSeries[]>;
+  getMediaServerSeriesDetail(
+    serverUid: string,
+    seriesId: string,
+  ): Promise<MediaServerSeriesDetail>;
+  getMediaServerPosterUrl(serverUid: string, itemId: string): Promise<string>;
+  importMediaServerSeries(
+    input: ImportMediaServerSeriesInput,
+  ): Promise<ImportMediaServerSeriesResult>;
+  refreshMediaServerWork(
+    workUid: string,
+  ): Promise<RefreshMediaServerWorkResult>;
+  prepareMediaServerPlayback(
+    unitUid: string,
+  ): Promise<MediaServerPlaybackContext>;
+  fetchMediaServerSubtitle(
+    input: FetchMediaServerSubtitleInput,
+  ): Promise<VideoSubtitleTrack>;
+  reportMediaServerProgress(
+    input: ReportMediaServerProgressInput,
+  ): Promise<void>;
+  getJimakuConfig(): Promise<JimakuConfigSummary>;
+  saveJimakuConfig(input: SaveJimakuConfigInput): Promise<JimakuConfigSummary>;
+  testJimakuConnection(
+    input?: TestJimakuConnectionInput,
+  ): Promise<JimakuTestResult>;
+  searchJimakuEntries(input: JimakuSearchInput): Promise<JimakuEntry[]>;
+  listJimakuEntryFiles(
+    entryId: number,
+    episode?: number | null,
+    nameFilter?: string | null,
+  ): Promise<JimakuFile[]>;
+  inspectJimakuArchive(
+    input: JimakuInspectArchiveInput,
+  ): Promise<JimakuArchivePreview>;
+  downloadJimakuSubtitle(
+    input: JimakuDownloadSubtitleInput,
+  ): Promise<VideoSubtitleTrack>;
+  getMpvPluginsOverview(): Promise<MpvPluginsOverview>;
+  updateMpvPluginsConfig(
+    input: UpdateMpvPluginsConfigInput,
+  ): Promise<MpvPluginsOverview>;
+  installMpvPlugin(pluginId: string): Promise<MpvPluginsOverview>;
+  setMpvPluginEnabled(
+    pluginId: string,
+    enabled: boolean,
+  ): Promise<MpvPluginsOverview>;
+  uninstallMpvPlugin(pluginId: string): Promise<MpvPluginsOverview>;
+  getMpvScriptOpt(name: string): Promise<MpvScriptOptFile>;
+  saveMpvScriptOpt(input: SaveMpvScriptOptInput): Promise<MpvScriptOptFile>;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -2206,6 +2280,7 @@ export interface WatchShelfUnit {
   mediaAssetUri: string | null;
   sourceKind: MediaAssetSourceKind;
   isYoutubeStream: boolean;
+  isMediaServerStream?: boolean;
 }
 
 export interface WatchShelfWork {
@@ -2220,6 +2295,8 @@ export interface WatchShelfWork {
   subtitledCount: number;
   resumeUnitUid: string | null;
   units: WatchShelfUnit[];
+  mediaServerUid?: string | null;
+  mediaServerKind?: MediaServerKind | null;
 }
 
 export interface YtdlpStatus {
@@ -2427,6 +2504,11 @@ export interface NativeMediaTrack {
   isBitmap: boolean;
 }
 
+export interface NativeChapter {
+  title: string | null;
+  time: number;
+}
+
 export interface NativeVideoState {
   unitUid: string | null;
   sourceUri: string | null;
@@ -2448,6 +2530,7 @@ export interface NativeVideoState {
   liveSubStart?: number | null;
   liveSubEnd?: number | null;
   tracks: NativeMediaTrack[];
+  chapters?: NativeChapter[];
   error: string | null;
 }
 
@@ -2461,6 +2544,9 @@ export type NativeVideoCommand =
   | { type: "setMute"; muted: boolean }
   | { type: "setAudioTrack"; trackId: number }
   | { type: "setSubtitleTrack"; trackId: number | null }
+  | { type: "keypress"; key: string }
+  | { type: "scriptBinding"; name: string }
+  | { type: "scriptMessage"; args: string[] }
   | { type: "stop" };
 
 export interface NativeVideoLoadResult {
@@ -2740,4 +2826,347 @@ export interface WebnovelUpdateRequest {
   workUid: string;
   jobId?: string | null;
   includeNotes?: boolean | null;
+}
+
+// ---------------------------------------------------------------------------
+// Self-Hosted Media Servers (Jellyfin & Plex)
+// ---------------------------------------------------------------------------
+
+export type MediaServerKind = "jellyfin" | "plex";
+
+export interface MediaServerSummary {
+  uid: string;
+  kind: MediaServerKind;
+  name: string;
+  baseUrl: string;
+  userId: string | null;
+  username: string | null;
+  machineIdentifier: string | null;
+  hasToken: boolean;
+  syncProgressTwoWay: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SaveMediaServerInput {
+  uid?: string | null;
+  kind: MediaServerKind;
+  name: string;
+  baseUrl: string;
+  token?: string | null;
+  userId?: string | null;
+  username?: string | null;
+  machineIdentifier?: string | null;
+  syncProgressTwoWay?: boolean;
+}
+
+export interface JellyfinSignInInput {
+  existingUid?: string | null;
+  name: string;
+  baseUrl: string;
+  username: string;
+  password: string;
+  syncProgressTwoWay?: boolean;
+}
+
+export interface JellyfinUserOption {
+  id: string;
+  name: string;
+}
+
+export interface ListJellyfinUsersInput {
+  baseUrl: string;
+  apiKey?: string | null;
+  serverUid?: string | null;
+}
+
+export interface PlexPinStartResult {
+  pinId: number;
+  code: string;
+  authUrl: string;
+  expiresAt: string | null;
+}
+
+export interface PlexDiscoveredConnection {
+  uri: string;
+  local: boolean;
+  relay: boolean;
+}
+
+export interface PlexDiscoveredServer {
+  name: string;
+  machineIdentifier: string;
+  owned: boolean;
+  connections: PlexDiscoveredConnection[];
+}
+
+export interface PlexPinPollResult {
+  completed: boolean;
+  expired: boolean;
+  username: string | null;
+  discoveredServers: PlexDiscoveredServer[];
+}
+
+export interface CompletePlexPinServerInput {
+  pinId: number;
+  existingUid?: string | null;
+  name: string;
+  baseUrl: string;
+  machineIdentifier?: string | null;
+  syncProgressTwoWay?: boolean;
+}
+
+export interface MediaServerTestResult {
+  connected: boolean;
+  serverName: string | null;
+  serverVersion: string | null;
+  userName: string | null;
+  error: string | null;
+}
+
+export interface MediaServerLibrary {
+  id: string;
+  name: string;
+  collectionType: string;
+  itemCount: number | null;
+}
+
+export interface MediaServerSeries {
+  id: string;
+  serverUid: string;
+  title: string;
+  originalTitle: string | null;
+  year: number | null;
+  overview: string;
+  episodeCount: number | null;
+  hasPoster: boolean;
+  providerIds: Record<string, string>;
+  alreadyImportedWorkUid: string | null;
+}
+
+export interface MediaServerSeason {
+  id: string;
+  seasonNumber: number;
+  title: string;
+  episodeCount: number;
+}
+
+export interface MediaServerEpisode {
+  id: string;
+  serverUid: string;
+  seriesId: string;
+  seasonNumber: number;
+  episodeNumber: number;
+  numberLabel: string;
+  title: string;
+  overview: string;
+  durationSeconds: number;
+  watched: boolean;
+  resumePositionSeconds: number;
+  hasJapaneseTextSubs: boolean;
+  alreadyImportedUnitUid: string | null;
+}
+
+export interface MediaServerSeriesDetail {
+  series: MediaServerSeries;
+  seasons: MediaServerSeason[];
+  episodes: MediaServerEpisode[];
+}
+
+export interface ImportMediaServerSeriesInput {
+  serverUid: string;
+  seriesId: string;
+  episodeIds?: string[];
+  targetWorkUid?: string | null;
+  subcategory?: string | null;
+}
+
+export interface ImportMediaServerSeriesResult {
+  workUid: string;
+  title: string;
+  importedCount: number;
+  updatedCount: number;
+  firstUnitUid: string | null;
+}
+
+export interface RefreshMediaServerWorkResult {
+  workUid: string;
+  addedCount: number;
+  updatedCount: number;
+  totalEpisodes: number;
+}
+
+export interface MediaServerSubtitleTrackInfo {
+  trackId: string;
+  streamIndex: number;
+  language: string | null;
+  title: string | null;
+  codec: string;
+  isText: boolean;
+  isExternal: boolean;
+  isJapanese: boolean;
+  downloadable: boolean;
+}
+
+export interface MediaServerPlaybackContext {
+  unitUid: string;
+  serverUid: string;
+  serverKind: MediaServerKind;
+  itemId: string;
+  syncProgressTwoWay: boolean;
+  remotePositionSeconds: number;
+  remoteDurationSeconds: number;
+  remoteWatched: boolean;
+  remoteLastPlayedMs: number | null;
+  subtitleTracks: MediaServerSubtitleTrackInfo[];
+  autoFetchedSubtitles: VideoSubtitleTrack | null;
+  subtitleNotice: string | null;
+}
+
+export interface ReportMediaServerProgressInput {
+  unitUid: string;
+  state: "playing" | "paused" | "stopped";
+  positionSeconds: number;
+  durationSeconds: number;
+}
+
+export interface FetchMediaServerSubtitleInput {
+  unitUid: string;
+  trackId: string;
+}
+
+export interface JimakuConfigSummary {
+  hasApiKey: boolean;
+  apiKeyHint: string | null;
+  updatedAt: number | null;
+}
+
+export interface SaveJimakuConfigInput {
+  apiKey?: string | null;
+  clearApiKey?: boolean;
+}
+
+export interface TestJimakuConnectionInput {
+  apiKey?: string | null;
+}
+
+export interface JimakuTestResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface JimakuSearchInput {
+  query?: string | null;
+  anilistId?: number | null;
+  anime?: boolean;
+  movies?: boolean;
+  tv?: boolean;
+}
+
+export interface JimakuEntryFlags {
+  anime: boolean;
+  movie: boolean;
+  unverified: boolean;
+  external: boolean;
+  adult: boolean;
+}
+
+export interface JimakuEntry {
+  id: number;
+  name: string;
+  englishName: string | null;
+  japaneseName: string | null;
+  anilistId: number | null;
+  flags: JimakuEntryFlags;
+  lastModified: string | null;
+}
+
+export interface JimakuFile {
+  url: string;
+  name: string;
+  size: number;
+  lastModified: string | null;
+  extension: string;
+  isArchive: boolean;
+}
+
+export interface JimakuArchiveEntry {
+  memberPath: string;
+  displayName: string;
+  extension: string;
+  size: number;
+}
+
+export interface JimakuArchivePreview {
+  archiveName: string;
+  entries: JimakuArchiveEntry[];
+}
+
+export interface JimakuInspectArchiveInput {
+  fileUrl: string;
+  fileName: string;
+}
+
+export interface JimakuDownloadSubtitleInput {
+  unitUid: string;
+  fileUrl: string;
+  fileName: string;
+  archiveMember?: string | null;
+}
+
+export interface MpvPluginsConfig {
+  enabled: boolean;
+  allowMpvOsd: boolean;
+  forwardUnboundKeys: boolean;
+  disabledPlugins: string[];
+}
+
+export interface UpdateMpvPluginsConfigInput {
+  enabled?: boolean;
+  allowMpvOsd?: boolean;
+  forwardUnboundKeys?: boolean;
+}
+
+export interface MpvHostToolStatus {
+  name: string;
+  available: boolean;
+  version: string | null;
+}
+
+export interface MpvPluginInfo {
+  id: string;
+  name: string;
+  curated: boolean;
+  installed: boolean;
+  enabled: boolean;
+  description: string;
+  repo: string | null;
+  homepageUrl: string | null;
+  entryPath: string | null;
+  scriptOptName: string;
+  hasScriptOpt: boolean;
+  requiredTool: string | null;
+  requiredToolAvailable: boolean | null;
+  defaultKeybinding: string | null;
+}
+
+export interface MpvPluginsOverview {
+  config: MpvPluginsConfig;
+  mpvConfigDir: string;
+  scriptsDir: string;
+  scriptOptsDir: string;
+  hostTools: MpvHostToolStatus[];
+  plugins: MpvPluginInfo[];
+}
+
+export interface MpvScriptOptFile {
+  name: string;
+  path: string;
+  exists: boolean;
+  content: string;
+}
+
+export interface SaveMpvScriptOptInput {
+  name: string;
+  content: string;
 }

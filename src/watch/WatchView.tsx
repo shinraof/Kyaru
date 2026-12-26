@@ -7,7 +7,9 @@ import {
   Loader2,
   Play,
   Plus,
+  RefreshCw,
   Search,
+  Server,
   Subtitles,
   Tv,
   Youtube,
@@ -16,12 +18,14 @@ import { CoverImage } from "../library/CoverImage";
 import { formatTimestampSeconds } from "../reader/progress";
 import type {
   AppServices,
+  ImportMediaServerSeriesResult,
   ImportTorrentResult,
   TorrentJobSnapshot,
   WatchShelfUnit,
   WatchShelfWork,
   YoutubeImportResult,
 } from "../services/types";
+import { JimakuSearchModal } from "./JimakuSearchModal";
 import { VideoImportModal } from "./VideoImportModal";
 import { TorrentDownloadsDrawer } from "./TorrentDownloadsDrawer";
 
@@ -31,6 +35,7 @@ export interface WatchViewProps {
   onTitleChange?: (label: string) => void;
   onOpenPlayer: (workUid: string, unitUid: string) => void;
   onShelfMutated?: () => void;
+  onOpenMediaServerSettings?: () => void;
 }
 
 export function WatchView({
@@ -39,6 +44,7 @@ export function WatchView({
   onTitleChange,
   onOpenPlayer,
   onShelfMutated,
+  onOpenMediaServerSettings,
 }: WatchViewProps) {
   const [shows, setShows] = useState<WatchShelfWork[]>([]);
   const [loading, setLoading] = useState(true);
@@ -48,7 +54,13 @@ export function WatchView({
   const [selectedWorkUid, setSelectedWorkUid] = useState<string | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
   const [relinking, setRelinking] = useState(false);
+  const [refreshingServer, setRefreshingServer] = useState(false);
   const [attachingUnitUid, setAttachingUnitUid] = useState<string | null>(null);
+  const [jimakuTarget, setJimakuTarget] = useState<{
+    workTitle: string;
+    unitUid: string;
+    unitLabel: string;
+  } | null>(null);
   const [torrentJobs, setTorrentJobs] = useState<TorrentJobSnapshot[]>([]);
   const [showDownloads, setShowDownloads] = useState(false);
   const subInputRef = useRef<HTMLInputElement | null>(null);
@@ -201,6 +213,36 @@ export function WatchView({
     }
   };
 
+  const handleMediaServerImported = (result: ImportMediaServerSeriesResult) => {
+    setShowImportModal(false);
+    const totalTouched = result.importedCount + result.updatedCount;
+    setToast(
+      `Imported "${result.title}" (${result.importedCount} new${result.updatedCount > 0 ? `, ${result.updatedCount} updated` : ""}${totalTouched === 0 ? "0 changes" : ""}).`,
+    );
+    setSelectedWorkUid(result.workUid);
+    onShelfMutated?.();
+    void loadShelf();
+  };
+
+  const handleRefreshMediaServerWork = async (workUid: string) => {
+    setRefreshingServer(true);
+    setError(null);
+    try {
+      const report = await services.refreshMediaServerWork(workUid);
+      setToast(
+        report.addedCount > 0
+          ? `Added ${report.addedCount} new episode${report.addedCount === 1 ? "" : "s"} (${report.totalEpisodes} total).`
+          : `Up to date (${report.totalEpisodes} episode${report.totalEpisodes === 1 ? "" : "s"}).`,
+      );
+      onShelfMutated?.();
+      void loadShelf();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshingServer(false);
+    }
+  };
+
   const handleRelinkShowFolder = async (workUid: string) => {
     const folder = window.prompt(
       "Enter folder path containing episode video files to relink:",
@@ -286,8 +328,13 @@ export function WatchView({
             </h1>
             {selectedShow && (
               <p className="text-xs text-[var(--m3-on-surface-variant)]">
-                {selectedShow.subcategory || "Anime"} · {selectedShow.episodeCount}{" "}
-                episode{selectedShow.episodeCount === 1 ? "" : "s"}
+                {selectedShow.subcategory || "Anime"}
+                {selectedShow.mediaServerKind
+                  ? ` · ${selectedShow.mediaServerKind === "jellyfin" ? "Jellyfin" : "Plex"}`
+                  : ""}
+                {" · "}
+                {selectedShow.episodeCount} episode
+                {selectedShow.episodeCount === 1 ? "" : "s"}
               </p>
             )}
           </div>
@@ -310,7 +357,23 @@ export function WatchView({
             </button>
           )}
 
-          {selectedShow && (
+          {selectedShow?.mediaServerUid && (
+            <button
+              type="button"
+              disabled={refreshingServer}
+              onClick={() => void handleRefreshMediaServerWork(selectedShow.uid)}
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
+            >
+              {refreshingServer ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              <span>Refresh Episodes</span>
+            </button>
+          )}
+
+          {selectedShow && !selectedShow.mediaServerUid && (
             <button
               type="button"
               disabled={relinking}
@@ -410,6 +473,14 @@ export function WatchView({
                         YouTube Stream
                       </span>
                     )}
+                    {unit.isMediaServerStream && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--m3-primary)]">
+                        <Server className="h-3 w-3" />
+                        {selectedShow.mediaServerKind === "plex"
+                          ? "Plex"
+                          : "Jellyfin"}
+                      </span>
+                    )}
                     {unitDownloadProgress.has(unit.uid) && (
                       <span className="inline-flex items-center gap-1 rounded-full bg-[var(--m3-primary-container)] px-2 py-0.5 text-[10px] font-semibold text-[var(--m3-on-primary-container)]">
                         <Download className="h-3 w-3" />
@@ -423,7 +494,9 @@ export function WatchView({
                       </span>
                     ) : (
                       <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[10px] text-[var(--m3-on-surface-variant)]">
-                        No subtitles paired
+                        {unit.isMediaServerStream
+                          ? "Auto-fetches JA subs on open"
+                          : "No subtitles paired"}
                       </span>
                     )}
                   </div>
@@ -440,6 +513,21 @@ export function WatchView({
                 </div>
 
                 <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setJimakuTarget({
+                        workTitle: selectedShow.title,
+                        unitUid: unit.uid,
+                        unitLabel: unit.numberLabel || unit.title,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1.5 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                  >
+                    <Search className="h-3.5 w-3.5" />
+                    Jimaku
+                  </button>
+
                   <button
                     type="button"
                     disabled={attachingUnitUid === unit.uid}
@@ -478,8 +566,8 @@ export function WatchView({
             No videos bound yet
           </h2>
           <p className="mt-1 max-w-md text-xs text-[var(--m3-on-surface-variant)]">
-            Import a YouTube URL, a torrent, or local episode videos to start
-            watching with interactive subtitles.
+            Import from Jellyfin or Plex, a YouTube URL, a torrent, or local
+            episode videos to start watching with interactive subtitles.
           </p>
           <button
             type="button"
@@ -584,6 +672,9 @@ export function WatchView({
                       {show.title}
                     </div>
                     <div className="text-[11px] text-[var(--m3-on-surface-variant)]">
+                      {show.mediaServerKind
+                        ? `${show.mediaServerKind === "jellyfin" ? "Jellyfin" : "Plex"} · `
+                        : ""}
                       {show.subtitledCount}/{show.episodeCount} subtitles paired
                     </div>
                   </div>
@@ -602,6 +693,8 @@ export function WatchView({
           onClose={() => setShowImportModal(false)}
           onImported={handleImported}
           onTorrentImported={handleTorrentImported}
+          onMediaServerImported={handleMediaServerImported}
+          onOpenMediaServerSettings={onOpenMediaServerSettings}
         />
       )}
 
@@ -615,6 +708,23 @@ export function WatchView({
             onShelfMutated?.();
             void loadShelf();
           }}
+        />
+      )}
+
+      {jimakuTarget && (
+        <JimakuSearchModal
+          services={services}
+          unitUid={jimakuTarget.unitUid}
+          workTitle={jimakuTarget.workTitle}
+          unitLabel={jimakuTarget.unitLabel}
+          onAttached={(track) => {
+            setToast(
+              `Attached "${track.fileName ?? "subtitles"}" (${track.cues.length} cues) from Jimaku.`,
+            );
+            onShelfMutated?.();
+            void loadShelf();
+          }}
+          onClose={() => setJimakuTarget(null)}
         />
       )}
     </div>

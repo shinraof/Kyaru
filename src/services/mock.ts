@@ -205,6 +205,7 @@ export function createMockServices(): AppServices {
   const today = todayIsoDate();
   const nowMs = Date.now();
   let uidSeq = 100;
+  let mockWindowFullscreen = false;
   const nextUid = (prefix: string) => makeUid(prefix, ++uidSeq);
 
   const coverMap = new Map<string, string>([
@@ -2776,6 +2777,26 @@ export function createMockServices(): AppServices {
       if (typeof document !== "undefined") {
         document.title = formatWindowTitle(viewLabel);
       }
+    },
+
+    async isWindowFullscreen(): Promise<boolean> {
+      return mockWindowFullscreen;
+    },
+
+    async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
+      mockWindowFullscreen = fullscreen;
+      if (typeof document !== "undefined") {
+        try {
+          if (fullscreen && !document.fullscreenElement) {
+            await document.documentElement.requestFullscreen?.();
+          } else if (!fullscreen && document.fullscreenElement) {
+            await document.exitFullscreen?.();
+          }
+        } catch {
+          // Ignore jsdom / iframe restrictions
+        }
+      }
+      return mockWindowFullscreen;
     },
 
     async getLinguisticsSnapshot(
@@ -6094,11 +6115,12 @@ export function createMockServices(): AppServices {
           const prog = parseUnitReaderProgress(u.readerProgressJson);
           const pb = prog.playback;
           const uri = u.mediaAssetUri ?? "";
+          const isMediaServerStream = uri.startsWith("kyaru-mediaserver://");
           const sourceKind: import("./types").MediaAssetSourceKind = uri.startsWith(
             "managed://",
           )
             ? "managed"
-            : /^https?:\/\//i.test(uri)
+            : /^https?:\/\//i.test(uri) || isMediaServerStream
               ? "remote_stream"
               : "local_path";
           const isYoutubeStream =
@@ -6124,6 +6146,7 @@ export function createMockServices(): AppServices {
             mediaAssetUri: u.mediaAssetUri,
             sourceKind,
             isYoutubeStream,
+            isMediaServerStream,
           };
         });
         const resumeUnit =
@@ -6132,6 +6155,7 @@ export function createMockServices(): AppServices {
               (b.lastOpenedAt ?? 0) - (a.lastOpenedAt ?? 0) ||
               b.positionSeconds - a.positionSeconds,
           )[0] ?? null;
+        const msKind = work.extraData?.media_server_kind;
         out.push({
           uid: work.uid,
           title: work.title,
@@ -6144,6 +6168,9 @@ export function createMockServices(): AppServices {
           subtitledCount: shelfUnits.filter((u) => u.hasSubtitles).length,
           resumeUnitUid: resumeUnit?.uid ?? null,
           units: shelfUnits,
+          mediaServerUid: work.extraData?.media_server_uid ?? null,
+          mediaServerKind:
+            msKind === "jellyfin" || msKind === "plex" ? msKind : null,
         });
       }
       return out;
@@ -7162,8 +7189,612 @@ export function createMockServices(): AppServices {
         mockWebnovelListeners.delete(cb);
       };
     },
+    async listMediaServers() {
+      return [...mockMediaServers.values()];
+    },
+    async saveMediaServer(input) {
+      const now = Date.now();
+      const uid = input.uid?.trim() || `ms-${input.kind}-${now}`;
+      const existing = mockMediaServers.get(uid);
+      const summary: import("./types").MediaServerSummary = {
+        uid,
+        kind: input.kind,
+        name: input.name.trim() || (input.kind === "jellyfin" ? "Jellyfin" : "Plex"),
+        baseUrl: input.baseUrl.trim().replace(/\/+$/, ""),
+        userId: input.userId ?? existing?.userId ?? null,
+        username: input.username ?? existing?.username ?? null,
+        machineIdentifier:
+          input.machineIdentifier ?? existing?.machineIdentifier ?? null,
+        hasToken: Boolean(input.token?.trim() || existing?.hasToken),
+        syncProgressTwoWay:
+          input.syncProgressTwoWay ?? existing?.syncProgressTwoWay ?? true,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      mockMediaServers.set(uid, summary);
+      return summary;
+    },
+    async deleteMediaServer(serverUid) {
+      mockMediaServers.delete(serverUid);
+    },
+    async testMediaServer(serverUid) {
+      const s = mockMediaServers.get(serverUid);
+      if (!s) {
+        return {
+          connected: false,
+          serverName: null,
+          serverVersion: null,
+          userName: null,
+          error: "Media server not found",
+        };
+      }
+      return {
+        connected: true,
+        serverName: s.name,
+        serverVersion: s.kind === "jellyfin" ? "10.10.6" : "1.41.3",
+        userName: s.username ?? "immersion",
+        error: null,
+      };
+    },
+    async signInJellyfinServer(input) {
+      return this.saveMediaServer({
+        uid: input.existingUid ?? null,
+        kind: "jellyfin",
+        name: input.name || "Home Jellyfin",
+        baseUrl: input.baseUrl,
+        token: "mock-jf-token",
+        userId: "jf-user-1",
+        username: input.username || "immersion",
+        syncProgressTwoWay: input.syncProgressTwoWay ?? true,
+      });
+    },
+    async listJellyfinUsers() {
+      return [
+        { id: "jf-user-1", name: "immersion" },
+        { id: "jf-user-2", name: "admin" },
+      ];
+    },
+    async startPlexPinAuth() {
+      return {
+        pinId: 90421,
+        code: "KYRU",
+        authUrl: "https://app.plex.tv/auth#?clientID=kyaru-mock&code=KYRU",
+        expiresAt: new Date(Date.now() + 900_000).toISOString(),
+      };
+    },
+    async pollPlexPinAuth() {
+      return {
+        completed: true,
+        expired: false,
+        username: "plex-user",
+        discoveredServers: [
+          {
+            name: "Home Plex",
+            machineIdentifier: "plex-mock-machine-1",
+            owned: true,
+            connections: [
+              { uri: "http://192.168.1.50:32400", local: true, relay: false },
+            ],
+          },
+        ],
+      };
+    },
+    async completePlexPinServer(input) {
+      return this.saveMediaServer({
+        uid: input.existingUid ?? null,
+        kind: "plex",
+        name: input.name || "Home Plex",
+        baseUrl: input.baseUrl,
+        token: "mock-plex-token",
+        username: "plex-user",
+        machineIdentifier: input.machineIdentifier ?? "plex-mock-machine-1",
+        syncProgressTwoWay: input.syncProgressTwoWay ?? true,
+      });
+    },
+    async listMediaServerLibraries() {
+      return [
+        { id: "lib-anime", name: "Anime", collectionType: "tvshows", itemCount: 2 },
+      ];
+    },
+    async listMediaServerSeries(serverUid, _libraryId, searchQuery) {
+      const items: import("./types").MediaServerSeries[] = [
+        {
+          id: "series-frieren",
+          serverUid,
+          title: "葬送のフリーレン",
+          originalTitle: "葬送のフリーレン",
+          year: 2023,
+          overview: "魔王を倒した勇者一行の、その後を描くファンタジー。",
+          episodeCount: 2,
+          hasPoster: false,
+          providerIds: { anilist: "154587" },
+          alreadyImportedWorkUid: null,
+        },
+        {
+          id: "series-kusuriya",
+          serverUid,
+          title: "薬屋のひとりごと",
+          originalTitle: "薬屋のひとりごと",
+          year: 2023,
+          overview: "後宮を舞台に薬師の少女・猫猫が難事件を解く。",
+          episodeCount: 2,
+          hasPoster: false,
+          providerIds: {},
+          alreadyImportedWorkUid: null,
+        },
+      ];
+      const q = (searchQuery ?? "").trim().toLowerCase();
+      return q
+        ? items.filter((s) => s.title.toLowerCase().includes(q))
+        : items;
+    },
+    async getMediaServerSeriesDetail(serverUid, seriesId) {
+      const list = await this.listMediaServerSeries(serverUid, "lib-anime");
+      const series = list.find((s) => s.id === seriesId) ?? list[0];
+      return {
+        series,
+        seasons: [{ id: "s1", seasonNumber: 1, title: "Season 1", episodeCount: 2 }],
+        episodes: [
+          {
+            id: `${series.id}-ep1`,
+            serverUid,
+            seriesId: series.id,
+            seasonNumber: 1,
+            episodeNumber: 1,
+            numberLabel: "S01E01",
+            title: "冒険の終わり",
+            overview: "",
+            durationSeconds: 1440,
+            watched: false,
+            resumePositionSeconds: 0,
+            hasJapaneseTextSubs: true,
+            alreadyImportedUnitUid: null,
+          },
+          {
+            id: `${series.id}-ep2`,
+            serverUid,
+            seriesId: series.id,
+            seasonNumber: 1,
+            episodeNumber: 2,
+            numberLabel: "S01E02",
+            title: "別に魔法じゃなくたって…",
+            overview: "",
+            durationSeconds: 1440,
+            watched: false,
+            resumePositionSeconds: 0,
+            hasJapaneseTextSubs: true,
+            alreadyImportedUnitUid: null,
+          },
+        ],
+      };
+    },
+    async getMediaServerPosterUrl(serverUid, itemId) {
+      return `/api/v1/media-servers/${encodeURIComponent(serverUid)}/poster/${encodeURIComponent(itemId)}`;
+    },
+    async importMediaServerSeries(input) {
+      const detail = await this.getMediaServerSeriesDetail(
+        input.serverUid,
+        input.seriesId,
+      );
+      const server = mockMediaServers.get(input.serverUid);
+      let workUid = input.targetWorkUid ?? "";
+      if (!workUid || !works.has(workUid)) {
+        const created = await this.createWork({
+          title: detail.series.title,
+          variant: "",
+          category: "Watching",
+          subcategory: input.subcategory || "Anime",
+          status: "Active",
+          trackingStatus: "Ongoing",
+          language: "Japanese",
+          description: detail.series.overview,
+          characterCountTarget: 0,
+          unitCountTarget: detail.episodes.length,
+          extraData: {
+            media_server_uid: input.serverUid,
+            media_server_kind: server?.kind ?? "jellyfin",
+            media_server_series_id: detail.series.id,
+          },
+          tagUids: [],
+        });
+        workUid = created.work.uid;
+      }
+      const chosen =
+        input.episodeIds && input.episodeIds.length > 0
+          ? detail.episodes.filter((e) => input.episodeIds!.includes(e.id))
+          : detail.episodes;
+      let firstUnitUid: string | null = null;
+      for (const ep of chosen) {
+        const unit = await this.upsertUnit({
+          workUid,
+          unitKind: "episode",
+          sortIndex: ep.seasonNumber * 1000 + ep.episodeNumber,
+          numberLabel: ep.numberLabel,
+          title: ep.title,
+          characterCount: 0,
+          pageCount: 0,
+          durationSeconds: Math.round(ep.durationSeconds),
+          trackingStatus: ep.watched ? "Complete" : "Ongoing",
+        });
+        const stored = units.get(unit.uid);
+        if (stored) {
+          stored.mediaAssetUri = `kyaru-mediaserver://${input.serverUid}/${ep.id}`;
+        }
+        if (!firstUnitUid) firstUnitUid = unit.uid;
+      }
+      return {
+        workUid,
+        title: detail.series.title,
+        importedCount: chosen.length,
+        updatedCount: 0,
+        firstUnitUid,
+      };
+    },
+    async refreshMediaServerWork(workUid) {
+      const count = [...units.values()].filter((u) => u.workUid === workUid).length;
+      return {
+        workUid,
+        addedCount: 0,
+        updatedCount: count,
+        totalEpisodes: count,
+      };
+    },
+    async prepareMediaServerPlayback(unitUid) {
+      const track: import("./types").VideoSubtitleTrack = {
+        unitUid,
+        subtitleAssetUri: `managed://mock-ms-${unitUid}.srt`,
+        fileName: "Japanese.srt",
+        format: "srt",
+        source: "media_server",
+        cues: DEFAULT_MOCK_VIDEO_CUES,
+      };
+      mockSubtitlesByUnit.set(unitUid, track);
+      return {
+        unitUid,
+        serverUid: "mock-server",
+        serverKind: "jellyfin",
+        itemId: "mock-ep-1",
+        syncProgressTwoWay: true,
+        remotePositionSeconds: 0,
+        remoteDurationSeconds: 1440,
+        remoteWatched: false,
+        remoteLastPlayedMs: null,
+        subtitleTracks: [
+          {
+            trackId: "0:2",
+            streamIndex: 2,
+            language: "jpn",
+            title: "日本語 (ASS)",
+            codec: "ass",
+            isText: true,
+            isExternal: false,
+            isJapanese: true,
+            downloadable: true,
+          },
+        ],
+        autoFetchedSubtitles: track,
+        subtitleNotice: null,
+      };
+    },
+    async fetchMediaServerSubtitle(input) {
+      const track: import("./types").VideoSubtitleTrack = {
+        unitUid: input.unitUid,
+        subtitleAssetUri: `managed://mock-ms-${input.unitUid}-${input.trackId}.srt`,
+        fileName: `Track-${input.trackId}.srt`,
+        format: "srt",
+        source: "media_server",
+        cues: DEFAULT_MOCK_VIDEO_CUES,
+      };
+      mockSubtitlesByUnit.set(input.unitUid, track);
+      return track;
+    },
+    async reportMediaServerProgress() {
+      // No-op in mock mode
+    },
+    async getJimakuConfig() {
+      return buildMockJimakuSummary();
+    },
+    async saveJimakuConfig(input) {
+      if (input.clearApiKey) {
+        mockJimakuApiKey = "";
+        mockJimakuUpdatedAt = Date.now();
+      } else if (input.apiKey !== undefined) {
+        mockJimakuApiKey = (input.apiKey ?? "").trim();
+        mockJimakuUpdatedAt = Date.now();
+      }
+      return buildMockJimakuSummary();
+    },
+    async testJimakuConnection(input) {
+      const candidate = input?.apiKey?.trim() || mockJimakuApiKey;
+      if (!candidate) {
+        return {
+          ok: false,
+          message:
+            "Jimaku API key is not configured. Add your API key from jimaku.cc/account.",
+        };
+      }
+      return {
+        ok: true,
+        message: "Connected to Jimaku API successfully.",
+      };
+    },
+    async searchJimakuEntries(input) {
+      if (!mockJimakuApiKey) {
+        throw new Error(
+          "Jimaku API key is not configured. Add your API key from jimaku.cc/account.",
+        );
+      }
+      const q = (input.query ?? "").trim().toLowerCase();
+      const catalog: import("./types").JimakuEntry[] = [
+        {
+          id: 42,
+          name: "Sousou no Frieren",
+          englishName: "Frieren: Beyond Journey's End",
+          japaneseName: "葬送のフリーレン",
+          anilistId: 154587,
+          flags: {
+            anime: true,
+            movie: false,
+            unverified: false,
+            external: false,
+            adult: false,
+          },
+          lastModified: "2026-01-12T08:00:00Z",
+        },
+        {
+          id: 108,
+          name: "Bocchi the Rock!",
+          englishName: "BOCCHI THE ROCK!",
+          japaneseName: "ぼっち・ざ・ろっく！",
+          anilistId: 130003,
+          flags: {
+            anime: true,
+            movie: false,
+            unverified: false,
+            external: false,
+            adult: false,
+          },
+          lastModified: "2026-01-05T11:30:00Z",
+        },
+      ];
+      return catalog.filter((entry) => {
+        if (input.anilistId && entry.anilistId === input.anilistId) return true;
+        if (!q) return true;
+        return (
+          entry.name.toLowerCase().includes(q) ||
+          (entry.englishName ?? "").toLowerCase().includes(q) ||
+          (entry.japaneseName ?? "").toLowerCase().includes(q)
+        );
+      });
+    },
+    async listJimakuEntryFiles(entryId, episode) {
+      if (!mockJimakuApiKey) {
+        throw new Error("Jimaku API key is not configured.");
+      }
+      const epNum = episode ?? 1;
+      const epPad = String(epNum).padStart(2, "0");
+      return [
+        {
+          url: `https://jimaku.cc/entry/${entryId}/download/ep${epPad}.ass`,
+          name: `Episode_${epPad}_WEBRip.ja.ass`,
+          size: 48210,
+          lastModified: "2026-01-12T08:00:00Z",
+          extension: "ass",
+          isArchive: false,
+        },
+        {
+          url: `https://jimaku.cc/entry/${entryId}/download/season_pack.zip`,
+          name: `Season_01_Complete.ja.zip`,
+          size: 312400,
+          lastModified: "2026-01-10T08:00:00Z",
+          extension: "zip",
+          isArchive: true,
+        },
+      ];
+    },
+    async inspectJimakuArchive(input) {
+      return {
+        archiveName: input.fileName,
+        entries: [
+          {
+            memberPath: "Ep01.ja.srt",
+            displayName: "Ep01.ja.srt",
+            extension: "srt",
+            size: 32100,
+          },
+          {
+            memberPath: "Ep02.ja.srt",
+            displayName: "Ep02.ja.srt",
+            extension: "srt",
+            size: 34200,
+          },
+        ],
+      };
+    },
+    async downloadJimakuSubtitle(input) {
+      const resolvedName = input.archiveMember
+        ? input.archiveMember.split("/").pop() || input.fileName
+        : input.fileName;
+      const ext = resolvedName.split(".").pop()?.toLowerCase() ?? "ass";
+      const track: import("./types").VideoSubtitleTrack = {
+        unitUid: input.unitUid,
+        subtitleAssetUri: `managed://mock-jimaku-${input.unitUid}.${ext}`,
+        fileName: resolvedName,
+        format: ext,
+        source: "jimaku",
+        cues: DEFAULT_MOCK_VIDEO_CUES,
+      };
+      mockSubtitlesByUnit.set(input.unitUid, track);
+      return track;
+    },
+    async getMpvPluginsOverview() {
+      return buildMockMpvPluginsOverview();
+    },
+    async updateMpvPluginsConfig(input) {
+      if (typeof input.enabled === "boolean") {
+        mockMpvPluginsConfig.enabled = input.enabled;
+      }
+      if (typeof input.allowMpvOsd === "boolean") {
+        mockMpvPluginsConfig.allowMpvOsd = input.allowMpvOsd;
+      }
+      if (typeof input.forwardUnboundKeys === "boolean") {
+        mockMpvPluginsConfig.forwardUnboundKeys = input.forwardUnboundKeys;
+      }
+      return buildMockMpvPluginsOverview();
+    },
+    async installMpvPlugin(pluginId) {
+      if (pluginId !== "videoclip" && pluginId !== "sponsorblock") {
+        throw new Error(`Unknown curated MPV plugin: ${pluginId}`);
+      }
+      mockInstalledMpvPlugins.add(pluginId);
+      mockMpvPluginsConfig.enabled = true;
+      mockMpvPluginsConfig.disabledPlugins =
+        mockMpvPluginsConfig.disabledPlugins.filter((id) => id !== pluginId);
+      if (!mockMpvScriptOpts.has(pluginId)) {
+        mockMpvScriptOpts.set(
+          pluginId,
+          pluginId === "videoclip"
+            ? "video_folder_path=~/Videos\naudio_folder_path=~/Music\nvideo_height=480\nuse_ffmpeg=yes\n"
+            : "server_address=https://sponsor.ajay.app\ncategories=sponsor,intro,outro,interaction,selfpromo,filler\nskip_categories=sponsor\nmake_chapters=yes\n",
+        );
+      }
+      return buildMockMpvPluginsOverview();
+    },
+    async setMpvPluginEnabled(pluginId, enabled) {
+      if (enabled) {
+        mockMpvPluginsConfig.enabled = true;
+        mockMpvPluginsConfig.disabledPlugins =
+          mockMpvPluginsConfig.disabledPlugins.filter((id) => id !== pluginId);
+      } else if (!mockMpvPluginsConfig.disabledPlugins.includes(pluginId)) {
+        mockMpvPluginsConfig.disabledPlugins = [
+          ...mockMpvPluginsConfig.disabledPlugins,
+          pluginId,
+        ];
+      }
+      return buildMockMpvPluginsOverview();
+    },
+    async uninstallMpvPlugin(pluginId) {
+      mockInstalledMpvPlugins.delete(pluginId);
+      mockMpvPluginsConfig.disabledPlugins =
+        mockMpvPluginsConfig.disabledPlugins.filter((id) => id !== pluginId);
+      return buildMockMpvPluginsOverview();
+    },
+    async getMpvScriptOpt(name) {
+      const clean = name.replace(/\.conf$/i, "");
+      const exists = mockMpvScriptOpts.has(clean);
+      const content =
+        mockMpvScriptOpts.get(clean) ??
+        (clean === "videoclip"
+          ? "video_folder_path=~/Videos\naudio_folder_path=~/Music\nvideo_height=480\nuse_ffmpeg=yes\n"
+          : clean === "sponsorblock"
+            ? "server_address=https://sponsor.ajay.app\ncategories=sponsor,intro,outro\nskip_categories=sponsor\nmake_chapters=yes\n"
+            : "");
+      return {
+        name: clean,
+        path: `~/.local/share/kyaru/mpv/script-opts/${clean}.conf`,
+        exists,
+        content,
+      };
+    },
+    async saveMpvScriptOpt(input) {
+      const clean = input.name.replace(/\.conf$/i, "");
+      mockMpvScriptOpts.set(clean, input.content);
+      return {
+        name: clean,
+        path: `~/.local/share/kyaru/mpv/script-opts/${clean}.conf`,
+        exists: true,
+        content: input.content,
+      };
+    },
   };
 }
+
+const mockMpvPluginsConfig: import("./types").MpvPluginsConfig = {
+  enabled: false,
+  allowMpvOsd: true,
+  forwardUnboundKeys: true,
+  disabledPlugins: [],
+};
+const mockInstalledMpvPlugins = new Set<string>();
+const mockMpvScriptOpts = new Map<string, string>();
+
+function buildMockMpvPluginsOverview(): import("./types").MpvPluginsOverview {
+  const disabled = new Set(mockMpvPluginsConfig.disabledPlugins);
+  const vcInstalled = mockInstalledMpvPlugins.has("videoclip");
+  const sbInstalled = mockInstalledMpvPlugins.has("sponsorblock");
+  return {
+    config: {
+      ...mockMpvPluginsConfig,
+      disabledPlugins: [...mockMpvPluginsConfig.disabledPlugins],
+    },
+    mpvConfigDir: "~/.local/share/kyaru/mpv",
+    scriptsDir: "~/.local/share/kyaru/mpv/scripts",
+    scriptOptsDir: "~/.local/share/kyaru/mpv/script-opts",
+    hostTools: [
+      { name: "ffmpeg", available: true, version: "ffmpeg version 7.1 (mock)" },
+      { name: "python3", available: true, version: "Python 3.12.7 (mock)" },
+    ],
+    plugins: [
+      {
+        id: "videoclip",
+        name: "Videoclip",
+        curated: true,
+        installed: vcInstalled,
+        enabled: vcInstalled && !disabled.has("videoclip"),
+        description: "Export video and audio clips from the player.",
+        repo: "Ajatt-Tools/videoclip",
+        homepageUrl: "https://github.com/Ajatt-Tools/videoclip",
+        entryPath: vcInstalled
+          ? "~/.local/share/kyaru/mpv/scripts/videoclip"
+          : null,
+        scriptOptName: "videoclip",
+        hasScriptOpt: mockMpvScriptOpts.has("videoclip"),
+        requiredTool: "ffmpeg",
+        requiredToolAvailable: true,
+        defaultKeybinding: "c",
+      },
+      {
+        id: "sponsorblock",
+        name: "SponsorBlock",
+        curated: true,
+        installed: sbInstalled,
+        enabled: sbInstalled && !disabled.has("sponsorblock"),
+        description:
+          "Skips sponsors, intros, and outros on YouTube with chapter markers.",
+        repo: "po5/mpv_sponsorblock",
+        homepageUrl: "https://github.com/po5/mpv_sponsorblock",
+        entryPath: sbInstalled
+          ? "~/.local/share/kyaru/mpv/scripts/sponsorblock.lua"
+          : null,
+        scriptOptName: "sponsorblock",
+        hasScriptOpt: mockMpvScriptOpts.has("sponsorblock"),
+        requiredTool: "python3",
+        requiredToolAvailable: true,
+        defaultKeybinding: "g / G / h / H",
+      },
+    ],
+  };
+}
+
+let mockJimakuApiKey = "";
+let mockJimakuUpdatedAt: number | null = null;
+
+function buildMockJimakuSummary(): import("./types").JimakuConfigSummary {
+  const trimmed = mockJimakuApiKey.trim();
+  const hasApiKey = trimmed.length > 0;
+  const apiKeyHint = !hasApiKey
+    ? null
+    : trimmed.length <= 6
+      ? "••••••"
+      : `••••${trimmed.slice(-4)}`;
+  return {
+    hasApiKey,
+    apiKeyHint,
+    updatedAt: hasApiKey ? mockJimakuUpdatedAt : null,
+  };
+}
+
+const mockMediaServers = new Map<string, import("./types").MediaServerSummary>();
 
 const mockWebnovelListeners = new Set<
   (event: import("./types").WebnovelProgressEvent) => void

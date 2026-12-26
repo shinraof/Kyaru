@@ -1845,6 +1845,7 @@ pub fn native_video_set_rect_cmd(
 pub async fn native_video_load_cmd(
     db: State<'_, DbHandle>,
     media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    media_server: State<'_, crate::media_stream_server::LocalMediaStreamServer>,
     torrents: State<'_, crate::torrent::TorrentController>,
     native_video: State<'_, crate::mpv::NativeVideoController>,
     unit_uid: String,
@@ -1859,9 +1860,21 @@ pub async fn native_video_load_cmd(
     if trimmed.is_empty() {
         return Err(DbError::Validation("Unit has no bound video asset".into()));
     }
+    if crate::media_server::is_media_server_uri(trimmed) {
+        let stream_url = media_server.unit_stream_url(&unit_uid).await?;
+        return native_video.load_source(&unit_uid, &stream_url, false, Some(mount_gen));
+    }
     if crate::video::is_youtube_url(trimmed) {
         let resolved = crate::video::resolve_youtube_stream_url(trimmed).await?;
-        return native_video.load_source(&unit_uid, &resolved, false, Some(mount_gen));
+        let referer = crate::mpv::plugins::extract_youtube_video_id(trimmed)
+            .map(|id| format!("https://www.youtube.com/watch?v={id}"));
+        return native_video.load_source_with_referer(
+            &unit_uid,
+            &resolved,
+            false,
+            Some(mount_gen),
+            referer.as_deref(),
+        );
     }
     if let Ok(Some(path)) =
         crate::media_assets::resolve_unit_backing_file(&unit, media_store.inner())
@@ -2000,6 +2013,7 @@ pub struct CaptureCueAvifRequest {
 pub async fn extract_cue_audio_cmd(
     db: State<'_, DbHandle>,
     media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    media_server: State<'_, crate::media_stream_server::LocalMediaStreamServer>,
     torrents: State<'_, crate::torrent::TorrentController>,
     req: ExtractCueAudioRequest,
 ) -> Result<crate::watch_mining::ExtractedCueMedia, DbError> {
@@ -2012,6 +2026,28 @@ pub async fn extract_cue_audio_cmd(
             ))
         })
         .await?;
+    let fmt = req.format.unwrap_or(cfg.audio_format);
+    let idx = req.audio_stream_index.unwrap_or(0);
+    let start_seconds = req.start_seconds;
+    let end_seconds = req.end_seconds;
+
+    if let Some(uri) = unit.media_asset_uri.as_deref() {
+        if crate::media_server::is_media_server_uri(uri) {
+            let stream_url = media_server.unit_stream_url(&req.unit_uid).await?;
+            return tokio::task::spawn_blocking(move || {
+                crate::watch_mining::extract_cue_audio_clip_from_source(
+                    &stream_url,
+                    start_seconds,
+                    end_seconds,
+                    idx,
+                    fmt,
+                )
+            })
+            .await
+            .map_err(|e| DbError::Validation(format!("Audio clip task failed: {e}")))?;
+        }
+    }
+
     let path = crate::media_assets::resolve_unit_backing_file(&unit, media_store.inner())?
         .ok_or_else(|| DbError::NotFound("No local video file bound for this unit".into()))?;
     if torrents.incomplete_stream_target(&path).is_some() {
@@ -2019,10 +2055,6 @@ pub async fn extract_cue_audio_cmd(
             "Audio slicing is unavailable while the torrent is still downloading".into(),
         ));
     }
-    let fmt = req.format.unwrap_or(cfg.audio_format);
-    let idx = req.audio_stream_index.unwrap_or(0);
-    let start_seconds = req.start_seconds;
-    let end_seconds = req.end_seconds;
     tokio::task::spawn_blocking(move || {
         crate::watch_mining::extract_cue_audio_clip(&path, start_seconds, end_seconds, idx, fmt)
     })
@@ -2034,6 +2066,7 @@ pub async fn extract_cue_audio_cmd(
 pub async fn capture_cue_avif_cmd(
     db: State<'_, DbHandle>,
     media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    media_server: State<'_, crate::media_stream_server::LocalMediaStreamServer>,
     torrents: State<'_, crate::torrent::TorrentController>,
     req: CaptureCueAvifRequest,
 ) -> Result<crate::watch_mining::ExtractedCueMedia, DbError> {
@@ -2046,6 +2079,25 @@ pub async fn capture_cue_avif_cmd(
             ))
         })
         .await?;
+    let start_seconds = req.start_seconds;
+    let end_seconds = req.end_seconds;
+
+    if let Some(uri) = unit.media_asset_uri.as_deref() {
+        if crate::media_server::is_media_server_uri(uri) {
+            let stream_url = media_server.unit_stream_url(&req.unit_uid).await?;
+            return tokio::task::spawn_blocking(move || {
+                crate::watch_mining::extract_animated_avif_clip_from_source(
+                    &stream_url,
+                    start_seconds,
+                    end_seconds,
+                    &cfg,
+                )
+            })
+            .await
+            .map_err(|e| DbError::Validation(format!("Animated AVIF task failed: {e}")))?;
+        }
+    }
+
     let path = crate::media_assets::resolve_unit_backing_file(&unit, media_store.inner())?
         .ok_or_else(|| DbError::NotFound("No local video file bound for this unit".into()))?;
     if torrents.incomplete_stream_target(&path).is_some() {
@@ -2053,8 +2105,6 @@ pub async fn capture_cue_avif_cmd(
             "Animated AVIF capture is unavailable while the torrent is still downloading".into(),
         ));
     }
-    let start_seconds = req.start_seconds;
-    let end_seconds = req.end_seconds;
     tokio::task::spawn_blocking(move || {
         crate::watch_mining::extract_animated_avif_clip(&path, start_seconds, end_seconds, &cfg)
     })
@@ -2253,3 +2303,311 @@ pub fn cancel_webnovel_job_cmd(
     webnovels.cancel_job(&job_id)
 }
 
+// ---------------------------------------------------------------------------
+// Self-Hosted Media Servers (Jellyfin & Plex)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn list_media_servers_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+) -> Result<Vec<crate::media_server::MediaServerSummary>, DbError> {
+    media_servers.list_servers().await
+}
+
+#[tauri::command]
+pub async fn save_media_server_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    input: crate::media_server::SaveMediaServerInput,
+) -> Result<crate::media_server::MediaServerSummary, DbError> {
+    media_servers.save_server(input).await
+}
+
+#[tauri::command]
+pub async fn delete_media_server_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    server_uid: String,
+) -> Result<(), DbError> {
+    media_servers.delete_server(&server_uid).await
+}
+
+#[tauri::command]
+pub async fn test_media_server_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    server_uid: String,
+) -> Result<crate::media_server::MediaServerTestResult, DbError> {
+    media_servers.test_server(&server_uid).await
+}
+
+#[tauri::command]
+pub async fn sign_in_jellyfin_server_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    input: crate::media_server::JellyfinSignInInput,
+) -> Result<crate::media_server::MediaServerSummary, DbError> {
+    media_servers.sign_in_jellyfin(input).await
+}
+
+#[tauri::command]
+pub async fn list_jellyfin_users_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    input: crate::media_server::ListJellyfinUsersInput,
+) -> Result<Vec<crate::media_server::JellyfinUserOption>, DbError> {
+    media_servers.list_jellyfin_users(input).await
+}
+
+#[tauri::command]
+pub async fn start_plex_pin_auth_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+) -> Result<crate::media_server::PlexPinStartResult, DbError> {
+    media_servers.start_plex_pin().await
+}
+
+#[tauri::command]
+pub async fn poll_plex_pin_auth_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    pin_id: u64,
+) -> Result<crate::media_server::PlexPinPollResult, DbError> {
+    media_servers.poll_plex_pin(pin_id).await
+}
+
+#[tauri::command]
+pub async fn complete_plex_pin_server_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    input: crate::media_server::CompletePlexPinServerInput,
+) -> Result<crate::media_server::MediaServerSummary, DbError> {
+    media_servers.complete_plex_pin_server(input).await
+}
+
+#[tauri::command]
+pub async fn list_media_server_libraries_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    server_uid: String,
+) -> Result<Vec<crate::media_server::MediaServerLibrary>, DbError> {
+    media_servers.list_libraries(&server_uid).await
+}
+
+#[tauri::command]
+pub async fn list_media_server_series_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    server_uid: String,
+    library_id: String,
+    search_query: Option<String>,
+) -> Result<Vec<crate::media_server::MediaServerSeries>, DbError> {
+    media_servers
+        .list_series(&server_uid, &library_id, search_query.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn get_media_server_series_detail_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    server_uid: String,
+    series_id: String,
+) -> Result<crate::media_server::MediaServerSeriesDetail, DbError> {
+    media_servers.get_series_detail(&server_uid, &series_id).await
+}
+
+#[tauri::command]
+pub async fn get_media_server_poster_url_cmd(
+    media_server: State<'_, crate::media_stream_server::LocalMediaStreamServer>,
+    server_uid: String,
+    item_id: String,
+) -> Result<String, DbError> {
+    media_server.poster_url(&server_uid, &item_id).await
+}
+
+#[tauri::command]
+pub async fn import_media_server_series_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    input: crate::media_server::ImportMediaServerSeriesInput,
+) -> Result<crate::media_server::ImportMediaServerSeriesResult, DbError> {
+    media_servers.import_series(input).await
+}
+
+#[tauri::command]
+pub async fn refresh_media_server_work_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    work_uid: String,
+) -> Result<crate::media_server::RefreshMediaServerWorkResult, DbError> {
+    media_servers.refresh_work_episodes(&work_uid).await
+}
+
+#[tauri::command]
+pub async fn prepare_media_server_playback_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    unit_uid: String,
+) -> Result<crate::media_server::MediaServerPlaybackContext, DbError> {
+    media_servers.prepare_episode_playback(&unit_uid).await
+}
+
+#[tauri::command]
+pub async fn fetch_media_server_subtitle_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    input: crate::media_server::FetchMediaServerSubtitleInput,
+) -> Result<crate::video::VideoSubtitleTrack, DbError> {
+    media_servers.fetch_and_attach_subtitle_track(input).await
+}
+
+#[tauri::command]
+pub async fn report_media_server_progress_cmd(
+    media_servers: State<'_, crate::media_server::MediaServerController>,
+    input: crate::media_server::ReportMediaServerProgressInput,
+) -> Result<(), DbError> {
+    media_servers.report_playback_progress(input).await
+}
+
+// ---------------------------------------------------------------------------
+// Jimaku Japanese Subtitle Search & User API Key Config
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_jimaku_config_cmd(
+    db: State<'_, DbHandle>,
+) -> Result<crate::jimaku::JimakuConfigSummary, DbError> {
+    crate::jimaku::get_config(db.inner()).await
+}
+
+#[tauri::command]
+pub async fn save_jimaku_config_cmd(
+    db: State<'_, DbHandle>,
+    input: crate::jimaku::SaveJimakuConfigInput,
+) -> Result<crate::jimaku::JimakuConfigSummary, DbError> {
+    crate::jimaku::save_config(db.inner(), input).await
+}
+
+#[tauri::command]
+pub async fn test_jimaku_connection_cmd(
+    db: State<'_, DbHandle>,
+    input: Option<crate::jimaku::TestJimakuConnectionInput>,
+) -> Result<crate::jimaku::JimakuTestResult, DbError> {
+    let override_key = input.and_then(|i| i.api_key);
+    crate::jimaku::test_connection(db.inner(), override_key).await
+}
+
+#[tauri::command]
+pub async fn search_jimaku_entries_cmd(
+    db: State<'_, DbHandle>,
+    input: crate::jimaku::JimakuSearchInput,
+) -> Result<Vec<crate::jimaku::JimakuEntry>, DbError> {
+    crate::jimaku::search_entries(db.inner(), input).await
+}
+
+#[tauri::command]
+pub async fn list_jimaku_entry_files_cmd(
+    db: State<'_, DbHandle>,
+    entry_id: u64,
+    episode: Option<u32>,
+    name_filter: Option<String>,
+) -> Result<Vec<crate::jimaku::JimakuFile>, DbError> {
+    crate::jimaku::list_entry_files(db.inner(), entry_id, episode, name_filter.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn inspect_jimaku_archive_cmd(
+    input: crate::jimaku::JimakuInspectArchiveInput,
+) -> Result<crate::jimaku::JimakuArchivePreview, DbError> {
+    crate::jimaku::inspect_archive_file(input).await
+}
+
+#[tauri::command]
+pub async fn download_jimaku_subtitle_cmd(
+    db: State<'_, DbHandle>,
+    media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    input: crate::jimaku::JimakuDownloadSubtitleInput,
+) -> Result<crate::video::VideoSubtitleTrack, DbError> {
+    crate::jimaku::download_and_attach_subtitle(db.inner(), media_store.inner(), input).await
+}
+
+// ---------------------------------------------------------------------------
+// Embedded libmpv Plugins, Scripts & script-opts
+// ---------------------------------------------------------------------------
+
+async fn sync_mpv_plugin_plan(
+    db: &DbHandle,
+    sync: &crate::sync::SyncController,
+    native_video: &crate::mpv::NativeVideoController,
+) {
+    if let Ok(cfg) = crate::mpv::plugins::get_config(db).await {
+        let plan = crate::mpv::plugins::build_runtime_plan_from_config(sync.app_data_dir(), &cfg);
+        native_video.set_plugin_plan(plan);
+    }
+}
+
+#[tauri::command]
+pub async fn get_mpv_plugins_overview_cmd(
+    db: State<'_, DbHandle>,
+    sync: State<'_, crate::sync::SyncController>,
+) -> Result<crate::mpv::plugins::MpvPluginsOverview, DbError> {
+    crate::mpv::plugins::get_overview(db.inner(), sync.app_data_dir()).await
+}
+
+#[tauri::command]
+pub async fn update_mpv_plugins_config_cmd(
+    db: State<'_, DbHandle>,
+    sync: State<'_, crate::sync::SyncController>,
+    native_video: State<'_, crate::mpv::NativeVideoController>,
+    input: crate::mpv::plugins::UpdateMpvPluginsConfigInput,
+) -> Result<crate::mpv::plugins::MpvPluginsOverview, DbError> {
+    let _ = crate::mpv::plugins::update_config(db.inner(), input).await?;
+    sync_mpv_plugin_plan(db.inner(), sync.inner(), native_video.inner()).await;
+    crate::mpv::plugins::get_overview(db.inner(), sync.app_data_dir()).await
+}
+
+#[tauri::command]
+pub async fn install_mpv_plugin_cmd(
+    db: State<'_, DbHandle>,
+    sync: State<'_, crate::sync::SyncController>,
+    native_video: State<'_, crate::mpv::NativeVideoController>,
+    plugin_id: String,
+) -> Result<crate::mpv::plugins::MpvPluginsOverview, DbError> {
+    let overview =
+        crate::mpv::plugins::install_curated_plugin(db.inner(), sync.app_data_dir(), &plugin_id)
+            .await?;
+    sync_mpv_plugin_plan(db.inner(), sync.inner(), native_video.inner()).await;
+    Ok(overview)
+}
+
+#[tauri::command]
+pub async fn set_mpv_plugin_enabled_cmd(
+    db: State<'_, DbHandle>,
+    sync: State<'_, crate::sync::SyncController>,
+    native_video: State<'_, crate::mpv::NativeVideoController>,
+    plugin_id: String,
+    enabled: bool,
+) -> Result<crate::mpv::plugins::MpvPluginsOverview, DbError> {
+    let _ = crate::mpv::plugins::set_plugin_enabled(db.inner(), &plugin_id, enabled).await?;
+    sync_mpv_plugin_plan(db.inner(), sync.inner(), native_video.inner()).await;
+    crate::mpv::plugins::get_overview(db.inner(), sync.app_data_dir()).await
+}
+
+#[tauri::command]
+pub async fn uninstall_mpv_plugin_cmd(
+    db: State<'_, DbHandle>,
+    sync: State<'_, crate::sync::SyncController>,
+    native_video: State<'_, crate::mpv::NativeVideoController>,
+    plugin_id: String,
+) -> Result<crate::mpv::plugins::MpvPluginsOverview, DbError> {
+    let overview =
+        crate::mpv::plugins::uninstall_plugin(db.inner(), sync.app_data_dir(), &plugin_id).await?;
+    sync_mpv_plugin_plan(db.inner(), sync.inner(), native_video.inner()).await;
+    Ok(overview)
+}
+
+#[tauri::command]
+pub async fn get_mpv_script_opt_cmd(
+    sync: State<'_, crate::sync::SyncController>,
+    name: String,
+) -> Result<crate::mpv::plugins::MpvScriptOptFile, DbError> {
+    crate::mpv::plugins::read_script_opt(sync.app_data_dir(), &name)
+}
+
+#[tauri::command]
+pub async fn save_mpv_script_opt_cmd(
+    db: State<'_, DbHandle>,
+    sync: State<'_, crate::sync::SyncController>,
+    native_video: State<'_, crate::mpv::NativeVideoController>,
+    input: crate::mpv::plugins::SaveMpvScriptOptInput,
+) -> Result<crate::mpv::plugins::MpvScriptOptFile, DbError> {
+    let saved = crate::mpv::plugins::save_script_opt(sync.app_data_dir(), input)?;
+    sync_mpv_plugin_plan(db.inner(), sync.inner(), native_video.inner()).await;
+    Ok(saved)
+}

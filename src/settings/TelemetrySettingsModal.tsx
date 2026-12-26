@@ -21,13 +21,16 @@ import {
   Loader2,
   Moon,
   Palette,
+  Puzzle,
   Search,
   Server,
   SlidersHorizontal,
   Sparkles,
+  Subtitles,
   Sun,
   Tag,
   Trash2,
+  Tv,
   Upload,
   X,
 } from "lucide-react";
@@ -51,25 +54,32 @@ import type {
 import { KYARU_THEME_LIST } from "../theme/colorEngine";
 import { useTheme } from "../theme/ThemeContext";
 import { BackupCsvPanel } from "./BackupCsvPanel";
+import { JimakuSettingsPanel } from "./JimakuSettingsPanel";
+import { MediaServersSettingsPanel } from "./MediaServersSettingsPanel";
+import { MpvPluginsSettingsPanel } from "./MpvPluginsSettingsPanel";
 import { SyncSettingsPanel } from "./SyncSettingsPanel";
 import { TorrentSettingsPanel } from "./TorrentSettingsPanel";
 
-interface TelemetrySettingsModalProps {
-  services: AppServices;
-  onClose: () => void;
-  onSaved?: () => void;
-}
-
-type SettingsTab =
+export type SettingsTab =
   | "appearance"
   | "telemetry"
   | "reader"
   | "hachidori"
   | "gsm"
+  | "mediaServers"
+  | "jimaku"
+  | "mpvPlugins"
   | "downloads"
   | "sync"
   | "backup"
   | "bulk";
+
+interface TelemetrySettingsModalProps {
+  services: AppServices;
+  onClose: () => void;
+  onSaved?: () => void;
+  initialTab?: SettingsTab;
+}
 
 interface GsmPrefs {
   autoSync: boolean;
@@ -133,10 +143,11 @@ export function TelemetrySettingsModal({
   services,
   onClose,
   onSaved,
+  initialTab = "appearance",
 }: TelemetrySettingsModalProps) {
   const { themeId, setTheme, systemPalette } = useTheme();
   const embedded = useHachidoriRuntime();
-  const [activeTab, setActiveTab] = useState<SettingsTab>("appearance");
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [cfg, setCfg] = useState<TelemetryConfig | null>(null);
   const [rolloverInput, setRolloverInput] = useState("4");
@@ -595,6 +606,33 @@ export function TelemetrySettingsModal({
             GSM
           </button>
 
+          <button
+            type="button"
+            onClick={() => setActiveTab("mediaServers")}
+            className={tabButtonClass("mediaServers")}
+          >
+            <Tv className="h-3.5 w-3.5" />
+            Media Servers
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("jimaku")}
+            className={tabButtonClass("jimaku")}
+          >
+            <Subtitles className="h-3.5 w-3.5" />
+            Jimaku
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("mpvPlugins")}
+            className={tabButtonClass("mpvPlugins")}
+          >
+            <Puzzle className="h-3.5 w-3.5" />
+            MPV Plugins
+          </button>
+
           {services.torrentsSupported && (
             <button
               type="button"
@@ -747,6 +785,61 @@ export function TelemetrySettingsModal({
               </div>
             </div>
 
+            <div className="flex items-center justify-end border-t border-[var(--border-subtle)] px-6 py-3">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-full px-4 py-2 text-xs font-medium text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : activeTab === "mediaServers" ? (
+          <div className="flex flex-1 flex-col overflow-hidden">
+            <div className="flex-1 overflow-y-auto p-6">
+              <MediaServersSettingsPanel
+                services={services}
+                onChanged={() => onSaved?.()}
+              />
+            </div>
+            <div className="flex items-center justify-end border-t border-[var(--border-subtle)] px-6 py-3">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-full px-4 py-2 text-xs font-medium text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : activeTab === "jimaku" ? (
+          <div className="flex flex-1 flex-col overflow-hidden">
+            <div className="flex-1 overflow-y-auto p-6">
+              <JimakuSettingsPanel
+                services={services}
+                onChanged={() => onSaved?.()}
+              />
+            </div>
+            <div className="flex items-center justify-end border-t border-[var(--border-subtle)] px-6 py-3">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-full px-4 py-2 text-xs font-medium text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : activeTab === "mpvPlugins" ? (
+          <div className="flex flex-1 flex-col overflow-hidden">
+            <div className="flex-1 overflow-y-auto p-6">
+              <MpvPluginsSettingsPanel
+                services={services}
+                onChanged={() => onSaved?.()}
+                tipHandlers={tipHandlers}
+              />
+            </div>
             <div className="flex items-center justify-end border-t border-[var(--border-subtle)] px-6 py-3">
               <button
                 type="button"

@@ -11,6 +11,7 @@
 
 pub mod ffi;
 pub mod mkv;
+pub mod plugins;
 pub mod stream_cb;
 pub mod surface;
 
@@ -74,6 +75,13 @@ pub struct NativeMediaTrack {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct NativeChapter {
+    pub title: Option<String>,
+    pub time: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct NativeVideoState {
     pub unit_uid: Option<String>,
     pub source_uri: Option<String>,
@@ -95,6 +103,8 @@ pub struct NativeVideoState {
     pub live_sub_start: Option<f64>,
     pub live_sub_end: Option<f64>,
     pub tracks: Vec<NativeMediaTrack>,
+    #[serde(default)]
+    pub chapters: Vec<NativeChapter>,
     pub error: Option<String>,
 }
 
@@ -121,6 +131,7 @@ impl Default for NativeVideoState {
             live_sub_start: None,
             live_sub_end: None,
             tracks: Vec::new(),
+            chapters: Vec::new(),
             error: None,
         }
     }
@@ -138,6 +149,9 @@ pub enum NativeVideoCommand {
     SetMute { muted: bool },
     SetAudioTrack { #[serde(rename = "trackId")] track_id: i64 },
     SetSubtitleTrack { #[serde(rename = "trackId")] track_id: Option<i64> },
+    Keypress { key: String },
+    ScriptBinding { name: String },
+    ScriptMessage { args: Vec<String> },
     Stop,
 }
 
@@ -261,6 +275,7 @@ struct ControllerInner {
     resource_dirs: Vec<PathBuf>,
     load_probe: Mutex<Option<Result<Arc<LibMpv>, String>>>,
     instance: Mutex<Option<Arc<MpvInstance>>>,
+    plugin_plan: Mutex<Option<plugins::MpvRuntimePluginPlan>>,
     surface: Box<dyn NativeVideoSurface>,
     mount_generation: std::sync::atomic::AtomicU64,
     state: Arc<Mutex<NativeVideoState>>,
@@ -286,6 +301,7 @@ impl NativeVideoController {
                 resource_dirs,
                 load_probe: Mutex::new(None),
                 instance: Mutex::new(None),
+                plugin_plan: Mutex::new(None),
                 surface: create_platform_surface(),
                 mount_generation: std::sync::atomic::AtomicU64::new(0),
                 state: Arc::new(Mutex::new(NativeVideoState::default())),
@@ -293,6 +309,37 @@ impl NativeVideoController {
                 torrents,
                 runtime,
             }),
+        }
+    }
+
+    /// Updates the runtime plugin plan (enabled scripts, `config-dir`, and OSD mode).
+    /// When the video surface is not mounted, drops any idle cached `libmpv` instance so
+    /// the next player session boots cleanly with the updated scripts and `script-opts`.
+    /// When currently mounted, applies `osd-level` immediately.
+    pub fn set_plugin_plan(&self, plan: plugins::MpvRuntimePluginPlan) {
+        let allow_osd = plan.allow_mpv_osd;
+        if let Ok(mut guard) = self.inner.plugin_plan.lock() {
+            *guard = Some(plan);
+        }
+        if !self.inner.surface.is_mounted() {
+            let taken = self.inner.instance.lock().ok().and_then(|mut g| g.take());
+            if let Some(inst) = taken {
+                inst.stop_event_thread();
+                drop(inst);
+            }
+        } else if let Some(inst) = self
+            .inner
+            .instance
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone))
+        {
+            let _ = self.set_prop_string(
+                &inst.lib,
+                inst.handle,
+                "osd-level",
+                if allow_osd { "1" } else { "0" },
+            );
         }
     }
 
@@ -400,13 +447,47 @@ impl NativeVideoController {
             return Err(DbError::Validation("mpv_create returned null".into()));
         }
 
-        // React owns subtitles, OSC/OSD, and telemetry.
+        let plan = self
+            .inner
+            .plugin_plan
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+
+        if let Some(ref p) = plan {
+            if p.enabled {
+                let cfg_dir = p.config_dir.to_string_lossy().into_owned();
+                for (k, v) in [
+                    ("config", "yes"),
+                    ("config-dir", cfg_dir.as_str()),
+                    ("load-scripts", "no"),
+                ] {
+                    if let (Ok(kc), Ok(vc)) = (CString::new(k), CString::new(v)) {
+                        let _ = unsafe { (lib.set_option_string)(handle, kc.as_ptr(), vc.as_ptr()) };
+                    }
+                }
+                for script_path in &p.script_paths {
+                    let sp = script_path.to_string_lossy();
+                    if let (Ok(kc), Ok(vc)) = (CString::new("scripts-append"), CString::new(sp.as_ref())) {
+                        let _ = unsafe { (lib.set_option_string)(handle, kc.as_ptr(), vc.as_ptr()) };
+                    }
+                }
+            }
+        }
+
+        let osd_level = if plan.as_ref().is_some_and(|p| p.allow_mpv_osd) {
+            "1"
+        } else {
+            "0"
+        };
+
+        // React owns subtitles, OSC, and telemetry; enforce protected underlay options last.
         let options = [
             ("vo", "libmpv"),
             ("hwdec", "auto-safe"),
             ("sub-visibility", "no"),
             ("osc", "no"),
-            ("osd-level", "0"),
+            ("osd-level", osd_level),
             ("keep-open", "yes"),
             ("idle", "yes"),
             ("audio-display", "no"),
@@ -447,7 +528,7 @@ impl NativeVideoController {
             )));
         }
 
-        // Observe all playback, cache, track, and live-subtitle properties.
+        // Observe all playback, cache, track, chapter, and live-subtitle properties.
         let observed: &[(&str, i32)] = &[
             ("time-pos", MPV_FORMAT_DOUBLE),
             ("duration", MPV_FORMAT_DOUBLE),
@@ -459,6 +540,7 @@ impl NativeVideoController {
             ("volume", MPV_FORMAT_DOUBLE),
             ("mute", MPV_FORMAT_FLAG),
             ("track-list", MPV_FORMAT_NODE),
+            ("chapter-list", MPV_FORMAT_NODE),
             ("aid", MPV_FORMAT_INT64),
             ("sid", MPV_FORMAT_INT64),
             ("sub-text", MPV_FORMAT_STRING),
@@ -622,6 +704,17 @@ impl NativeVideoController {
         is_torrent_stream: bool,
         expected_generation: Option<u64>,
     ) -> Result<NativeVideoLoadResult, DbError> {
+        self.load_source_with_referer(unit_uid, source_uri, is_torrent_stream, expected_generation, None)
+    }
+
+    pub fn load_source_with_referer(
+        &self,
+        unit_uid: &str,
+        source_uri: &str,
+        is_torrent_stream: bool,
+        expected_generation: Option<u64>,
+        referer_url: Option<&str>,
+    ) -> Result<NativeVideoLoadResult, DbError> {
         if let Some(expected) = expected_generation {
             if !self.inner.surface.is_mounted()
                 || self.inner.mount_generation.load(Ordering::Acquire) != expected
@@ -645,7 +738,16 @@ impl NativeVideoController {
             st.live_sub_start = None;
             st.live_sub_end = None;
             st.tracks.clear();
+            st.chapters.clear();
             st.error = None;
+        }
+        // Preserve YouTube Referer header so po5/mpv_sponsorblock can extract the video ID
+        // even when Kyaru resolves a YouTube URL via yt-dlp into a direct stream URL.
+        if let Some(ref_url) = referer_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let header_val = format!("Referer:{ref_url}");
+            let _ = self.set_prop_string(&inst.lib, inst.handle, "http-header-fields", &header_val);
+        } else {
+            let _ = self.set_prop_string(&inst.lib, inst.handle, "http-header-fields", "");
         }
         let _ = self.set_prop_string(&inst.lib, inst.handle, "pause", "no");
         self.send_command(&inst.lib, inst.handle, &["loadfile", source_uri, "replace"])?;
@@ -696,6 +798,34 @@ impl NativeVideoController {
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| "no".to_string());
                 self.set_prop_string(lib, handle, "sid", &val)?;
+            }
+            NativeVideoCommand::Keypress { key } => {
+                let trimmed = key.trim();
+                if trimmed.is_empty() || trimmed.len() > 64 || trimmed.contains('\0') {
+                    return Err(DbError::Validation("Invalid mpv key name".into()));
+                }
+                self.send_command(lib, handle, &["keypress", trimmed])?;
+            }
+            NativeVideoCommand::ScriptBinding { name } => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains('\0') {
+                    return Err(DbError::Validation("Invalid mpv script-binding name".into()));
+                }
+                self.send_command(lib, handle, &["script-binding", trimmed])?;
+            }
+            NativeVideoCommand::ScriptMessage { args } => {
+                if args.is_empty() || args.len() > 16 {
+                    return Err(DbError::Validation("Invalid mpv script-message arguments".into()));
+                }
+                let mut cmd_args: Vec<&str> = Vec::with_capacity(args.len() + 1);
+                cmd_args.push("script-message");
+                for a in &args {
+                    if a.len() > 512 || a.contains('\0') {
+                        return Err(DbError::Validation("Invalid mpv script-message argument".into()));
+                    }
+                    cmd_args.push(a.as_str());
+                }
+                self.send_command(lib, handle, &cmd_args)?;
             }
             NativeVideoCommand::Stop => {
                 let _ = self.set_prop_string(lib, handle, "pause", "yes");
@@ -1019,9 +1149,55 @@ unsafe fn apply_property_change(
                 return true;
             }
         }
+        ("chapter-list", MPV_FORMAT_NODE) => {
+            let node = &*(data as *const mpv_node);
+            if let Some(chapters) = parse_chapter_list_node(node) {
+                st.chapters = chapters;
+                return true;
+            }
+        }
         _ => {}
     }
     false
+}
+
+unsafe fn parse_chapter_list_node(node: &mpv_node) -> Option<Vec<NativeChapter>> {
+    if node.format != MPV_FORMAT_NODE_ARRAY || node.u.list.is_null() {
+        return None;
+    }
+    let arr = &*node.u.list;
+    let mut out = Vec::with_capacity(arr.num.max(0) as usize);
+    for i in 0..arr.num.max(0) as usize {
+        let item = &*arr.values.add(i);
+        if item.format != MPV_FORMAT_NODE_MAP || item.u.list.is_null() {
+            continue;
+        }
+        let map = &*item.u.list;
+        let mut title: Option<String> = None;
+        let mut time: f64 = 0.0;
+        for j in 0..map.num.max(0) as usize {
+            let kp = *map.keys.add(j);
+            if kp.is_null() {
+                continue;
+            }
+            let k = CStr::from_ptr(kp).to_string_lossy();
+            let v = &*map.values.add(j);
+            match (k.as_ref(), v.format) {
+                ("title", MPV_FORMAT_STRING) if !v.u.string.is_null() => {
+                    let s = CStr::from_ptr(v.u.string).to_string_lossy().trim().to_string();
+                    if !s.is_empty() {
+                        title = Some(s);
+                    }
+                }
+                ("time", MPV_FORMAT_DOUBLE) if v.u.double_.is_finite() => {
+                    time = v.u.double_.max(0.0);
+                }
+                _ => {}
+            }
+        }
+        out.push(NativeChapter { title, time });
+    }
+    Some(out)
 }
 
 unsafe fn parse_track_list_node(node: &mpv_node) -> Option<Vec<NativeMediaTrack>> {

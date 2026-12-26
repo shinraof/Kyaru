@@ -631,6 +631,24 @@ pub fn build_audio_clip_args(
     format: CueAudioFormat,
     output_path: &Path,
 ) -> Result<Vec<String>, DbError> {
+    build_audio_clip_args_str(
+        &input_path.to_string_lossy(),
+        start_seconds,
+        end_seconds,
+        audio_stream_index,
+        format,
+        output_path,
+    )
+}
+
+pub fn build_audio_clip_args_str(
+    input_source: &str,
+    start_seconds: f64,
+    end_seconds: f64,
+    audio_stream_index: usize,
+    format: CueAudioFormat,
+    output_path: &Path,
+) -> Result<Vec<String>, DbError> {
     if !start_seconds.is_finite() || !end_seconds.is_finite() || start_seconds < 0.0 {
         return Err(DbError::Validation("Invalid cue audio timing".into()));
     }
@@ -645,7 +663,7 @@ pub fn build_audio_clip_args(
         "-t".to_string(),
         format!("{duration:.3}"),
         "-i".to_string(),
-        input_path.to_string_lossy().to_string(),
+        input_source.to_string(),
         "-map".to_string(),
         format!("0:a:{audio_stream_index}"),
         "-vn".to_string(),
@@ -681,6 +699,26 @@ pub fn build_animated_avif_args(
     max_duration_sec: u32,
     output_path: &Path,
 ) -> Result<Vec<String>, DbError> {
+    build_animated_avif_args_str(
+        &input_path.to_string_lossy(),
+        start_seconds,
+        end_seconds,
+        fps,
+        max_width,
+        max_duration_sec,
+        output_path,
+    )
+}
+
+pub fn build_animated_avif_args_str(
+    input_source: &str,
+    start_seconds: f64,
+    end_seconds: f64,
+    fps: u32,
+    max_width: u32,
+    max_duration_sec: u32,
+    output_path: &Path,
+) -> Result<Vec<String>, DbError> {
     if !start_seconds.is_finite() || !end_seconds.is_finite() || start_seconds < 0.0 {
         return Err(DbError::Validation("Invalid animated AVIF timing".into()));
     }
@@ -698,7 +736,7 @@ pub fn build_animated_avif_args(
         "-t".to_string(),
         format!("{capped_dur:.3}"),
         "-i".to_string(),
-        input_path.to_string_lossy().to_string(),
+        input_source.to_string(),
         "-an".to_string(),
         "-vf".to_string(),
         vf,
@@ -782,6 +820,11 @@ pub struct ExtractedCueMedia {
     pub byte_len: usize,
 }
 
+fn is_loopback_stream_input(input_source: &str) -> bool {
+    let trimmed = input_source.trim();
+    trimmed.starts_with("http://127.0.0.1:") && !trimmed.contains(char::is_whitespace)
+}
+
 /// Extracts a cue audio clip using `ffmpeg` with RAII temp file cleanup.
 pub fn extract_cue_audio_clip(
     input_path: &Path,
@@ -793,13 +836,33 @@ pub fn extract_cue_audio_clip(
     if !input_path.is_file() {
         return Err(DbError::NotFound("Source video file is not available locally".into()));
     }
+    extract_cue_audio_clip_from_source(
+        &input_path.to_string_lossy(),
+        start_seconds,
+        end_seconds,
+        audio_stream_index,
+        format,
+    )
+}
+
+/// Extracts a cue audio clip from either a local file path or Kyaru's loopback stream URL.
+pub fn extract_cue_audio_clip_from_source(
+    input_source: &str,
+    start_seconds: f64,
+    end_seconds: f64,
+    audio_stream_index: usize,
+    format: CueAudioFormat,
+) -> Result<ExtractedCueMedia, DbError> {
+    if !is_loopback_stream_input(input_source) && !Path::new(input_source).is_file() {
+        return Err(DbError::NotFound("Source video is not available for audio extraction".into()));
+    }
     let ext = format.ext();
     let tmp = TempFileBuilder::new()
         .prefix("kyaru_audio_")
         .suffix(&format!(".{ext}"))
         .tempfile()?;
-    let args = build_audio_clip_args(
-        input_path,
+    let args = build_audio_clip_args_str(
+        input_source,
         start_seconds,
         end_seconds,
         audio_stream_index,
@@ -835,12 +898,30 @@ pub fn extract_animated_avif_clip(
     if !input_path.is_file() {
         return Err(DbError::NotFound("Source video file is not available locally".into()));
     }
+    extract_animated_avif_clip_from_source(
+        &input_path.to_string_lossy(),
+        start_seconds,
+        end_seconds,
+        settings,
+    )
+}
+
+/// Encodes an Animated AVIF clip from either a local file path or Kyaru's loopback stream URL.
+pub fn extract_animated_avif_clip_from_source(
+    input_source: &str,
+    start_seconds: f64,
+    end_seconds: f64,
+    settings: &WatchMiningSettings,
+) -> Result<ExtractedCueMedia, DbError> {
+    if !is_loopback_stream_input(input_source) && !Path::new(input_source).is_file() {
+        return Err(DbError::NotFound("Source video is not available for clip capture".into()));
+    }
     let tmp = TempFileBuilder::new()
         .prefix("kyaru_clip_")
         .suffix(".avif")
         .tempfile()?;
-    let args = build_animated_avif_args(
-        input_path,
+    let args = build_animated_avif_args_str(
+        input_source,
         start_seconds,
         end_seconds,
         settings.animated_avif_fps,

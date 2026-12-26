@@ -102,6 +102,10 @@ export function createAutoWebServices(options?: {
     loadCoverUrl: (sha256) => resolveBackend().then((s) => s.loadCoverUrl(sha256)),
     setWindowTitle: (viewLabel) =>
       resolveBackend().then((s) => s.setWindowTitle(viewLabel)),
+    isWindowFullscreen: () =>
+      resolveBackend().then((s) => s.isWindowFullscreen()),
+    setWindowFullscreen: (fullscreen) =>
+      resolveBackend().then((s) => s.setWindowFullscreen(fullscreen)),
     getLinguisticsSnapshot: (req) =>
       resolveBackend().then((s) => s.getLinguisticsSnapshot(req)),
     getKanjiDetail: (character, workUid) =>
@@ -646,6 +650,166 @@ export function createAutoWebServices(options?: {
       resolveBackend().then((s) => {
         rememberAutoBackend(s);
         return s.subscribeWebnovelProgress(cb);
+      }),
+    listMediaServers: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.listMediaServers();
+      }),
+    saveMediaServer: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.saveMediaServer(input);
+      }),
+    deleteMediaServer: (serverUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.deleteMediaServer(serverUid);
+      }),
+    testMediaServer: (serverUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.testMediaServer(serverUid);
+      }),
+    signInJellyfinServer: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.signInJellyfinServer(input);
+      }),
+    listJellyfinUsers: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.listJellyfinUsers(input);
+      }),
+    startPlexPinAuth: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.startPlexPinAuth();
+      }),
+    pollPlexPinAuth: (pinId) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.pollPlexPinAuth(pinId);
+      }),
+    completePlexPinServer: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.completePlexPinServer(input);
+      }),
+    listMediaServerLibraries: (serverUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.listMediaServerLibraries(serverUid);
+      }),
+    listMediaServerSeries: (serverUid, libraryId, searchQuery) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.listMediaServerSeries(serverUid, libraryId, searchQuery);
+      }),
+    getMediaServerSeriesDetail: (serverUid, seriesId) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getMediaServerSeriesDetail(serverUid, seriesId);
+      }),
+    getMediaServerPosterUrl: (serverUid, itemId) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getMediaServerPosterUrl(serverUid, itemId);
+      }),
+    importMediaServerSeries: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.importMediaServerSeries(input);
+      }),
+    refreshMediaServerWork: (workUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.refreshMediaServerWork(workUid);
+      }),
+    prepareMediaServerPlayback: (unitUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.prepareMediaServerPlayback(unitUid);
+      }),
+    fetchMediaServerSubtitle: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.fetchMediaServerSubtitle(input);
+      }),
+    reportMediaServerProgress: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.reportMediaServerProgress(input);
+      }),
+    getJimakuConfig: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getJimakuConfig();
+      }),
+    saveJimakuConfig: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.saveJimakuConfig(input);
+      }),
+    testJimakuConnection: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.testJimakuConnection(input);
+      }),
+    searchJimakuEntries: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.searchJimakuEntries(input);
+      }),
+    listJimakuEntryFiles: (entryId, episode, nameFilter) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.listJimakuEntryFiles(entryId, episode, nameFilter);
+      }),
+    inspectJimakuArchive: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.inspectJimakuArchive(input);
+      }),
+    downloadJimakuSubtitle: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.downloadJimakuSubtitle(input);
+      }),
+    getMpvPluginsOverview: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getMpvPluginsOverview();
+      }),
+    updateMpvPluginsConfig: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.updateMpvPluginsConfig(input);
+      }),
+    installMpvPlugin: (pluginId) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.installMpvPlugin(pluginId);
+      }),
+    setMpvPluginEnabled: (pluginId, enabled) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.setMpvPluginEnabled(pluginId, enabled);
+      }),
+    uninstallMpvPlugin: (pluginId) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.uninstallMpvPlugin(pluginId);
+      }),
+    getMpvScriptOpt: (name) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getMpvScriptOpt(name);
+      }),
+    saveMpvScriptOpt: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.saveMpvScriptOpt(input);
       }),
   };
 }

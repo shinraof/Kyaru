@@ -623,4 +623,127 @@ describe("VideoPlayer (libmpv native underlay & HTML5 fallback)", () => {
       ]);
     });
   });
+
+  it("hides both the top bar and bottom OSC in fullscreen (even when paused) and syncs with OS fullscreen", async () => {
+    const base = createMockServices();
+    const state = makeLibmpvState({ paused: true });
+    let osFullscreen = false;
+    const isWindowFullscreen = vi.fn().mockImplementation(async () => osFullscreen);
+    const setWindowFullscreen = vi
+      .fn()
+      .mockImplementation(async (next: boolean) => {
+        osFullscreen = next;
+        return next;
+      });
+
+    const services: AppServices = {
+      ...base,
+      isWindowFullscreen,
+      setWindowFullscreen,
+      getVideoBackendCapabilities: vi.fn().mockResolvedValue({
+        activeBackend: "libmpv",
+        libmpvAvailable: true,
+        libmpvVersion: "2.3",
+        loadedPath: "/usr/lib/libmpv.so.2",
+        surfaceBackend: "gtk-glarea",
+        fallbackReason: null,
+      }),
+      nativeVideoMount: vi.fn().mockResolvedValue(state),
+      nativeVideoSetRect: vi.fn().mockResolvedValue(undefined),
+      nativeVideoLoad: vi.fn().mockResolvedValue({
+        unitUid: SAMPLE_UNIT.uid,
+        sourceUri: "/anime/frieren_01.mkv",
+        isTorrentStream: false,
+        state,
+      }),
+      nativeVideoCommand: vi.fn().mockResolvedValue(state),
+      nativeVideoUnmount: vi.fn().mockResolvedValue(undefined),
+      subscribeNativeVideoState: vi.fn().mockResolvedValue(() => {}),
+    };
+
+    const { container, unmount } = render(
+      <VideoPlayer
+        services={services}
+        workUid="work-frieren"
+        workTitle="葬送のフリーレン"
+        workCategory="Watching"
+        workSubcategory="Anime"
+        unit={SAMPLE_UNIT}
+        onSavePlayback={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const playerRoot = container.firstElementChild as HTMLElement;
+    vi.spyOn(playerRoot, "getBoundingClientRect").mockReturnValue({
+      top: 0,
+      left: 0,
+      right: 1920,
+      bottom: 1080,
+      width: 1920,
+      height: 1080,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    const fsBtn = await screen.findByTestId("video-fullscreen-btn");
+    expect(fsBtn.getAttribute("aria-label")).toBe("Fullscreen");
+    expect(screen.getByTestId("video-player-osc").getAttribute("data-osc-visible")).toBe("true");
+
+    // Click OSC fullscreen button to enter fullscreen — both top bar and bottom OSC hide immediately even while paused
+    fireEvent.click(fsBtn);
+    await waitFor(() => {
+      expect(setWindowFullscreen).toHaveBeenLastCalledWith(true);
+      expect(fsBtn.getAttribute("aria-label")).toBe("Exit fullscreen");
+    });
+
+    const osc = screen.getByTestId("video-player-osc");
+    const topbar = screen.getByTestId("video-player-topbar");
+    expect(osc.className).toContain("absolute");
+    expect(osc.getAttribute("data-osc-visible")).toBe("false");
+    expect(osc.className).toContain("invisible");
+    expect(topbar.getAttribute("data-osc-visible")).toBe("false");
+
+    // Wait past the 300ms post-enter grace window
+    await new Promise((r) => setTimeout(r, 320));
+
+    // Moving the mouse in the middle of the screen keeps bars hidden
+    fireEvent.mouseMove(playerRoot, { clientX: 960, clientY: 540 });
+    expect(osc.getAttribute("data-osc-visible")).toBe("false");
+    expect(topbar.getAttribute("data-osc-visible")).toBe("false");
+
+    // Moving the mouse to the bottom edge reveals the bars
+    fireEvent.mouseMove(playerRoot, { clientX: 960, clientY: 1040 });
+    expect(osc.getAttribute("data-osc-visible")).toBe("true");
+    expect(topbar.getAttribute("data-osc-visible")).toBe("true");
+
+    // Moving back to the middle hides them again
+    fireEvent.mouseMove(playerRoot, { clientX: 960, clientY: 540 });
+    expect(osc.getAttribute("data-osc-visible")).toBe("false");
+    expect(topbar.getAttribute("data-osc-visible")).toBe("false");
+
+    // Moving the mouse to the very top edge reveals the bars
+    fireEvent.mouseMove(playerRoot, { clientX: 960, clientY: 20 });
+    expect(osc.getAttribute("data-osc-visible")).toBe("true");
+    expect(topbar.getAttribute("data-osc-visible")).toBe("true");
+
+    // Pressing Escape exits fullscreen and restores OSC visibility
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(setWindowFullscreen).toHaveBeenLastCalledWith(false);
+      expect(fsBtn.getAttribute("aria-label")).toBe("Fullscreen");
+      expect(screen.getByTestId("video-player-osc").getAttribute("data-osc-visible")).toBe("true");
+    });
+
+    // Pressing 'f' enters fullscreen again, hides OSC, and unmounting exits fullscreen
+    fireEvent.keyDown(window, { key: "f" });
+    await waitFor(() => {
+      expect(setWindowFullscreen).toHaveBeenLastCalledWith(true);
+      expect(screen.getByTestId("video-player-osc").getAttribute("data-osc-visible")).toBe("false");
+    });
+
+    unmount();
+    expect(setWindowFullscreen).toHaveBeenLastCalledWith(false);
+  });
 });

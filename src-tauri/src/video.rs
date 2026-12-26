@@ -84,6 +84,8 @@ pub struct WatchShelfUnit {
     pub media_asset_uri: Option<String>,
     pub source_kind: MediaAssetSourceKind,
     pub is_youtube_stream: bool,
+    #[serde(default)]
+    pub is_media_server_stream: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +101,10 @@ pub struct WatchShelfWork {
     pub episode_count: usize,
     pub subtitled_count: usize,
     pub resume_unit_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_server_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_server_kind: Option<String>,
     pub units: Vec<WatchShelfUnit>,
 }
 
@@ -550,6 +556,7 @@ pub fn list_watch_shelf(
         description: String,
         work_cover_blob_sha256: Option<String>,
         work_updated_at: i64,
+        work_extra_data_json: String,
         unit: Unit,
     }
 
@@ -562,6 +569,7 @@ pub fn list_watch_shelf(
             w.description AS description,
             w.cover_blob_sha256 AS work_cover_blob_sha256,
             w.updated_at AS work_updated_at,
+            w.extra_data_json AS work_extra_data_json,
             u.id, u.uid, u.work_id, u.work_uid, u.unit_kind, u.sort_index,
             u.number_label, u.title, u.character_count, u.page_count,
             u.duration_seconds, u.cover_blob_sha256, u.tracking_status,
@@ -587,6 +595,7 @@ pub fn list_watch_shelf(
                 description: row.get("description")?,
                 work_cover_blob_sha256: row.get("work_cover_blob_sha256")?,
                 work_updated_at: row.get("work_updated_at")?,
+                work_extra_data_json: row.get("work_extra_data_json")?,
                 unit,
             })
         })?
@@ -600,6 +609,8 @@ pub fn list_watch_shelf(
         description: String,
         cover_blob_sha256: Option<String>,
         updated_at: i64,
+        media_server_uid: Option<String>,
+        media_server_kind: Option<String>,
         units: Vec<WatchShelfUnit>,
     }
 
@@ -612,9 +623,10 @@ pub fn list_watch_shelf(
         if trimmed.is_empty() {
             continue;
         }
+        let is_ms = crate::media_server::is_media_server_uri(trimmed);
         let source_kind = if trimmed.starts_with(MANAGED_URI_PREFIX) {
             MediaAssetSourceKind::Managed
-        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        } else if is_ms || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             MediaAssetSourceKind::RemoteStream
         } else {
             MediaAssetSourceKind::LocalPath
@@ -666,10 +678,13 @@ pub fn list_watch_shelf(
             media_asset_uri: display_uri,
             source_kind,
             is_youtube_stream: is_yt,
+            is_media_server_stream: is_ms,
         };
 
         let acc = grouped.entry(raw.work_uid.clone()).or_insert_with(|| {
             order.push(raw.work_uid.clone());
+            let extra_map: HashMap<String, String> =
+                serde_json::from_str(&raw.work_extra_data_json).unwrap_or_default();
             WorkAcc {
                 uid: raw.work_uid,
                 title: raw.work_title,
@@ -678,6 +693,8 @@ pub fn list_watch_shelf(
                 description: raw.description,
                 cover_blob_sha256: raw.work_cover_blob_sha256,
                 updated_at: raw.work_updated_at,
+                media_server_uid: extra_map.get("media_server_uid").cloned(),
+                media_server_kind: extra_map.get("media_server_kind").cloned(),
                 units: Vec::new(),
             }
         });
@@ -705,6 +722,8 @@ pub fn list_watch_shelf(
                 episode_count,
                 subtitled_count,
                 resume_unit_uid,
+                media_server_uid: acc.media_server_uid,
+                media_server_kind: acc.media_server_kind,
                 units: acc.units,
             });
         }

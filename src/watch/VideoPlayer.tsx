@@ -12,15 +12,23 @@ import {
   ChevronLeft,
   ChevronRight,
   Loader2,
+  Maximize,
+  Minimize,
   Music,
   PanelRight,
   Pause,
   Play,
+  Puzzle,
   Repeat,
   RotateCcw,
+  Scissors,
+  Search,
+  Server,
   SlidersHorizontal,
   Sparkles,
   Subtitles,
+  ThumbsDown,
+  ThumbsUp,
   Upload,
   Volume2,
   X,
@@ -37,6 +45,8 @@ import type {
   LiveStatsSnapshot,
   MediaCategory,
   MediaPlaybackProgress,
+  MediaServerPlaybackContext,
+  MpvPluginsOverview,
   ScreenshotMode,
   SubtitleCue,
   SubtitleTokenAnnotation,
@@ -45,6 +55,8 @@ import type {
   WatchMiningSettings,
 } from "../services/types";
 import { formatCueRangeLabel, resolveCueTiming } from "./cueTiming";
+import { JimakuSearchModal } from "./JimakuSearchModal";
+import { keyboardEventToMpvKey } from "./mpvKeyMap";
 import { useVideoEngine } from "./useVideoEngine";
 import { VirtualizedTranscriptSidebar } from "./VirtualizedTranscriptSidebar";
 
@@ -96,7 +108,32 @@ export function VideoPlayer({
   const [subsHydrated, setSubsHydrated] = useState(false);
   const [subError, setSubError] = useState<string | null>(null);
   const [uploadingSub, setUploadingSub] = useState(false);
+  const [showJimakuSearch, setShowJimakuSearch] = useState(false);
+  const [showMpvPluginsBar, setShowMpvPluginsBar] = useState(false);
+  const [mpvPlugins, setMpvPlugins] = useState<MpvPluginsOverview | null>(null);
   const [extractingTrackId, setExtractingTrackId] = useState<number | null>(null);
+  const isMediaServerUnit = Boolean(
+    unit.mediaAssetUri?.startsWith("kyaru-mediaserver://"),
+  );
+  const [mediaServerCtx, setMediaServerCtx] =
+    useState<MediaServerPlaybackContext | null>(null);
+  const [fetchingServerTrackId, setFetchingServerTrackId] = useState<
+    string | null
+  >(null);
+  const [selectedServerTrackId, setSelectedServerTrackId] = useState<
+    string | null
+  >(null);
+  const pendingRemoteSeekRef = useRef<number | null>(null);
+  const remoteSeekAppliedUnitRef = useRef<string | null>(null);
+  const msHasPlayedRef = useRef(false);
+  const msPrevPlayingRef = useRef(false);
+  const msLatestPosRef = useRef({ currentTime: 0, duration: 0 });
+  const initialPosForMediaServerRef = useRef(
+    initialPlayback?.positionSeconds ?? 0,
+  );
+  const unitUpdatedAtRef = useRef(unit.updatedAt || 0);
+  initialPosForMediaServerRef.current = initialPlayback?.positionSeconds ?? 0;
+  unitUpdatedAtRef.current = unit.updatedAt || 0;
   const [dictConfig, setDictConfig] = useState<DictionaryConfig | null>(null);
   const [miningSettings, setMiningSettings] = useState<WatchMiningSettings>({
     audioPadStartMs: 150,
@@ -125,6 +162,24 @@ export function VideoPlayer({
   const [showSubSettings, setShowSubSettings] = useState(false);
   const [showSidebar, setShowSidebar] = useState(true);
   const [transcriptQuery, setTranscriptQuery] = useState("");
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [oscActive, setOscActive] = useState(true);
+  const [hoveringOsc, setHoveringOsc] = useState(false);
+  const [cursorActive, setCursorActive] = useState(true);
+  const isFullscreenRef = useRef(false);
+  const oscActiveRef = useRef(true);
+  const hoveringOscRef = useRef(false);
+  const oscHideTimerRef = useRef<number | null>(null);
+  const cursorHideTimerRef = useRef<number | null>(null);
+  const lastManualFsToggleAtRef = useRef(0);
+  const fullscreenEnteredAtRef = useRef(0);
+  const usesViewportFallbackFsRef = useRef(false);
+  const sidebarBeforeFullscreenRef = useRef<boolean | null>(null);
+  const showSidebarRef = useRef(showSidebar);
+  showSidebarRef.current = showSidebar;
+  isFullscreenRef.current = isFullscreen;
+  oscActiveRef.current = oscActive;
+  hoveringOscRef.current = hoveringOsc;
 
   // A-B Loop & Multi-cue selection
   const [abLoop, setAbLoop] = useState<{ start: number; end: number } | null>(
@@ -220,6 +275,7 @@ export function VideoPlayer({
     pausedForCache,
     audioTracks,
     embeddedSubtitleTracks,
+    chapters,
     selectedAudioTrackId,
     selectedSubtitleTrackId,
     liveSubText,
@@ -232,11 +288,13 @@ export function VideoPlayer({
     setSpeed,
     setAudioTrack,
     setNativeSubtitleTrack,
+    sendKeypress,
+    triggerScriptBinding,
     captureFrame,
     html5Handlers,
   } = engine;
 
-  // Load external subtitles + DictionaryConfig + WatchMiningSettings per unit
+  // Load external subtitles + DictionaryConfig + WatchMiningSettings + MPV plugins per unit
   useEffect(() => {
     let active = true;
     setLookupContext(null);
@@ -251,14 +309,57 @@ export function VideoPlayer({
     userChoseSubRef.current = false;
     autoSelectedNativeSubRef.current = null;
     autoExtractedUnitRef.current = null;
+    setMediaServerCtx(null);
+    setSelectedServerTrackId(null);
+    setFetchingServerTrackId(null);
+    pendingRemoteSeekRef.current = null;
+    remoteSeekAppliedUnitRef.current = null;
+    msHasPlayedRef.current = false;
+    msPrevPlayingRef.current = false;
+
+    const mediaServerPrepPromise = isMediaServerUnit
+      ? services.prepareMediaServerPlayback(unit.uid).catch(() => null)
+      : Promise.resolve(null);
 
     void Promise.all([
       services.getUnitSubtitles(unit.uid).catch(() => null),
       services.getDictionaryConfig().catch(() => null),
       services.getWatchMiningSettings().catch(() => null),
-    ]).then(([subs, dCfg, mCfg]) => {
+      mediaServerPrepPromise,
+      services.getMpvPluginsOverview().catch(() => null),
+    ]).then(([subs, dCfg, mCfg, msCtx, pluginsOverview]) => {
       if (!active) return;
-      setSubTrack(subs);
+      if (pluginsOverview) {
+        setMpvPlugins(pluginsOverview);
+      }
+      if (msCtx) {
+        setMediaServerCtx(msCtx);
+        if (msCtx.autoFetchedSubtitles && msCtx.autoFetchedSubtitles.cues.length > 0) {
+          setSubTrack(msCtx.autoFetchedSubtitles);
+          const jaTrack = msCtx.subtitleTracks.find(
+            (t) => t.isJapanese && t.isText && t.downloadable,
+          );
+          if (jaTrack) {
+            setSelectedServerTrackId(jaTrack.trackId);
+          }
+        } else {
+          setSubTrack(subs);
+        }
+        const localPos = initialPosForMediaServerRef.current;
+        const remotePos = msCtx.remotePositionSeconds;
+        const remoteIsNewer =
+          msCtx.remoteLastPlayedMs != null &&
+          msCtx.remoteLastPlayedMs > unitUpdatedAtRef.current;
+        if (
+          msCtx.syncProgressTwoWay &&
+          remotePos > 2 &&
+          (localPos < 2 || (remoteIsNewer && Math.abs(remotePos - localPos) > 5))
+        ) {
+          pendingRemoteSeekRef.current = remotePos;
+        }
+      } else {
+        setSubTrack(subs);
+      }
       setSubsHydrated(true);
       if (dCfg) setDictConfig(dCfg);
       if (mCfg) setMiningSettings(mCfg);
@@ -267,7 +368,88 @@ export function VideoPlayer({
     return () => {
       active = false;
     };
-  }, [services, unit.uid]);
+  }, [isMediaServerUnit, services, unit.uid]);
+
+  // Apply remote resume position once the media stream finishes loading
+  useEffect(() => {
+    if (
+      !isMediaServerUnit ||
+      loadingStream ||
+      pendingRemoteSeekRef.current == null ||
+      remoteSeekAppliedUnitRef.current === unit.uid
+    ) {
+      return;
+    }
+    const target = pendingRemoteSeekRef.current;
+    pendingRemoteSeekRef.current = null;
+    remoteSeekAppliedUnitRef.current = unit.uid;
+    seekTo(target);
+  }, [isMediaServerUnit, loadingStream, seekTo, unit.uid]);
+
+  // Keep latest playback position for two-way media server reporting
+  useEffect(() => {
+    msLatestPosRef.current = { currentTime, duration };
+  }, [currentTime, duration]);
+
+  // Report play / pause / 30s heartbeat / stop progress back to Jellyfin or Plex
+  // when per-server two-way sync is enabled.
+  const syncProgressTwoWay = Boolean(
+    isMediaServerUnit && mediaServerCtx?.syncProgressTwoWay,
+  );
+
+  useEffect(() => {
+    if (!syncProgressTwoWay) return;
+    const prevPlaying = msPrevPlayingRef.current;
+    msPrevPlayingRef.current = isPlaying;
+
+    const sendReport = (state: "playing" | "paused" | "stopped") => {
+      const { currentTime: pos, duration: dur } = msLatestPosRef.current;
+      void services
+        .reportMediaServerProgress({
+          unitUid: unit.uid,
+          state,
+          positionSeconds: Math.max(0, pos),
+          durationSeconds: Math.max(0, dur),
+        })
+        .catch(() => {
+          // Transient media server errors must never disrupt playback or telemetry
+        });
+    };
+
+    if (isPlaying) {
+      msHasPlayedRef.current = true;
+      if (!prevPlaying) {
+        sendReport("playing");
+      }
+      const timer = window.setInterval(() => {
+        sendReport("playing");
+      }, 30_000);
+      return () => {
+        window.clearInterval(timer);
+      };
+    } else if (prevPlaying && msHasPlayedRef.current) {
+      sendReport("paused");
+    }
+    return undefined;
+  }, [isPlaying, services, syncProgressTwoWay, unit.uid]);
+
+  // Report "stopped" when unmounting or switching episodes
+  useEffect(() => {
+    if (!syncProgressTwoWay) return;
+    const capturedUnitUid = unit.uid;
+    return () => {
+      if (!msHasPlayedRef.current) return;
+      const { currentTime: pos, duration: dur } = msLatestPosRef.current;
+      void services
+        .reportMediaServerProgress({
+          unitUid: capturedUnitUid,
+          state: "stopped",
+          positionSeconds: Math.max(0, pos),
+          durationSeconds: Math.max(0, dur),
+        })
+        .catch(() => {});
+    };
+  }, [services, syncProgressTwoWay, unit.uid]);
 
   const cues: SubtitleCue[] = useMemo(() => subTrack?.cues ?? [], [subTrack]);
 
@@ -298,7 +480,7 @@ export function VideoPlayer({
       setNativeSubtitleTrack(preferred.id);
     }
 
-    if (isTorrentStream || autoExtractedUnitRef.current === unit.uid) return;
+    if (isTorrentStream || isMediaServerUnit || autoExtractedUnitRef.current === unit.uid) return;
 
     autoExtractedUnitRef.current = unit.uid;
     let active = true;
@@ -323,6 +505,7 @@ export function VideoPlayer({
     backend,
     cues.length,
     embeddedSubtitleTracks,
+    isMediaServerUnit,
     isTorrentStream,
     services,
     setNativeSubtitleTrack,
@@ -976,9 +1159,227 @@ export function VideoPlayer({
     [services],
   );
 
-  // Keyboard shortcuts
+  const activeMpvPlugins = useMemo(
+    () =>
+      mpvPlugins?.config.enabled
+        ? mpvPlugins.plugins.filter((p) => p.installed && p.enabled)
+        : [],
+    [mpvPlugins],
+  );
+  const videoclipActive = useMemo(
+    () => activeMpvPlugins.some((p) => p.id === "videoclip"),
+    [activeMpvPlugins],
+  );
+  const sponsorblockActive = useMemo(
+    () => activeMpvPlugins.some((p) => p.id === "sponsorblock"),
+    [activeMpvPlugins],
+  );
+
+  const TOP_OSC_ZONE_PX = 72;
+  const BOTTOM_OSC_ZONE_PX = 136;
+
+  const scheduleOscHide = useCallback(() => {
+    setOscActive(true);
+    if (oscHideTimerRef.current !== null) {
+      window.clearTimeout(oscHideTimerRef.current);
+      oscHideTimerRef.current = null;
+    }
+    oscHideTimerRef.current = window.setTimeout(() => {
+      setOscActive(false);
+      oscHideTimerRef.current = null;
+    }, 1500);
+  }, []);
+
+  const scheduleCursorHide = useCallback(() => {
+    setCursorActive(true);
+    if (cursorHideTimerRef.current !== null) {
+      window.clearTimeout(cursorHideTimerRef.current);
+      cursorHideTimerRef.current = null;
+    }
+    cursorHideTimerRef.current = window.setTimeout(() => {
+      setCursorActive(false);
+      cursorHideTimerRef.current = null;
+    }, 1500);
+  }, []);
+
+  const handlePlayerActivity = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>) => {
+      if (!isFullscreenRef.current) return;
+      if (Date.now() - fullscreenEnteredAtRef.current < 300) return;
+      scheduleCursorHide();
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      const y = e.clientY - rect.top;
+      const inEdgeZone =
+        y <= TOP_OSC_ZONE_PX || y >= rect.height - BOTTOM_OSC_ZONE_PX;
+      if (inEdgeZone) {
+        scheduleOscHide();
+      } else if (oscActiveRef.current && !hoveringOscRef.current) {
+        if (oscHideTimerRef.current !== null) {
+          window.clearTimeout(oscHideTimerRef.current);
+          oscHideTimerRef.current = null;
+        }
+        setOscActive(false);
+      }
+    },
+    [scheduleCursorHide, scheduleOscHide],
+  );
+
+  const applyFullscreenUiState = useCallback((next: boolean) => {
+    setIsFullscreen(next);
+    if (oscHideTimerRef.current !== null) {
+      window.clearTimeout(oscHideTimerRef.current);
+      oscHideTimerRef.current = null;
+    }
+    if (cursorHideTimerRef.current !== null) {
+      window.clearTimeout(cursorHideTimerRef.current);
+      cursorHideTimerRef.current = null;
+    }
+    if (next) {
+      fullscreenEnteredAtRef.current = Date.now();
+      if (sidebarBeforeFullscreenRef.current === null) {
+        sidebarBeforeFullscreenRef.current = showSidebarRef.current;
+      }
+      setShowSidebar(false);
+      setHoveringOsc(false);
+      setOscActive(false);
+      setCursorActive(false);
+    } else {
+      usesViewportFallbackFsRef.current = false;
+      setOscActive(true);
+      setHoveringOsc(false);
+      setCursorActive(true);
+      if (sidebarBeforeFullscreenRef.current !== null) {
+        setShowSidebar(sidebarBeforeFullscreenRef.current);
+        sidebarBeforeFullscreenRef.current = null;
+      }
+    }
+    window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+  }, []);
+
+  const setFullscreen = useCallback(
+    async (next: boolean) => {
+      lastManualFsToggleAtRef.current = Date.now();
+      try {
+        const applied = await services.setWindowFullscreen(next);
+        if (
+          applied &&
+          backend !== "libmpv" &&
+          typeof document !== "undefined" &&
+          !document.fullscreenElement
+        ) {
+          usesViewportFallbackFsRef.current = true;
+        } else {
+          usesViewportFallbackFsRef.current = false;
+        }
+        applyFullscreenUiState(applied);
+      } catch {
+        usesViewportFallbackFsRef.current = next && backend !== "libmpv";
+        applyFullscreenUiState(next);
+      }
+    },
+    [applyFullscreenUiState, backend, services],
+  );
+
+  const toggleFullscreen = useCallback(async () => {
+    await setFullscreen(!isFullscreenRef.current);
+  }, [setFullscreen]);
+
+  // Sync with external OS/compositor (e.g. Hyprland Super+F) and browser fullscreen changes
+  useEffect(() => {
+    let active = true;
+    let resizeTimer: number | null = null;
+
+    const syncWindowFullscreen = async () => {
+      if (Date.now() - lastManualFsToggleAtRef.current < 400) return;
+      try {
+        const osFs = await services.isWindowFullscreen();
+        if (!active) return;
+        if (osFs && !isFullscreenRef.current) {
+          usesViewportFallbackFsRef.current = false;
+          applyFullscreenUiState(true);
+        } else if (
+          !osFs &&
+          isFullscreenRef.current &&
+          !usesViewportFallbackFsRef.current
+        ) {
+          applyFullscreenUiState(false);
+        }
+      } catch {
+        // Ignore probe failures
+      }
+    };
+
+    void syncWindowFullscreen();
+
+    const onResize = () => {
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        void syncWindowFullscreen();
+      }, 80);
+    };
+
+    const onFullscreenChange = () => {
+      if (typeof document === "undefined") return;
+      const domFs = Boolean(document.fullscreenElement);
+      if (domFs && !isFullscreenRef.current) {
+        usesViewportFallbackFsRef.current = false;
+        applyFullscreenUiState(true);
+      } else if (
+        !domFs &&
+        isFullscreenRef.current &&
+        backend !== "libmpv" &&
+        !usesViewportFallbackFsRef.current
+      ) {
+        applyFullscreenUiState(false);
+      }
+    };
+
+    window.addEventListener("resize", onResize);
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => {
+      active = false;
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      window.removeEventListener("resize", onResize);
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+    };
+  }, [applyFullscreenUiState, backend, services]);
+
+  // Exit window fullscreen cleanly if VideoPlayer unmounts while fullscreen
+  useEffect(() => {
+    return () => {
+      if (oscHideTimerRef.current !== null) {
+        window.clearTimeout(oscHideTimerRef.current);
+        oscHideTimerRef.current = null;
+      }
+      if (cursorHideTimerRef.current !== null) {
+        window.clearTimeout(cursorHideTimerRef.current);
+        cursorHideTimerRef.current = null;
+      }
+      if (isFullscreenRef.current) {
+        void services.setWindowFullscreen(false).catch(() => {});
+      }
+    };
+  }, [services]);
+
+  const keepOscVisible =
+    !isFullscreen ||
+    hoveringOsc ||
+    Boolean(lookupContext) ||
+    showSubSettings ||
+    showMpvPluginsBar ||
+    showJimakuSearch ||
+    Boolean(subError) ||
+    Boolean(lastCardToast);
+  const oscVisible = keepOscVisible || oscActive;
+
+  // Keyboard shortcuts (+ unbound key forwarding to libmpv plugins)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (showJimakuSearch) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === " ") {
@@ -990,23 +1391,47 @@ export function VideoPlayer({
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
         handleJumpNextCue();
-      } else if (e.key.toLowerCase() === "r") {
+      } else if (e.key.toLowerCase() === "r" && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         handleReplayCue();
-      } else if (e.key.toLowerCase() === "l") {
+      } else if (e.key.toLowerCase() === "l" && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         handleToggleAbLoop();
+      } else if (
+        e.key.toLowerCase() === "f" &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey
+      ) {
+        e.preventDefault();
+        void toggleFullscreen();
       } else if (e.shiftKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
         void handleUpdateLastCard();
       } else if (e.key === "Escape" && lookupContext) {
         e.preventDefault();
         closeLookup();
+      } else if (e.key === "Escape" && isFullscreenRef.current) {
+        e.preventDefault();
+        void setFullscreen(false);
+      } else if (
+        backend === "libmpv" &&
+        mpvPlugins?.config.enabled &&
+        mpvPlugins.config.forwardUnboundKeys &&
+        activeMpvPlugins.length > 0
+      ) {
+        const mpvKey = keyboardEventToMpvKey(e);
+        if (mpvKey) {
+          e.preventDefault();
+          sendKeypress(mpvKey);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    activeMpvPlugins.length,
+    backend,
     closeLookup,
     handleJumpNextCue,
     handleJumpPrevCue,
@@ -1014,6 +1439,11 @@ export function VideoPlayer({
     handleToggleAbLoop,
     handleUpdateLastCard,
     lookupContext,
+    mpvPlugins,
+    sendKeypress,
+    setFullscreen,
+    showJimakuSearch,
+    toggleFullscreen,
     togglePlayPause,
   ]);
 
@@ -1038,21 +1468,57 @@ export function VideoPlayer({
     }
   };
 
+  const handleFetchServerSubtitleTrack = async (trackId: string) => {
+    userChoseSubRef.current = true;
+    setSubError(null);
+    setFetchingServerTrackId(trackId);
+    try {
+      const fetched = await services.fetchMediaServerSubtitle({
+        unitUid: unit.uid,
+        trackId,
+      });
+      setSubTrack(fetched);
+      setNativeSubtitleTrack(null);
+      setSelectedServerTrackId(trackId);
+    } catch (err) {
+      setSubError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFetchingServerTrackId(null);
+    }
+  };
+
   const handleSelectSubtitleOption = async (value: string) => {
     userChoseSubRef.current = true;
     setSubError(null);
     if (value === "none") {
       setNativeSubtitleTrack(null);
       setSubTrack(null);
+      setSelectedServerTrackId(null);
       return;
     }
     if (value === "external") {
       setNativeSubtitleTrack(null);
+      setSelectedServerTrackId(null);
       const ext = await services.getUnitSubtitles(unit.uid).catch(() => null);
       if (ext) setSubTrack(ext);
       return;
     }
+    if (value.startsWith("server:")) {
+      const trackId = value.slice("server:".length);
+      const trackInfo = mediaServerCtx?.subtitleTracks.find(
+        (t) => t.trackId === trackId,
+      );
+      if (trackInfo && !trackInfo.downloadable) {
+        setSubError(
+          "This server subtitle track cannot be downloaded as text. Attach an external .srt/.ass file or pick a text track.",
+        );
+        return;
+      }
+      await handleFetchServerSubtitleTrack(trackId);
+      return;
+    }
     if (value.startsWith("embedded:")) {
+      setSelectedServerTrackId(null);
       const trackId = Number(value.slice("embedded:".length));
       if (!Number.isFinite(trackId)) return;
       const embeddedIndex = embeddedSubtitleTracks.findIndex(
@@ -1067,8 +1533,8 @@ export function VideoPlayer({
         );
         return;
       }
-      if (isTorrentStream) {
-        // Streaming torrent: defer full MKV demux, use live mpv `sub-text`.
+      if (isTorrentStream || isMediaServerUnit) {
+        // Streaming torrent/media server: defer full MKV demux, use live mpv `sub-text`.
         return;
       }
       setExtractingTrackId(trackId);
@@ -1150,14 +1616,20 @@ export function VideoPlayer({
   const subSelectValue =
     selectedSubtitleTrackId != null
       ? `embedded:${selectedSubtitleTrackId}`
-      : subTrack?.fileName
-        ? "external"
-        : "none";
+      : selectedServerTrackId != null
+        ? `server:${selectedServerTrackId}`
+        : subTrack?.fileName
+          ? "external"
+          : "none";
 
   return (
     <div
       data-native-video-cutout="true"
-      className="flex h-full w-full flex-col overflow-hidden bg-[var(--m3-surface)] text-[var(--m3-on-surface)]"
+      data-fullscreen={isFullscreen ? "true" : "false"}
+      onMouseMove={handlePlayerActivity}
+      className={`relative flex h-full w-full flex-col overflow-hidden text-[var(--m3-on-surface)] ${
+        isFullscreen ? "bg-black" : "bg-[var(--m3-surface)]"
+      }`}
     >
       {/* Hidden subtitle picker */}
       <input
@@ -1172,13 +1644,45 @@ export function VideoPlayer({
         }}
       />
 
+      {/* Top Chrome Wrapper (floats & auto-hides over video in fullscreen) */}
+      <div
+        data-testid="video-player-topbar"
+        data-osc-visible={oscVisible ? "true" : "false"}
+        onMouseEnter={() => {
+          if (isFullscreen && oscVisible) setHoveringOsc(true);
+        }}
+        onMouseLeave={() => {
+          if (isFullscreen) {
+            setHoveringOsc(false);
+            scheduleOscHide();
+          }
+        }}
+        className={
+          isFullscreen
+            ? `absolute inset-x-0 top-0 z-20 transition-opacity duration-200 ${
+                oscVisible
+                  ? "visible opacity-100 pointer-events-auto"
+                  : "invisible opacity-0 pointer-events-none"
+              }`
+            : ""
+        }
+      >
       {/* Top Player Bar (opaque theme chrome) */}
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-4 py-2.5 text-xs">
+      <header
+        className={`flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5 text-xs ${
+          isFullscreen
+            ? "bg-[var(--m3-surface-low)]/92 backdrop-blur-md"
+            : "bg-[var(--m3-surface-low)]"
+        }`}
+      >
         <div className="flex min-w-0 items-center gap-2.5">
           <button
             type="button"
             onClick={() => {
               persistProgress(currentTime, duration, playbackRate, subOffsetMs);
+              if (isFullscreenRef.current) {
+                void services.setWindowFullscreen(false).catch(() => {});
+              }
               onClose();
             }}
             className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1.5 font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
@@ -1266,12 +1770,14 @@ export function VideoPlayer({
           )}
 
           {/* Compact Subtitle Track Selector (CC) */}
-          {(subTrack?.fileName || embeddedSubtitleTracks.length > 0) && (
+          {(subTrack?.fileName ||
+            embeddedSubtitleTracks.length > 0 ||
+            (mediaServerCtx?.subtitleTracks.length ?? 0) > 0) && (
             <label
               title="Subtitle track"
               className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1"
             >
-              {extractingTrackId != null ? (
+              {extractingTrackId != null || fetchingServerTrackId != null ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--m3-primary)]" />
               ) : (
                 <Subtitles className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
@@ -1280,16 +1786,29 @@ export function VideoPlayer({
                 aria-label="Subtitle track"
                 value={subSelectValue}
                 onChange={(e) => void handleSelectSubtitleOption(e.target.value)}
-                className="max-w-[140px] bg-transparent text-xs text-[var(--m3-on-surface)] outline-none"
+                className="max-w-[160px] bg-transparent text-xs text-[var(--m3-on-surface)] outline-none"
               >
                 <option value="none" className="bg-[var(--m3-surface)]">
                   CC: Off
                 </option>
-                {subTrack?.fileName && subTrack.source !== "embedded" && (
-                  <option value="external" className="bg-[var(--m3-surface)]">
-                    {subTrack.fileName}
+                {subTrack?.fileName &&
+                  subTrack.source !== "embedded" &&
+                  selectedServerTrackId == null && (
+                    <option value="external" className="bg-[var(--m3-surface)]">
+                      {subTrack.fileName}
+                    </option>
+                  )}
+                {(mediaServerCtx?.subtitleTracks ?? []).map((t) => (
+                  <option
+                    key={t.trackId}
+                    value={`server:${t.trackId}`}
+                    className="bg-[var(--m3-surface)]"
+                  >
+                    Server: {t.title || t.language || `Track ${t.streamIndex}`}
+                    {t.codec ? ` (${t.codec.toUpperCase()})` : ""}
+                    {!t.downloadable ? " [unavailable]" : ""}
                   </option>
-                )}
+                ))}
                 {embeddedSubtitleTracks.map((t) => (
                   <option
                     key={t.id}
@@ -1323,6 +1842,22 @@ export function VideoPlayer({
             Subtitles
           </button>
 
+          {backend === "libmpv" && activeMpvPlugins.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowMpvPluginsBar((v) => !v)}
+              data-testid="video-player-mpv-plugins-btn"
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 font-medium cursor-pointer ${
+                showMpvPluginsBar
+                  ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                  : "border border-[var(--border-subtle)] bg-[var(--m3-surface)] hover:bg-[var(--m3-surface-high)]"
+              }`}
+            >
+              <Puzzle className="h-3.5 w-3.5" />
+              Plugins ({activeMpvPlugins.length})
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setShowSidebar((v) => !v)}
@@ -1337,6 +1872,80 @@ export function VideoPlayer({
           </button>
         </div>
       </header>
+
+      {/* Collapsible MPV Plugins Quick-Action Strip */}
+      {backend === "libmpv" && showMpvPluginsBar && activeMpvPlugins.length > 0 && (
+        <div
+          data-testid="video-player-mpv-plugins-bar"
+          className="flex flex-wrap items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--m3-surface-lowest)] px-4 py-2 text-xs"
+        >
+          <span className="font-medium text-[var(--m3-on-surface-variant)]">
+            MPV Plugins:
+          </span>
+
+          {videoclipActive && (
+            <button
+              type="button"
+              onClick={() => sendKeypress("c")}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1 font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+            >
+              <Scissors className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
+              Videoclip Menu (c)
+            </button>
+          )}
+
+          {sponsorblockActive && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  triggerScriptBinding("sponsorblock/set_segment")
+                }
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1 font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              >
+                Mark Sponsor (g)
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  triggerScriptBinding("sponsorblock/submit_segment")
+                }
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1 font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              >
+                Submit (G)
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  triggerScriptBinding("sponsorblock/upvote_segment")
+                }
+                title="Upvote last SponsorBlock segment (h)"
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1 font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              >
+                <ThumbsUp className="h-3 w-3" />
+                Upvote (h)
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  triggerScriptBinding("sponsorblock/downvote_segment")
+                }
+                title="Downvote last SponsorBlock segment (H)"
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1 font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              >
+                <ThumbsDown className="h-3 w-3" />
+                Downvote (H)
+              </button>
+            </>
+          )}
+
+          <span className="ml-auto text-[11px] text-[var(--m3-on-surface-variant)]">
+            {mpvPlugins?.config.forwardUnboundKeys
+              ? "Script hotkeys active"
+              : "Script hotkeys off (Settings → MPV Plugins)"}
+          </span>
+        </div>
+      )}
 
       {/* Collapsible Subtitle & Mining Settings Strip */}
       {showSubSettings && (
@@ -1389,7 +1998,75 @@ export function VideoPlayer({
               )}
               Attach .srt / .vtt / .ass
             </button>
+
+            <button
+              type="button"
+              onClick={() => setShowJimakuSearch(true)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1 font-medium hover:bg-[var(--m3-surface-high)] cursor-pointer"
+            >
+              <Search className="h-3.5 w-3.5" />
+              Search Jimaku
+            </button>
           </div>
+
+          {/* Media Server Subtitle Track Switcher */}
+          {isMediaServerUnit && mediaServerCtx && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)]/60 pt-2">
+              <span className="inline-flex items-center gap-1 font-medium text-[var(--m3-on-surface-variant)]">
+                <Server className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
+                {mediaServerCtx.serverKind === "plex" ? "Plex" : "Jellyfin"} Subtitles:
+              </span>
+              {mediaServerCtx.subtitleTracks.length === 0 ? (
+                <span className="text-[var(--m3-on-surface-variant)]">
+                  No server subtitle tracks reported
+                </span>
+              ) : (
+                mediaServerCtx.subtitleTracks.map((track) => {
+                  const isActive = selectedServerTrackId === track.trackId;
+                  const isFetching = fetchingServerTrackId === track.trackId;
+                  const label = [
+                    track.title || track.language || `Track ${track.streamIndex}`,
+                    track.codec ? track.codec.toUpperCase() : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  return (
+                    <button
+                      key={track.trackId}
+                      type="button"
+                      disabled={!track.downloadable || isFetching}
+                      onClick={() =>
+                        void handleFetchServerSubtitleTrack(track.trackId)
+                      }
+                      title={
+                        track.downloadable
+                          ? `Fetch "${label}" from server`
+                          : "Bitmap or embedded-only track cannot be downloaded as text"
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${
+                        isActive
+                          ? "bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
+                          : "border border-[var(--border-subtle)] bg-[var(--m3-surface)] text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)]"
+                      }`}
+                    >
+                      {isFetching && <Loader2 className="h-3 w-3 animate-spin" />}
+                      <span>{label}</span>
+                      {!track.isText && (
+                        <span className="text-[10px] text-[var(--m3-on-surface-variant)]">
+                          bitmap
+                        </span>
+                      )}
+                    </button>
+                  );
+                })
+              )}
+              {mediaServerCtx.subtitleNotice && (
+                <span className="text-[11px] text-amber-300">
+                  {mediaServerCtx.subtitleNotice}
+                </span>
+              )}
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border-subtle)]/60 pt-2">
             <label className="flex items-center gap-1.5">
@@ -1622,6 +2299,8 @@ export function VideoPlayer({
         </div>
       )}
 
+      </div>
+
       {/* Main Split: Video Stage + Transcript Sidebar */}
       <div
         data-native-video-cutout="true"
@@ -1631,19 +2310,28 @@ export function VideoPlayer({
         <div
           data-native-video-cutout="true"
           className={
-            backend === "libmpv"
-              ? "flex min-h-0 min-w-0 flex-1 flex-col justify-between gap-0 p-0"
-              : "flex min-h-0 min-w-0 flex-1 flex-col justify-between gap-3 p-4"
+            backend === "libmpv" || isFullscreen
+              ? "relative flex min-h-0 min-w-0 flex-1 flex-col justify-between gap-0 p-0"
+              : "relative flex min-h-0 min-w-0 flex-1 flex-col justify-between gap-3 p-4"
           }
         >
           <div
             ref={stageRef}
             data-native-video-cutout="true"
             onClick={backend === "libmpv" ? togglePlayPause : undefined}
+            onDoubleClick={() => void toggleFullscreen()}
             className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden ${
               backend === "libmpv"
-                ? "rounded-none border-0 bg-transparent cursor-pointer"
-                : "rounded-2xl border border-[var(--border-subtle)] bg-black"
+                ? "rounded-none border-0 bg-transparent"
+                : isFullscreen
+                  ? "rounded-none border-0 bg-black"
+                  : "rounded-2xl border border-[var(--border-subtle)] bg-black"
+            } ${
+              isFullscreen && !oscVisible && !cursorActive
+                ? "cursor-none"
+                : backend === "libmpv"
+                  ? "cursor-pointer"
+                  : ""
             }`}
           >
             {loadingStream ? (
@@ -1677,7 +2365,15 @@ export function VideoPlayer({
 
             {/* Interactive Subtitle Overlay (React always owns subtitles) */}
             {displayedSubText && (
-              <div className="pointer-events-none absolute inset-x-4 bottom-4 flex justify-center">
+              <div
+                className={`pointer-events-none absolute inset-x-4 flex justify-center transition-[bottom] duration-200 ${
+                  isFullscreen
+                    ? oscVisible
+                      ? "bottom-28"
+                      : "bottom-6"
+                    : "bottom-4"
+                }`}
+              >
                 <div
                   ref={subOverlayRef}
                   onMouseMove={handleSubtitleMouseMove}
@@ -1685,6 +2381,9 @@ export function VideoPlayer({
                   onClick={(e) => {
                     e.stopPropagation();
                     handleSubtitleClick();
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
                   }}
                   style={{ fontSize: `${subFontSize}px` }}
                   className="pointer-events-auto max-w-4xl cursor-text select-text rounded-xl bg-black/78 px-4 py-2 text-center font-semibold leading-relaxed text-white shadow-xl backdrop-blur-sm"
@@ -1695,12 +2394,29 @@ export function VideoPlayer({
             )}
           </div>
 
-          {/* Opaque Bottom Dock: Lookup Card + Scrubber Controls */}
+          {/* Opaque Bottom Dock / Floating Fullscreen OSC: Lookup Card + Scrubber Controls */}
           <div
+            data-testid="video-player-osc"
+            data-osc-visible={oscVisible ? "true" : "false"}
+            onMouseEnter={() => {
+              if (isFullscreen && oscVisible) setHoveringOsc(true);
+            }}
+            onMouseLeave={() => {
+              if (isFullscreen) {
+                setHoveringOsc(false);
+                scheduleOscHide();
+              }
+            }}
             className={
-              backend === "libmpv"
-                ? "flex flex-col gap-3 border-t border-[var(--border-subtle)] bg-[var(--m3-surface)] p-3"
-                : "flex flex-col gap-3"
+              isFullscreen
+                ? `absolute inset-x-0 bottom-0 z-20 flex flex-col gap-3 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-4 pb-4 pt-8 transition-opacity duration-200 ${
+                    oscVisible
+                      ? "visible opacity-100 pointer-events-auto"
+                      : "invisible opacity-0 pointer-events-none"
+                  }`
+                : backend === "libmpv"
+                  ? "flex flex-col gap-3 border-t border-[var(--border-subtle)] bg-[var(--m3-surface)] p-3"
+                  : "flex flex-col gap-3"
             }
           >
             {/* Inline Hachidori Lookup Card (opaque surface) */}
@@ -1901,15 +2617,44 @@ export function VideoPlayer({
               <span className="w-12 text-right tabular-nums">
                 {formatTimestampSeconds(currentTime)}
               </span>
-              <input
-                type="range"
-                min={0}
-                max={Math.max(1, duration)}
-                step={0.1}
-                value={Math.min(currentTime, Math.max(1, duration))}
-                onChange={(e) => seekTo(Number(e.target.value))}
-                className="flex-1 cursor-pointer accent-[var(--m3-primary)]"
-              />
+              <div className="relative flex flex-1 items-center">
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(1, duration)}
+                  step={0.1}
+                  value={Math.min(currentTime, Math.max(1, duration))}
+                  onChange={(e) => seekTo(Number(e.target.value))}
+                  className="w-full cursor-pointer accent-[var(--m3-primary)]"
+                />
+                {duration > 0 && chapters.length > 0 && (
+                  <div className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-3">
+                    {chapters.map((ch, idx) => {
+                      const pct = Math.min(
+                        100,
+                        Math.max(0, (ch.time / duration) * 100),
+                      );
+                      const isSponsor = /\[sponsorblock\]/i.test(
+                        ch.title ?? "",
+                      );
+                      return (
+                        <button
+                          key={`${ch.time}-${idx}`}
+                          type="button"
+                          onClick={() => seekTo(ch.time)}
+                          title={`${ch.title || `Chapter ${idx + 1}`} (${formatTimestampSeconds(ch.time)})`}
+                          style={{ left: `${pct}%` }}
+                          className={`pointer-events-auto absolute top-0 h-3 w-1 -translate-x-1/2 rounded-full cursor-pointer ${
+                            isSponsor
+                              ? "bg-amber-400/90 hover:bg-amber-300"
+                              : "bg-[var(--m3-on-surface-variant)]/60 hover:bg-[var(--m3-primary)]"
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
               <span className="w-12 tabular-nums text-[var(--m3-on-surface-variant)]">
                 {formatTimestampSeconds(duration)}
               </span>
@@ -1984,22 +2729,42 @@ export function VideoPlayer({
                 </button>
               </div>
 
-              <label className="flex items-center gap-1.5 text-[var(--m3-on-surface-variant)]">
-                <span>Speed</span>
-                <select
-                  value={playbackRate}
-                  onChange={(e) => {
-                    const rate = Number(e.target.value) || 1;
-                    setSpeed(rate);
-                  }}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-1 text-xs text-[var(--m3-on-surface)]"
+              <div className="flex items-center gap-2">
+                <label className="flex items-center gap-1.5 text-[var(--m3-on-surface-variant)]">
+                  <span>Speed</span>
+                  <select
+                    value={playbackRate}
+                    onChange={(e) => {
+                      const rate = Number(e.target.value) || 1;
+                      setSpeed(rate);
+                    }}
+                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-1 text-xs text-[var(--m3-on-surface)]"
+                  >
+                    <option value={0.75}>0.75×</option>
+                    <option value={1}>1.0×</option>
+                    <option value={1.25}>1.25×</option>
+                    <option value={1.5}>1.5×</option>
+                  </select>
+                </label>
+
+                <button
+                  type="button"
+                  data-testid="video-fullscreen-btn"
+                  onClick={() => void toggleFullscreen()}
+                  aria-label={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
+                  title={isFullscreen ? "Exit fullscreen (f)" : "Fullscreen (f)"}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
                 >
-                  <option value={0.75}>0.75×</option>
-                  <option value={1}>1.0×</option>
-                  <option value={1.25}>1.25×</option>
-                  <option value={1.5}>1.5×</option>
-                </select>
-              </label>
+                  {isFullscreen ? (
+                    <Minimize className="h-3.5 w-3.5" />
+                  ) : (
+                    <Maximize className="h-3.5 w-3.5" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {isFullscreen ? "Exit" : "Fullscreen"}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -2058,6 +2823,23 @@ export function VideoPlayer({
           onClose={() => setShowSidebar(false)}
         />
       </div>
+
+      {showJimakuSearch && (
+        <JimakuSearchModal
+          services={services}
+          unitUid={unit.uid}
+          workTitle={workTitle}
+          unitLabel={unit.numberLabel || unit.title}
+          onAttached={(track) => {
+            userChoseSubRef.current = true;
+            setSubTrack(track);
+            setNativeSubtitleTrack(null);
+            setSelectedServerTrackId(null);
+            setSubError(null);
+          }}
+          onClose={() => setShowJimakuSearch(false)}
+        />
+      )}
     </div>
   );
 }

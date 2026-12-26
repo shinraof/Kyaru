@@ -9,11 +9,13 @@ pub mod goals;
 pub mod hachidori;
 pub mod hoshi_android;
 pub mod http_server;
+pub mod jimaku;
 pub mod epub;
 pub mod manga;
 pub mod mokuro_catalog;
 pub mod kechimochi_api;
 pub mod media_assets;
+pub mod media_server;
 pub mod media_stream_server;
 pub mod nlp;
 pub mod remote_fetch;
@@ -736,11 +738,18 @@ pub fn run() {
                 torrents_boot.resume_on_startup().await;
             });
 
-            let local_media_server = crate::media_stream_server::LocalMediaStreamServer::new(
+            let media_servers = crate::media_server::MediaServerController::new(
                 db.clone(),
+                covers.clone(),
                 media_assets.clone(),
-                torrents.clone(),
             );
+            let local_media_server =
+                crate::media_stream_server::LocalMediaStreamServer::with_media_servers(
+                    db.clone(),
+                    media_assets.clone(),
+                    torrents.clone(),
+                    media_servers.clone(),
+                );
             let webnovels = crate::webnovel::WebnovelController::new(
                 app_data_dir.clone(),
                 db.clone(),
@@ -767,6 +776,7 @@ pub fn run() {
             app.manage(db.clone());
             app.manage(covers);
             app.manage(media_assets);
+            app.manage(media_servers);
             app.manage(local_media_server);
             app.manage(epub_cache);
             app.manage(manga_cache);
@@ -783,6 +793,18 @@ pub fn run() {
                 torrents.clone(),
                 tauri::async_runtime::handle().inner().clone(),
             );
+            let nv_plugins_boot = native_video.clone();
+            let db_plugins_boot = db.clone();
+            let app_data_plugins_boot = app_data_dir.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(cfg) = crate::mpv::plugins::get_config(&db_plugins_boot).await {
+                    let plan = crate::mpv::plugins::build_runtime_plan_from_config(
+                        &app_data_plugins_boot,
+                        &cfg,
+                    );
+                    nv_plugins_boot.set_plugin_plan(plan);
+                }
+            });
             let nv_events = app.handle().clone();
             let mut nv_rx = native_video.subscribe();
             tauri::async_runtime::spawn(async move {
@@ -976,6 +998,38 @@ pub fn run() {
             commands::check_webnovel_updates_cmd,
             commands::update_webnovel_cmd,
             commands::cancel_webnovel_job_cmd,
+            commands::list_media_servers_cmd,
+            commands::save_media_server_cmd,
+            commands::delete_media_server_cmd,
+            commands::test_media_server_cmd,
+            commands::sign_in_jellyfin_server_cmd,
+            commands::list_jellyfin_users_cmd,
+            commands::start_plex_pin_auth_cmd,
+            commands::poll_plex_pin_auth_cmd,
+            commands::complete_plex_pin_server_cmd,
+            commands::list_media_server_libraries_cmd,
+            commands::list_media_server_series_cmd,
+            commands::get_media_server_series_detail_cmd,
+            commands::get_media_server_poster_url_cmd,
+            commands::import_media_server_series_cmd,
+            commands::refresh_media_server_work_cmd,
+            commands::prepare_media_server_playback_cmd,
+            commands::fetch_media_server_subtitle_cmd,
+            commands::report_media_server_progress_cmd,
+            commands::get_jimaku_config_cmd,
+            commands::save_jimaku_config_cmd,
+            commands::test_jimaku_connection_cmd,
+            commands::search_jimaku_entries_cmd,
+            commands::list_jimaku_entry_files_cmd,
+            commands::inspect_jimaku_archive_cmd,
+            commands::download_jimaku_subtitle_cmd,
+            commands::get_mpv_plugins_overview_cmd,
+            commands::update_mpv_plugins_config_cmd,
+            commands::install_mpv_plugin_cmd,
+            commands::set_mpv_plugin_enabled_cmd,
+            commands::uninstall_mpv_plugin_cmd,
+            commands::get_mpv_script_opt_cmd,
+            commands::save_mpv_script_opt_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Kyaru")

@@ -9,6 +9,7 @@ import {
 import type {
   AppServices,
   MediaPlaybackProgress,
+  NativeChapter,
   NativeMediaTrack,
   NativeSurfaceRect,
   NativeVideoCommand,
@@ -42,6 +43,7 @@ export interface VideoEngineApi {
   pausedForCache: boolean;
   audioTracks: NativeMediaTrack[];
   embeddedSubtitleTracks: NativeMediaTrack[];
+  chapters: NativeChapter[];
   selectedAudioTrackId: number | null;
   selectedSubtitleTrackId: number | null;
   liveSubText: string | null;
@@ -54,6 +56,8 @@ export interface VideoEngineApi {
   setSpeed: (speed: number) => void;
   setAudioTrack: (trackId: number) => void;
   setNativeSubtitleTrack: (trackId: number | null) => void;
+  sendKeypress: (key: string) => void;
+  triggerScriptBinding: (name: string) => void;
   captureFrame: () => Promise<string | null>;
   html5Handlers: {
     onLoadedMetadata: (v: HTMLVideoElement) => void;
@@ -120,6 +124,7 @@ export function useVideoEngine({
   const [pausedForCache, setPausedForCache] = useState(false);
   const [bufferingPercent, setBufferingPercent] = useState(0);
   const [tracks, setTracks] = useState<NativeMediaTrack[]>([]);
+  const [chapters, setChapters] = useState<NativeChapter[]>([]);
   const [selectedAudioTrackId, setSelectedAudioTrackId] = useState<number | null>(
     null,
   );
@@ -178,6 +183,7 @@ export function useVideoEngine({
     setDuration(unitInitialPlayback?.durationSeconds || fallbackDurationRef.current || 0);
     setPlaybackRate(unitInitialPlayback?.playbackRate ?? 1.0);
     setTracks([]);
+    setChapters([]);
     setLiveSubText(null);
     setLiveSubStart(null);
     setLiveSubEnd(null);
@@ -203,6 +209,9 @@ export function useVideoEngine({
         setPlaybackRate(st.speed);
       }
       setTracks(st.tracks);
+      if (Array.isArray(st.chapters)) {
+        setChapters(st.chapters);
+      }
       setSelectedAudioTrackId(st.audioTrackId);
       setSelectedSubtitleTrackId(st.subtitleTrackId);
       setLiveSubText(st.liveSubText);
@@ -367,12 +376,20 @@ export function useVideoEngine({
       ro = new ResizeObserver(syncRect);
       ro.observe(stageRef.current);
     }
+    let fullscreenTimer: number | null = null;
+    const onFullscreenChange = () => {
+      syncRect();
+      window.requestAnimationFrame(syncRect);
+      if (fullscreenTimer !== null) window.clearTimeout(fullscreenTimer);
+      fullscreenTimer = window.setTimeout(syncRect, 120);
+    };
     window.addEventListener("resize", syncRect);
-    document.addEventListener("fullscreenchange", syncRect);
+    document.addEventListener("fullscreenchange", onFullscreenChange);
     return () => {
       ro?.disconnect();
+      if (fullscreenTimer !== null) window.clearTimeout(fullscreenTimer);
       window.removeEventListener("resize", syncRect);
-      document.removeEventListener("fullscreenchange", syncRect);
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
     };
   }, [backend, services, stageRef]);
 
@@ -473,6 +490,26 @@ export function useVideoEngine({
     [backend, sendNative],
   );
 
+  const sendKeypress = useCallback(
+    (key: string) => {
+      if (backend === "libmpv") {
+        void services.nativeVideoCommand({ type: "keypress", key }).catch(() => {});
+      }
+    },
+    [backend, services],
+  );
+
+  const triggerScriptBinding = useCallback(
+    (name: string) => {
+      if (backend === "libmpv") {
+        void services
+          .nativeVideoCommand({ type: "scriptBinding", name })
+          .catch(() => {});
+      }
+    },
+    [backend, services],
+  );
+
   const captureFrame = useCallback(async (): Promise<string | null> => {
     if (backend === "libmpv") {
       try {
@@ -549,6 +586,7 @@ export function useVideoEngine({
     pausedForCache,
     audioTracks,
     embeddedSubtitleTracks,
+    chapters,
     selectedAudioTrackId,
     selectedSubtitleTrackId,
     liveSubText,
@@ -561,6 +599,8 @@ export function useVideoEngine({
     setSpeed,
     setAudioTrack,
     setNativeSubtitleTrack,
+    sendKeypress,
+    triggerScriptBinding,
     captureFrame,
     html5Handlers,
   };

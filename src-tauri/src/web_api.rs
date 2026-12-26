@@ -63,6 +63,7 @@ pub(crate) struct AppState {
     pub(crate) epub_cache: crate::epub::EpubCache,
     pub(crate) manga_cache: crate::manga::MangaCache,
     pub(crate) webnovels: crate::webnovel::WebnovelController,
+    pub(crate) media_servers: crate::media_server::MediaServerController,
     pub(crate) telemetry: TelemetryRuntime,
     pub(crate) sync: crate::sync::SyncController,
     pub(crate) hachidori_root: std::path::PathBuf,
@@ -272,6 +273,11 @@ pub fn build_router_with_services(
         covers.clone(),
         epub_cache.clone(),
     );
+    let media_servers = crate::media_server::MediaServerController::new(
+        db.clone(),
+        covers.clone(),
+        media_assets.clone(),
+    );
     let state = AppState {
         db,
         covers,
@@ -279,6 +285,7 @@ pub fn build_router_with_services(
         epub_cache,
         manga_cache: crate::manga::MangaCache::new(),
         webnovels,
+        media_servers,
         telemetry,
         sync,
         hachidori_root: hachidori_root.clone(),
@@ -467,6 +474,122 @@ pub fn build_router_with_services(
             .route("/api/v1/webnovel/update", post(update_webnovel_handler))
             .route("/api/v1/webnovel/cancel", post(cancel_webnovel_job_handler))
             .route("/api/v1/ws/webnovel", get(ws_webnovel_progress_handler))
+            .route(
+                "/api/v1/media-servers",
+                get(list_media_servers_handler).post(save_media_server_handler),
+            )
+            .route(
+                "/api/v1/media-servers/{server_uid}",
+                delete(delete_media_server_handler),
+            )
+            .route(
+                "/api/v1/media-servers/{server_uid}/test",
+                post(test_media_server_handler),
+            )
+            .route(
+                "/api/v1/media-servers/jellyfin/sign-in",
+                post(sign_in_jellyfin_server_handler),
+            )
+            .route(
+                "/api/v1/media-servers/jellyfin/users",
+                post(list_jellyfin_users_handler),
+            )
+            .route(
+                "/api/v1/media-servers/plex/pin",
+                post(start_plex_pin_auth_handler),
+            )
+            .route(
+                "/api/v1/media-servers/plex/pin/{pin_id}",
+                get(poll_plex_pin_auth_handler),
+            )
+            .route(
+                "/api/v1/media-servers/plex/complete",
+                post(complete_plex_pin_server_handler),
+            )
+            .route(
+                "/api/v1/media-servers/{server_uid}/libraries",
+                get(list_media_server_libraries_handler),
+            )
+            .route(
+                "/api/v1/media-servers/{server_uid}/libraries/{library_id}/series",
+                get(list_media_server_series_handler),
+            )
+            .route(
+                "/api/v1/media-servers/{server_uid}/series/{series_id}",
+                get(get_media_server_series_detail_handler),
+            )
+            .route(
+                "/api/v1/media-servers/{server_uid}/poster/{item_id}",
+                get(get_media_server_poster_handler),
+            )
+            .route(
+                "/api/v1/media-servers/import",
+                post(import_media_server_series_handler),
+            )
+            .route(
+                "/api/v1/media-servers/works/{work_uid}/refresh",
+                post(refresh_media_server_work_handler),
+            )
+            .route(
+                "/api/v1/media-servers/units/{unit_uid}/playback",
+                post(prepare_media_server_playback_handler),
+            )
+            .route(
+                "/api/v1/media-servers/units/{unit_uid}/subtitles/fetch",
+                post(fetch_media_server_subtitle_handler),
+            )
+            .route(
+                "/api/v1/media-servers/units/{unit_uid}/progress",
+                post(report_media_server_progress_handler),
+            )
+            .route(
+                "/api/v1/jimaku/config",
+                get(get_jimaku_config_handler).put(save_jimaku_config_handler),
+            )
+            .route(
+                "/api/v1/jimaku/test",
+                post(test_jimaku_connection_handler),
+            )
+            .route(
+                "/api/v1/jimaku/search",
+                post(search_jimaku_entries_handler),
+            )
+            .route(
+                "/api/v1/jimaku/entries/{entry_id}/files",
+                get(list_jimaku_entry_files_handler),
+            )
+            .route(
+                "/api/v1/jimaku/inspect-archive",
+                post(inspect_jimaku_archive_handler),
+            )
+            .route(
+                "/api/v1/jimaku/download",
+                post(download_jimaku_subtitle_handler),
+            )
+            .route(
+                "/api/v1/mpv/plugins",
+                get(get_mpv_plugins_overview_handler),
+            )
+            .route(
+                "/api/v1/mpv/plugins/config",
+                put(update_mpv_plugins_config_handler),
+            )
+            .route(
+                "/api/v1/mpv/plugins/install",
+                post(install_mpv_plugin_handler),
+            )
+            .route(
+                "/api/v1/mpv/plugins/{plugin_id}/enabled",
+                put(set_mpv_plugin_enabled_handler),
+            )
+            .route(
+                "/api/v1/mpv/plugins/{plugin_id}",
+                delete(uninstall_mpv_plugin_handler),
+            )
+            .route(
+                "/api/v1/mpv/script-opts/{name}",
+                get(get_mpv_script_opt_handler).put(save_mpv_script_opt_handler),
+            )
             .route(
                 "/api/v1/units/{uid}/epub/resource",
                 get(read_unit_epub_resource_query_handler),
@@ -2113,7 +2236,11 @@ async fn stream_or_head_unit_media_handler(
         .read(move |conn| crate::db::library::get_unit_by_uid(conn, &uid))
         .await?;
 
+    let uid_for_ms = unit.uid.clone();
     if let Some(raw_uri) = unit.media_asset_uri.as_deref() {
+        if crate::media_server::is_media_server_uri(raw_uri) {
+            return Ok(proxy_web_media_server_unit(&state, &uid_for_ms, method, &headers).await);
+        }
         if media_assets::is_remote_stream_uri(raw_uri) {
             return Ok(Response::builder()
                 .status(StatusCode::TEMPORARY_REDIRECT)
@@ -3743,6 +3870,447 @@ async fn ws_webnovel_progress_handler(
             }
         }
     })
+}
+
+async fn proxy_web_media_server_unit(
+    state: &AppState,
+    unit_uid: &str,
+    method: Method,
+    headers: &HeaderMap,
+) -> Response {
+    let target = match state
+        .media_servers
+        .resolve_upstream_stream_target(unit_uid)
+        .await
+    {
+        Ok(t) => t,
+        Err(err) => {
+            return (StatusCode::BAD_GATEWAY, err.to_string()).into_response();
+        }
+    };
+    let client = match crate::media_server::client::build_origin_locked_stream_client(&target.base_url) {
+        Ok(c) => c,
+        Err(err) => {
+            return (StatusCode::BAD_GATEWAY, err.to_string()).into_response();
+        }
+    };
+    let req_method = if method == Method::HEAD {
+        reqwest::Method::HEAD
+    } else {
+        reqwest::Method::GET
+    };
+    let mut req = client.request(req_method, &target.stream_url);
+    for (k, v) in &target.headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        req = req.header(header::RANGE, range);
+    }
+    let upstream = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("Failed to connect to media server stream: {err}"),
+            )
+                .into_response();
+        }
+    };
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from)
+        .unwrap_or_else(|| target.mime_type.clone());
+    let content_length = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let content_range = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(len) = content_length {
+        builder = builder.header(header::CONTENT_LENGTH, len);
+    }
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+    if method == Method::HEAD {
+        return builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    builder
+        .body(Body::from_stream(upstream.bytes_stream()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn list_media_servers_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::media_server::MediaServerSummary>>, ApiError> {
+    Ok(Json(state.media_servers.list_servers().await?))
+}
+
+async fn save_media_server_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::media_server::SaveMediaServerInput>,
+) -> Result<Json<crate::media_server::MediaServerSummary>, ApiError> {
+    Ok(Json(state.media_servers.save_server(input).await?))
+}
+
+async fn delete_media_server_handler(
+    State(state): State<AppState>,
+    Path(server_uid): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.media_servers.delete_server(&server_uid).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_media_server_handler(
+    State(state): State<AppState>,
+    Path(server_uid): Path<String>,
+) -> Result<Json<crate::media_server::MediaServerTestResult>, ApiError> {
+    Ok(Json(state.media_servers.test_server(&server_uid).await?))
+}
+
+async fn sign_in_jellyfin_server_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::media_server::JellyfinSignInInput>,
+) -> Result<Json<crate::media_server::MediaServerSummary>, ApiError> {
+    Ok(Json(state.media_servers.sign_in_jellyfin(input).await?))
+}
+
+async fn list_jellyfin_users_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::media_server::ListJellyfinUsersInput>,
+) -> Result<Json<Vec<crate::media_server::JellyfinUserOption>>, ApiError> {
+    Ok(Json(state.media_servers.list_jellyfin_users(input).await?))
+}
+
+async fn start_plex_pin_auth_handler(
+    State(state): State<AppState>,
+) -> Result<Json<crate::media_server::PlexPinStartResult>, ApiError> {
+    Ok(Json(state.media_servers.start_plex_pin().await?))
+}
+
+async fn poll_plex_pin_auth_handler(
+    State(state): State<AppState>,
+    Path(pin_id): Path<u64>,
+) -> Result<Json<crate::media_server::PlexPinPollResult>, ApiError> {
+    Ok(Json(state.media_servers.poll_plex_pin(pin_id).await?))
+}
+
+async fn complete_plex_pin_server_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::media_server::CompletePlexPinServerInput>,
+) -> Result<Json<crate::media_server::MediaServerSummary>, ApiError> {
+    Ok(Json(
+        state.media_servers.complete_plex_pin_server(input).await?,
+    ))
+}
+
+async fn list_media_server_libraries_handler(
+    State(state): State<AppState>,
+    Path(server_uid): Path<String>,
+) -> Result<Json<Vec<crate::media_server::MediaServerLibrary>>, ApiError> {
+    Ok(Json(state.media_servers.list_libraries(&server_uid).await?))
+}
+
+#[derive(Deserialize)]
+struct SeriesSearchQuery {
+    #[serde(default)]
+    q: Option<String>,
+}
+
+async fn list_media_server_series_handler(
+    State(state): State<AppState>,
+    Path((server_uid, library_id)): Path<(String, String)>,
+    Query(query): Query<SeriesSearchQuery>,
+) -> Result<Json<Vec<crate::media_server::MediaServerSeries>>, ApiError> {
+    Ok(Json(
+        state
+            .media_servers
+            .list_series(&server_uid, &library_id, query.q.as_deref())
+            .await?,
+    ))
+}
+
+async fn get_media_server_series_detail_handler(
+    State(state): State<AppState>,
+    Path((server_uid, series_id)): Path<(String, String)>,
+) -> Result<Json<crate::media_server::MediaServerSeriesDetail>, ApiError> {
+    Ok(Json(
+        state
+            .media_servers
+            .get_series_detail(&server_uid, &series_id)
+            .await?,
+    ))
+}
+
+async fn get_media_server_poster_handler(
+    State(state): State<AppState>,
+    Path((server_uid, item_id)): Path<(String, String)>,
+) -> Response {
+    match state
+        .media_servers
+        .fetch_poster_bytes(&server_uid, &item_id)
+        .await
+    {
+        Ok((bytes, mime)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::CACHE_CONTROL, "private, max-age=3600")
+            .header("X-Content-Type-Options", "nosniff")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn import_media_server_series_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::media_server::ImportMediaServerSeriesInput>,
+) -> Result<Json<crate::media_server::ImportMediaServerSeriesResult>, ApiError> {
+    Ok(Json(state.media_servers.import_series(input).await?))
+}
+
+async fn refresh_media_server_work_handler(
+    State(state): State<AppState>,
+    Path(work_uid): Path<String>,
+) -> Result<Json<crate::media_server::RefreshMediaServerWorkResult>, ApiError> {
+    Ok(Json(
+        state.media_servers.refresh_work_episodes(&work_uid).await?,
+    ))
+}
+
+async fn prepare_media_server_playback_handler(
+    State(state): State<AppState>,
+    Path(unit_uid): Path<String>,
+) -> Result<Json<crate::media_server::MediaServerPlaybackContext>, ApiError> {
+    Ok(Json(
+        state.media_servers.prepare_episode_playback(&unit_uid).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FetchMediaServerSubtitlePayload {
+    track_id: String,
+}
+
+async fn fetch_media_server_subtitle_handler(
+    State(state): State<AppState>,
+    Path(unit_uid): Path<String>,
+    Json(payload): Json<FetchMediaServerSubtitlePayload>,
+) -> Result<Json<crate::video::VideoSubtitleTrack>, ApiError> {
+    Ok(Json(
+        state
+            .media_servers
+            .fetch_and_attach_subtitle_track(crate::media_server::FetchMediaServerSubtitleInput {
+                unit_uid,
+                track_id: payload.track_id,
+            })
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportMediaServerProgressPayload {
+    state: String,
+    position_seconds: f64,
+    duration_seconds: f64,
+}
+
+async fn report_media_server_progress_handler(
+    State(state): State<AppState>,
+    Path(unit_uid): Path<String>,
+    Json(payload): Json<ReportMediaServerProgressPayload>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .media_servers
+        .report_playback_progress(crate::media_server::ReportMediaServerProgressInput {
+            unit_uid,
+            state: payload.state,
+            position_seconds: payload.position_seconds,
+            duration_seconds: payload.duration_seconds,
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_jimaku_config_handler(
+    State(state): State<AppState>,
+) -> Result<Json<crate::jimaku::JimakuConfigSummary>, ApiError> {
+    Ok(Json(crate::jimaku::get_config(&state.db).await?))
+}
+
+async fn save_jimaku_config_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::jimaku::SaveJimakuConfigInput>,
+) -> Result<Json<crate::jimaku::JimakuConfigSummary>, ApiError> {
+    Ok(Json(crate::jimaku::save_config(&state.db, input).await?))
+}
+
+async fn test_jimaku_connection_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::jimaku::TestJimakuConnectionInput>,
+) -> Result<Json<crate::jimaku::JimakuTestResult>, ApiError> {
+    Ok(Json(
+        crate::jimaku::test_connection(&state.db, input.api_key).await?,
+    ))
+}
+
+async fn search_jimaku_entries_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::jimaku::JimakuSearchInput>,
+) -> Result<Json<Vec<crate::jimaku::JimakuEntry>>, ApiError> {
+    Ok(Json(crate::jimaku::search_entries(&state.db, input).await?))
+}
+
+#[derive(Deserialize)]
+struct JimakuFilesQuery {
+    #[serde(default)]
+    episode: Option<u32>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn list_jimaku_entry_files_handler(
+    State(state): State<AppState>,
+    Path(entry_id): Path<u64>,
+    Query(query): Query<JimakuFilesQuery>,
+) -> Result<Json<Vec<crate::jimaku::JimakuFile>>, ApiError> {
+    Ok(Json(
+        crate::jimaku::list_entry_files(
+            &state.db,
+            entry_id,
+            query.episode,
+            query.name.as_deref(),
+        )
+        .await?,
+    ))
+}
+
+async fn inspect_jimaku_archive_handler(
+    Json(input): Json<crate::jimaku::JimakuInspectArchiveInput>,
+) -> Result<Json<crate::jimaku::JimakuArchivePreview>, ApiError> {
+    Ok(Json(crate::jimaku::inspect_archive_file(input).await?))
+}
+
+async fn download_jimaku_subtitle_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::jimaku::JimakuDownloadSubtitleInput>,
+) -> Result<Json<crate::video::VideoSubtitleTrack>, ApiError> {
+    Ok(Json(
+        crate::jimaku::download_and_attach_subtitle(&state.db, &state.media_assets, input).await?,
+    ))
+}
+
+async fn get_mpv_plugins_overview_handler(
+    State(state): State<AppState>,
+) -> Result<Json<crate::mpv::plugins::MpvPluginsOverview>, ApiError> {
+    Ok(Json(
+        crate::mpv::plugins::get_overview(&state.db, state.sync.app_data_dir()).await?,
+    ))
+}
+
+async fn update_mpv_plugins_config_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::mpv::plugins::UpdateMpvPluginsConfigInput>,
+) -> Result<Json<crate::mpv::plugins::MpvPluginsOverview>, ApiError> {
+    let _ = crate::mpv::plugins::update_config(&state.db, input).await?;
+    Ok(Json(
+        crate::mpv::plugins::get_overview(&state.db, state.sync.app_data_dir()).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallMpvPluginBody {
+    plugin_id: String,
+}
+
+async fn install_mpv_plugin_handler(
+    State(state): State<AppState>,
+    Json(body): Json<InstallMpvPluginBody>,
+) -> Result<Json<crate::mpv::plugins::MpvPluginsOverview>, ApiError> {
+    Ok(Json(
+        crate::mpv::plugins::install_curated_plugin(
+            &state.db,
+            state.sync.app_data_dir(),
+            &body.plugin_id,
+        )
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetMpvPluginEnabledBody {
+    enabled: bool,
+}
+
+async fn set_mpv_plugin_enabled_handler(
+    State(state): State<AppState>,
+    Path(plugin_id): Path<String>,
+    Json(body): Json<SetMpvPluginEnabledBody>,
+) -> Result<Json<crate::mpv::plugins::MpvPluginsOverview>, ApiError> {
+    let _ =
+        crate::mpv::plugins::set_plugin_enabled(&state.db, &plugin_id, body.enabled).await?;
+    Ok(Json(
+        crate::mpv::plugins::get_overview(&state.db, state.sync.app_data_dir()).await?,
+    ))
+}
+
+async fn uninstall_mpv_plugin_handler(
+    State(state): State<AppState>,
+    Path(plugin_id): Path<String>,
+) -> Result<Json<crate::mpv::plugins::MpvPluginsOverview>, ApiError> {
+    Ok(Json(
+        crate::mpv::plugins::uninstall_plugin(&state.db, state.sync.app_data_dir(), &plugin_id)
+            .await?,
+    ))
+}
+
+async fn get_mpv_script_opt_handler(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<crate::mpv::plugins::MpvScriptOptFile>, ApiError> {
+    Ok(Json(crate::mpv::plugins::read_script_opt(
+        state.sync.app_data_dir(),
+        &name,
+    )?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveMpvScriptOptBody {
+    content: String,
+}
+
+async fn save_mpv_script_opt_handler(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<SaveMpvScriptOptBody>,
+) -> Result<Json<crate::mpv::plugins::MpvScriptOptFile>, ApiError> {
+    Ok(Json(crate::mpv::plugins::save_script_opt(
+        state.sync.app_data_dir(),
+        crate::mpv::plugins::SaveMpvScriptOptInput {
+            name,
+            content: body.content,
+        },
+    )?))
 }
 
 #[cfg(test)]

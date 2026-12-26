@@ -17,7 +17,10 @@ import { StatsView, type StatsTabId } from "./dashboard/StatsView";
 import { initServices } from "./services";
 import type { AppServices, LiveStatsSnapshot } from "./services/types";
 import { ReaderShell } from "./reader/ReaderShell";
-import { TelemetrySettingsModal } from "./settings/TelemetrySettingsModal";
+import {
+  TelemetrySettingsModal,
+  type SettingsTab,
+} from "./settings/TelemetrySettingsModal";
 import { ThemeProvider, useTheme } from "./theme/ThemeContext";
 import { WatchView } from "./watch/WatchView";
 
@@ -51,6 +54,8 @@ function AppShell({ services }: { services: AppServices }) {
   const [activeTab, setActiveTab] = useState<AppTab>("collection");
   const [statsSubTab, setStatsSubTab] = useState<StatsTabId>("overview");
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] =
+    useState<SettingsTab>("appearance");
   const [showLogoStudio, setShowLogoStudio] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [externalOpenWorkUid, setExternalOpenWorkUid] = useState<string | null>(null);
@@ -240,7 +245,10 @@ function AppShell({ services }: { services: AppServices }) {
           </button>
           <button
             type="button"
-            onClick={() => setShowSettings(true)}
+            onClick={() => {
+              setSettingsInitialTab("appearance");
+              setShowSettings(true);
+            }}
             title="Telemetry & Theme Settings"
             className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--m3-surface-low)] text-[var(--m3-on-surface-variant)] transition hover:bg-[var(--m3-surface-high)] hover:text-[var(--m3-on-surface)] cursor-pointer"
           >
@@ -272,6 +280,10 @@ function AppShell({ services }: { services: AppServices }) {
                 setActiveReaderTarget({ workUid, unitUid, returnTab: "watch" })
               }
               onShelfMutated={() => setRefreshNonce((n) => n + 1)}
+              onOpenMediaServerSettings={() => {
+                setSettingsInitialTab("mediaServers");
+                setShowSettings(true);
+              }}
             />
           )}
           {activeTab === "dashboard" && (
@@ -333,7 +345,10 @@ function AppShell({ services }: { services: AppServices }) {
             </button>
             <button
               type="button"
-              onClick={() => setShowSettings(true)}
+              onClick={() => {
+                setSettingsInitialTab("appearance");
+                setShowSettings(true);
+              }}
               title="Settings"
               className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
             >
@@ -346,6 +361,7 @@ function AppShell({ services }: { services: AppServices }) {
       {showSettings && (
         <TelemetrySettingsModal
           services={services}
+          initialTab={settingsInitialTab}
           onClose={() => setShowSettings(false)}
           onSaved={() => setRefreshNonce((n) => n + 1)}
         />
