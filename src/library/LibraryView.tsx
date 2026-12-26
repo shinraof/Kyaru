@@ -54,6 +54,7 @@ import {
   type LibraryFilterState,
 } from "./filterEngine";
 import { LibraryContextMenu, type ContextMenuItem } from "./LibraryContextMenu";
+import { getCategoryDefaultMismatch } from "./mediaCategoryDefaults";
 import { MergeWorkModal } from "./MergeWorkModal";
 import {
   applyLibrarySort,
@@ -589,9 +590,25 @@ export function LibraryView({
     }));
   };
 
+  const [aligningCategories, setAligningCategories] = useState(false);
+
+  const mismatchedActiveWorks = useMemo(
+    () =>
+      works.filter(
+        (w) =>
+          w.status === "Active" &&
+          getCategoryDefaultMismatch(w.category, w.subcategory) !== null,
+      ),
+    [works],
+  );
+
   const handleQuickUpdateStatus = async (
     workUid: string,
-    patch: { trackingStatus?: TrackingStatus; status?: WorkSummary["status"] },
+    patch: {
+      category?: MediaCategory;
+      trackingStatus?: TrackingStatus;
+      status?: WorkSummary["status"];
+    },
   ) => {
     setError(null);
     try {
@@ -601,7 +618,7 @@ export function LibraryView({
         uid: detail.work.uid,
         title: detail.work.title,
         variant: detail.work.variant,
-        category: detail.work.category,
+        category: patch.category ?? detail.work.category,
         subcategory: detail.work.subcategory,
         status: patch.status ?? detail.work.status,
         trackingStatus: patch.trackingStatus ?? detail.work.trackingStatus,
@@ -620,6 +637,47 @@ export function LibraryView({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleAlignMismatchedCategories = async () => {
+    if (aligningCategories || mismatchedActiveWorks.length === 0) return;
+    setError(null);
+    setAligningCategories(true);
+    try {
+      for (const work of mismatchedActiveWorks) {
+        const targetCategory = getCategoryDefaultMismatch(
+          work.category,
+          work.subcategory,
+        );
+        if (!targetCategory) continue;
+        const detail = await services.getWorkDetail(work.uid);
+        const updated = await services.updateWork({
+          uid: detail.work.uid,
+          title: detail.work.title,
+          variant: detail.work.variant,
+          category: targetCategory,
+          subcategory: detail.work.subcategory,
+          status: detail.work.status,
+          trackingStatus: detail.work.trackingStatus,
+          language: detail.work.language,
+          description: detail.work.description,
+          coverBlobSha256: detail.work.coverBlobSha256,
+          characterCountTarget: detail.work.characterCountTarget,
+          unitCountTarget: detail.work.unitCountTarget,
+          extraData: detail.work.extraData,
+          tagUids: detail.tags.map((t) => t.uid),
+          expectedUpdatedAt: detail.work.updatedAt,
+        });
+        syncSummaryFromDetail(updated);
+        if (selectedWorkUid === updated.work.uid) {
+          setLatestEditedDetail(updated);
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAligningCategories(false);
     }
   };
 
@@ -695,6 +753,19 @@ export function LibraryView({
         icon: <CheckCircle2 className="h-3.5 w-3.5" />,
         onSelect: () =>
           void handleQuickUpdateStatus(work.uid, { trackingStatus: "Complete" }),
+      });
+    }
+    const suggestedCategory = getCategoryDefaultMismatch(
+      work.category,
+      work.subcategory,
+    );
+    if (suggestedCategory) {
+      items.push({
+        id: "align-category",
+        label: `Move to ${suggestedCategory}`,
+        icon: <Layers className="h-3.5 w-3.5" />,
+        onSelect: () =>
+          void handleQuickUpdateStatus(work.uid, { category: suggestedCategory }),
       });
     }
     items.push({
@@ -985,6 +1056,26 @@ export function LibraryView({
                     <Plus className="h-3.5 w-3.5" />
                   </button>
                 </div>
+              )}
+
+              {mismatchedActiveWorks.length > 0 && (
+                <button
+                  type="button"
+                  disabled={aligningCategories}
+                  onClick={() => void handleAlignMismatchedCategories()}
+                  title={
+                    mismatchedActiveWorks.length === 1
+                      ? "Align 1 active work to its default category based on media type"
+                      : `Align ${mismatchedActiveWorks.length} active works to their default categories based on media type`
+                  }
+                  className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] disabled:opacity-50 cursor-pointer"
+                >
+                  <span>
+                    {aligningCategories
+                      ? "Aligning..."
+                      : `Align categories (${mismatchedActiveWorks.length})`}
+                  </span>
+                </button>
               )}
 
               <button

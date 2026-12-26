@@ -34,39 +34,113 @@ impl MediaCategory {
         matches!(self, Self::Watching | Self::Listening)
     }
 
-    pub fn infer_from_subcategory(subcategory: &str) -> Self {
+    pub fn infer_default_from_subcategory(subcategory: &str) -> Option<Self> {
         let lower = subcategory.trim().to_ascii_lowercase();
-        if lower.contains("podcast")
-            || lower.contains("audiobook")
-            || lower.contains("drama cd")
-            || lower.contains("audio")
-            || lower.contains("radio")
-        {
-            Self::Listening
-        } else if lower.contains("anime")
-            || lower.contains("movie")
-            || lower.contains("film")
-            || lower.contains("drama")
-            || lower.contains("youtube")
-            || lower.contains("video")
-            || lower.contains("tv")
-            || lower.contains("ova")
-            || lower.contains("ona")
-            || lower.contains("live action")
-        {
-            Self::Watching
-        } else if lower.contains("visual novel")
-            || lower.contains("vn")
-            || lower.contains("jrpg")
-            || lower.contains("rpg")
-            || lower.contains("videogame")
-            || lower.contains("game")
-        {
-            Self::Playing
-        } else {
-            Self::Reading
+        if lower.is_empty() || lower == "unknown" {
+            return None;
         }
+
+        if contains_any_substring(
+            &lower,
+            &[
+                "podcast",
+                "audiobook",
+                "drama cd",
+                "audio",
+                "radio",
+                "asmr",
+                "music",
+                "song",
+            ],
+        ) {
+            return Some(Self::Listening);
+        }
+
+        if contains_any_substring(
+            &lower,
+            &[
+                "visual novel",
+                "video game",
+                "videogame",
+                "jrpg",
+                "rpg",
+                "eroge",
+                "galge",
+                "otome",
+                "nakige",
+                "game",
+            ],
+        ) || contains_any_ascii_word(&lower, &["vn", "adv"])
+        {
+            return Some(Self::Playing);
+        }
+
+        if contains_any_substring(
+            &lower,
+            &[
+                "anime",
+                "movie",
+                "film",
+                "drama",
+                "youtube",
+                "livestream",
+                "stream",
+                "tv",
+                "documentary",
+                "live action",
+                "live-action",
+                "video",
+            ],
+        ) || contains_any_ascii_word(&lower, &["ova", "ona", "show"])
+        {
+            return Some(Self::Watching);
+        }
+
+        if contains_any_substring(
+            &lower,
+            &[
+                "book",
+                "light novel",
+                "web novel",
+                "webnovel",
+                "novel",
+                "manga",
+                "comic",
+                "manhwa",
+                "manhua",
+                "webtoon",
+                "doujin",
+                "article",
+                "essay",
+                "news",
+                "non-fiction",
+                "nonfiction",
+                "magazine",
+                "textbook",
+                "reader",
+                "graded reader",
+            ],
+        ) || contains_any_ascii_word(&lower, &["ln", "wn"])
+        {
+            return Some(Self::Reading);
+        }
+
+        None
     }
+
+    pub fn infer_from_subcategory(subcategory: &str) -> Self {
+        Self::infer_default_from_subcategory(subcategory).unwrap_or(Self::Reading)
+    }
+}
+
+fn contains_any_substring(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn contains_any_ascii_word(haystack: &str, words: &[&str]) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| !tok.is_empty() && words.contains(&tok))
 }
 
 pub fn is_manga_subcategory(subcategory: &str) -> bool {
@@ -554,6 +628,147 @@ impl LibraryUiPreferences {
             include_archived: self.include_archived,
             group_by_category: self.group_by_category,
             sort_config: self.sort_config.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MediaCategory;
+
+    #[test]
+    fn infer_default_from_subcategory_respects_priority_and_word_boundaries() {
+        // Listening checked first (beats Reading "book" and Watching "drama")
+        for label in [
+            "Podcast",
+            "Audiobook",
+            "Audio Book",
+            "Drama CD",
+            "Audio Drama",
+            "Radio",
+            "ASMR",
+            "Music",
+            "Anime Song",
+        ] {
+            assert_eq!(
+                MediaCategory::infer_default_from_subcategory(label),
+                Some(MediaCategory::Listening),
+                "expected Listening for {label:?}"
+            );
+        }
+
+        // Playing checked second (beats Watching "video" and Reading "novel")
+        for label in [
+            "Video Game",
+            "Videogame",
+            "Visual Novel",
+            "JRPG",
+            "RPG",
+            "Eroge",
+            "Galge",
+            "Otome",
+            "Nakige",
+            "Game",
+            "VN",
+            "JP-VN",
+            "ADV",
+            "VN/ADV",
+        ] {
+            assert_eq!(
+                MediaCategory::infer_default_from_subcategory(label),
+                Some(MediaCategory::Playing),
+                "expected Playing for {label:?}"
+            );
+        }
+
+        // Watching checked third
+        for label in [
+            "Anime",
+            "Movie",
+            "Film",
+            "Drama",
+            "J-Drama",
+            "YouTube",
+            "Livestream",
+            "Stream",
+            "TV",
+            "Documentary",
+            "Live Action",
+            "Live-Action",
+            "Video",
+            "OVA",
+            "Anime (OVA)",
+            "ONA",
+            "TV Show",
+            "Show",
+        ] {
+            assert_eq!(
+                MediaCategory::infer_default_from_subcategory(label),
+                Some(MediaCategory::Watching),
+                "expected Watching for {label:?}"
+            );
+        }
+
+        // Reading checked fourth
+        for label in [
+            "Book",
+            "Light Novel",
+            "Web Novel",
+            "Webnovel",
+            "Novel",
+            "Manga",
+            "Comic",
+            "Manhwa",
+            "Manhua",
+            "Webtoon",
+            "Doujin",
+            "Article",
+            "Essay",
+            "News",
+            "Non-Fiction",
+            "Nonfiction",
+            "Magazine",
+            "Textbook",
+            "Reader",
+            "Graded Reader",
+            "LN",
+            "JP-LN",
+            "WN",
+        ] {
+            assert_eq!(
+                MediaCategory::infer_default_from_subcategory(label),
+                Some(MediaCategory::Reading),
+                "expected Reading for {label:?}"
+            );
+        }
+
+        // Word-boundary false positives & empty/unknown/custom labels return None
+        for label in [
+            "",
+            "   ",
+            "Unknown",
+            "unknown",
+            "Nova",
+            "Oval",
+            "Persona",
+            "Shower",
+            "Showcase",
+            "Adventure",
+            "Online",
+            "Crown",
+            "Event",
+            "Custom Format",
+        ] {
+            assert_eq!(
+                MediaCategory::infer_default_from_subcategory(label),
+                None,
+                "expected None for {label:?}"
+            );
+            assert_eq!(
+                MediaCategory::infer_from_subcategory(label),
+                MediaCategory::Reading,
+                "expected backwards-compatible Reading fallback for {label:?}"
+            );
         }
     }
 }

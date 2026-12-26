@@ -42,6 +42,7 @@ import { DiffMergeModal } from "../importers/DiffMergeModal";
 import { findRefreshableSource, type ProviderId } from "../importers";
 import type {
   AppServices,
+  MediaCategory,
   MergeWorksResult,
   SessionSummary,
   TrackingStatus,
@@ -54,6 +55,7 @@ import type {
 import { useTheme } from "../theme/ThemeContext";
 import { CoverImage } from "./CoverImage";
 import { CreateVariantModal } from "./CreateVariantModal";
+import { getCategoryDefaultMismatch } from "./mediaCategoryDefaults";
 import { MergeWorkModal } from "./MergeWorkModal";
 import { groupByTagNamespace } from "./tagGroups";
 import {
@@ -256,6 +258,7 @@ export function WorkDetailView({
 
   const persistWorkPatch = async (
     patch: Partial<{
+      category: MediaCategory;
       trackingStatus: TrackingStatus;
       status: WorkDetail["work"]["status"];
       coverBlobSha256: string | null;
@@ -269,7 +272,7 @@ export function WorkDetailView({
       uid: detail.work.uid,
       title: detail.work.title,
       variant: detail.work.variant,
-      category: detail.work.category,
+      category: patch.category ?? detail.work.category,
       subcategory: detail.work.subcategory,
       status: patch.status ?? detail.work.status,
       trackingStatus: patch.trackingStatus ?? detail.work.trackingStatus,
@@ -290,6 +293,17 @@ export function WorkDetailView({
     if (reloadTelemetry) {
       const tel = await services.getWorkTelemetry(updated.work.uid).catch(() => null);
       setTelemetry(tel);
+    }
+  };
+
+  const handleQuickCategoryChange = async (next: MediaCategory) => {
+    setQuickBusy(true);
+    try {
+      await persistWorkPatch({ category: next }, true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setQuickBusy(false);
     }
   };
 
@@ -544,6 +558,10 @@ export function WorkDetailView({
     trimmedSub && trimmedSub.toLowerCase() !== "unknown"
       ? trimmedSub
       : work.category;
+  const suggestedCategory = getCategoryDefaultMismatch(
+    work.category,
+    work.subcategory,
+  );
   const trimmedVariant = work.variant.trim();
   const distinctVariant =
     trimmedVariant &&
@@ -849,6 +867,17 @@ export function WorkDetailView({
                     <span className="rounded-full bg-[var(--m3-primary-container)] px-3 py-0.5 font-medium text-[var(--m3-on-primary-container)]">
                       {work.category}
                     </span>
+                  )}
+                  {suggestedCategory && (
+                    <button
+                      type="button"
+                      disabled={quickBusy}
+                      onClick={() => void handleQuickCategoryChange(suggestedCategory)}
+                      title={`Default category for ${mediaType} is ${suggestedCategory}`}
+                      className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--m3-primary)]/40 hover:text-[var(--m3-on-surface)] disabled:opacity-50 cursor-pointer"
+                    >
+                      <span>Move to {suggestedCategory}</span>
+                    </button>
                   )}
                   {work.trackingStatus !== "Complete" && (
                     <button

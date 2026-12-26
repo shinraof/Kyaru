@@ -524,7 +524,6 @@ pub(crate) fn apply_gsm_import_lines_conn(
             let cat = MediaCategory::from_db(&cat_str).unwrap_or(MediaCategory::Playing);
             resolved_works.insert(m.game_name.clone(), (wid, wuid, cat));
         } else {
-            let cat = m.category.unwrap_or(MediaCategory::Playing);
             let subcat = m
                 .subcategory
                 .as_deref()
@@ -532,6 +531,10 @@ pub(crate) fn apply_gsm_import_lines_conn(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Game")
                 .to_string();
+            let cat = m.category.unwrap_or_else(|| {
+                MediaCategory::infer_default_from_subcategory(&subcat)
+                    .unwrap_or(MediaCategory::Playing)
+            });
             let created = create_work(
                 conn,
                 device_id,
@@ -831,5 +834,78 @@ mod tests {
         let (res2, _) = apply_gsm_import_conn(&mut conn, "dev", &req).unwrap();
         assert_eq!(res2.sentences_imported, 0);
         assert_eq!(res2.duplicates_skipped, 2);
+    }
+
+    #[test]
+    fn gsm_import_infers_category_from_subcategory_when_omitted_and_respects_explicit_override() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        initialize_or_migrate(&mut conn).unwrap();
+
+        let lines = vec![
+            GsmRawLine {
+                external_id: "g1".into(),
+                game_name: "VideoGameTitle".into(),
+                line_text: "冒険が始まる。".into(),
+                timestamp_ms: 1733990400000,
+                note_ids: vec![],
+            },
+            GsmRawLine {
+                external_id: "g2".into(),
+                game_name: "AnimeTitle".into(),
+                line_text: "次のエピソードへ。".into(),
+                timestamp_ms: 1733990500000,
+                note_ids: vec![],
+            },
+            GsmRawLine {
+                external_id: "g3".into(),
+                game_name: "OverrideVN".into(),
+                line_text: "選択肢を選ぶ。".into(),
+                timestamp_ms: 1733990600000,
+                note_ids: vec![],
+            },
+        ];
+
+        let mappings = vec![
+            GsmWorkMappingInput {
+                game_name: "VideoGameTitle".into(),
+                target_work_uid: None,
+                create_title: None,
+                category: None,
+                subcategory: Some("Video Game".into()),
+                skip: false,
+            },
+            GsmWorkMappingInput {
+                game_name: "AnimeTitle".into(),
+                target_work_uid: None,
+                create_title: None,
+                category: None,
+                subcategory: Some("Anime".into()),
+                skip: false,
+            },
+            GsmWorkMappingInput {
+                game_name: "OverrideVN".into(),
+                target_work_uid: None,
+                create_title: None,
+                category: Some(MediaCategory::Reading),
+                subcategory: Some("Visual Novel".into()),
+                skip: false,
+            },
+        ];
+
+        let (res, _) = apply_gsm_import_lines_conn(&mut conn, "dev", &mappings, &lines).unwrap();
+        assert_eq!(res.works_created, 3);
+
+        let fetch_cat = |title: &str| -> String {
+            conn.query_row(
+                "SELECT category FROM works WHERE title = ?1",
+                params![title],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(fetch_cat("VideoGameTitle"), "Playing");
+        assert_eq!(fetch_cat("AnimeTitle"), "Watching");
+        assert_eq!(fetch_cat("OverrideVN"), "Reading");
     }
 }

@@ -1,11 +1,28 @@
 import { getExtraDataEntry } from "../library/extraData";
+import {
+  getCategoryDefaultMismatch,
+  inferDefaultCategoryFromSubcategory,
+} from "../library/mediaCategoryDefaults";
 import type {
   ApplyMetadataImportInput,
   CreateTagInput,
+  MediaCategory,
   ScaffoldUnitInput,
   WorkDetail,
 } from "../services/types";
 import type { FieldProvenance, ProposedMetadata, ProposedUnit } from "./types";
+
+function resolveProposedCategory(
+  proposed: ProposedMetadata,
+): MediaCategory | undefined {
+  if (proposed.subcategory) {
+    const inferred = inferDefaultCategoryFromSubcategory(proposed.subcategory);
+    if (inferred) {
+      return inferred;
+    }
+  }
+  return proposed.category;
+}
 
 export type ScalarFieldId =
   | "title"
@@ -85,17 +102,30 @@ export function computeMetadataDiff(
     });
   }
 
-  if (proposed.category && proposed.subcategory) {
+  const canonicalCategory = resolveProposedCategory(proposed);
+  if (canonicalCategory && proposed.subcategory) {
     const oldVal = work ? `${work.category} · ${work.subcategory}` : "";
-    const newVal = `${proposed.category} · ${proposed.subcategory}`;
+    const newVal = `${canonicalCategory} · ${proposed.subcategory}`;
     const changed = oldVal !== newVal;
+    const workIsUnknownSubcategory = Boolean(
+      work &&
+        (!work.subcategory.trim() ||
+          work.subcategory.trim().toLowerCase() === "unknown"),
+    );
+    const workHasMismatchedDefault = Boolean(
+      work &&
+        getCategoryDefaultMismatch(work.category, work.subcategory) ===
+          canonicalCategory,
+    );
     scalars.push({
       id: "category",
       label: "Category & Subcategory",
       oldDisplay: oldVal,
       newDisplay: newVal,
       changed,
-      defaultSelected: !work || (work.subcategory === "Unknown" && changed),
+      defaultSelected:
+        !work ||
+        (changed && (workIsUnknownSubcategory || workHasMismatchedDefault)),
       provenance: proposed.fieldSources.category ?? "direct",
     });
   }
@@ -277,12 +307,13 @@ export function buildApplyImportInput(
     }));
 
   const pick = (id: ScalarFieldId) => selection.selectedScalars.has(id);
+  const canonicalCategory = resolveProposedCategory(proposed);
 
   return {
     workUid: existing?.work.uid ?? null,
     expectedUpdatedAt: existing?.work.updatedAt,
     title: pick("title") ? proposed.title : existing ? undefined : proposed.title,
-    category: pick("category") ? proposed.category : undefined,
+    category: pick("category") ? canonicalCategory : undefined,
     subcategory: pick("category") ? proposed.subcategory : undefined,
     language: existing ? undefined : (proposed.language ?? "Japanese"),
     description: pick("description") ? proposed.description : undefined,

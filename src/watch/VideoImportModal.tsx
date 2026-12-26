@@ -109,6 +109,7 @@ export function VideoImportModal({
   const [showDrafts, setShowDrafts] = useState<Record<string, LocalShowDraft>>(
     {},
   );
+  const [showSearchQuery, setShowSearchQuery] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -193,9 +194,11 @@ export function VideoImportModal({
       }
       setScanResult(res);
       setShowDrafts(nextDrafts);
+      setShowSearchQuery("");
     } catch (err) {
       setScanResult(null);
       setShowDrafts({});
+      setShowSearchQuery("");
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setScanningFolder(false);
@@ -296,18 +299,34 @@ export function VideoImportModal({
     0,
   );
 
-  const allShowsSelected = Boolean(
-    scanResult &&
-      scanResult.shows.length > 0 &&
-      scanResult.shows.every((show) => showDrafts[show.key]?.selected),
+  const trimmedShowSearch = showSearchQuery.trim().toLowerCase();
+  const visibleShows = useMemo(() => {
+    if (!scanResult) return [];
+    if (!trimmedShowSearch) return scanResult.shows;
+    return scanResult.shows.filter((show) => {
+      const draft = showDrafts[show.key];
+      const title = (draft?.title ?? show.suggestedTitle).toLowerCase();
+      return (
+        title.includes(trimmedShowSearch) ||
+        show.suggestedTitle.toLowerCase().includes(trimmedShowSearch) ||
+        show.folderPath.toLowerCase().includes(trimmedShowSearch) ||
+        (show.matchedWorkTitle?.toLowerCase().includes(trimmedShowSearch) ??
+          false)
+      );
+    });
+  }, [scanResult, showDrafts, trimmedShowSearch]);
+
+  const allVisibleShowsSelected = Boolean(
+    visibleShows.length > 0 &&
+      visibleShows.every((show) => showDrafts[show.key]?.selected),
   );
 
   const handleToggleAllShows = () => {
-    if (!scanResult) return;
-    const selectAll = !allShowsSelected;
+    if (!scanResult || visibleShows.length === 0) return;
+    const selectAll = !allVisibleShowsSelected;
     setShowDrafts((prev) => {
       const next: Record<string, LocalShowDraft> = { ...prev };
-      for (const show of scanResult.shows) {
+      for (const show of visibleShows) {
         const draft = next[show.key];
         if (!draft) continue;
         next[show.key] = {
@@ -754,6 +773,24 @@ export function VideoImportModal({
                 </div>
               )}
 
+              {/* Truncation Notice */}
+              {!scanningFolder && scanResult?.truncated && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200"
+                >
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    Scan reached the safety entry limit
+                    {typeof scanResult.scannedEntries === "number"
+                      ? ` (${scanResult.scannedEntries.toLocaleString()} entries scanned)`
+                      : ""}
+                    . Some deeply nested folders may not appear — try scanning a
+                    more specific subfolder if anything is missing.
+                  </span>
+                </div>
+              )}
+
               {/* Empty scan result */}
               {!scanningFolder && scanResult && scanResult.shows.length === 0 && (
                 <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--m3-surface-low)]/60 px-5 py-8 text-center">
@@ -765,7 +802,7 @@ export function VideoImportModal({
                     Checked{" "}
                     <span className="font-mono">{scanResult.rootFolderPath}</span> and
                     all subfolders for supported video formats (.mkv, .mp4, .webm, .m4v,
-                    .mov, .avi, .ts).
+                    .mov, .avi, .ts, .m2ts, .flv, .wmv, etc.).
                   </p>
                 </div>
               )}
@@ -802,20 +839,70 @@ export function VideoImportModal({
                       )}
                     </div>
 
-                    {scanResult.shows.length > 1 && (
+                    {scanResult.shows.length > 1 && visibleShows.length > 0 && (
                       <button
                         type="button"
                         onClick={handleToggleAllShows}
                         className="text-[11px] font-semibold text-[var(--m3-primary)] hover:underline cursor-pointer"
                       >
-                        {allShowsSelected ? "Deselect all" : "Select all"}
+                        {trimmedShowSearch
+                          ? allVisibleShowsSelected
+                            ? "Deselect matching"
+                            : "Select matching"
+                          : allVisibleShowsSelected
+                            ? "Deselect all"
+                            : "Select all"}
                       </button>
                     )}
                   </div>
 
+                  {/* Quick Filter Input for Large Libraries */}
+                  {scanResult.shows.length > 10 && (
+                    <div className="flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3 py-1.5">
+                      <Search className="h-3.5 w-3.5 shrink-0 text-[var(--m3-on-surface-variant)]" />
+                      <input
+                        type="text"
+                        aria-label="Filter detected shows"
+                        value={showSearchQuery}
+                        onChange={(e) => setShowSearchQuery(e.target.value)}
+                        placeholder={`Filter ${scanResult.shows.length} detected shows by title or folder...`}
+                        className="flex-1 bg-transparent text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)]/70 focus:outline-none"
+                      />
+                      {trimmedShowSearch && (
+                        <>
+                          <span className="shrink-0 text-[10px] text-[var(--m3-on-surface-variant)]">
+                            {visibleShows.length}/{scanResult.shows.length}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="Clear show filter"
+                            onClick={() => setShowSearchQuery("")}
+                            className="rounded-full p-0.5 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+
                   {/* Detected Show Cards */}
                   <div className="space-y-3">
-                    {scanResult.shows.map((show) => {
+                    {visibleShows.length === 0 ? (
+                      <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--m3-surface-low)]/60 px-4 py-6 text-center text-[11px] text-[var(--m3-on-surface-variant)]">
+                        <div>
+                          No detected shows match &ldquo;{showSearchQuery.trim()}&rdquo;.
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowSearchQuery("")}
+                          className="mt-2 font-semibold text-[var(--m3-primary)] hover:underline cursor-pointer"
+                        >
+                          Clear filter
+                        </button>
+                      </div>
+                    ) : (
+                    visibleShows.map((show) => {
                       const draft = showDrafts[show.key];
                       if (!draft) return null;
                       const selectedEpCount = show.episodes.filter((ep) =>
@@ -1048,13 +1135,13 @@ export function VideoImportModal({
                           )}
                         </div>
                       );
-                    })}
+                    }))}
                   </div>
                 </div>
               )}
 
               {/* Step 3: Import Actions Footer */}
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="sticky bottom-0 -mx-6 -mb-6 mt-4 flex justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--m3-surface)]/95 px-6 py-3.5 backdrop-blur-sm">
                 <button
                   type="button"
                   onClick={onClose}

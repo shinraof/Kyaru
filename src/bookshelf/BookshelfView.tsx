@@ -9,9 +9,12 @@ import {
 import {
   ArrowLeft,
   BookOpen,
+  Check,
+  CheckSquare,
   CloudDownload,
   FolderSync,
   Images,
+  Layers,
   Link2,
   Loader2,
   Minus,
@@ -32,6 +35,10 @@ import type {
   SyncTransferProgress,
   WorkSummary,
 } from "../services/types";
+import {
+  BookshelfSeriesModal,
+  type BookshelfSeriesLinkedResult,
+} from "./BookshelfSeriesModal";
 
 const SHELF_PREFS_STORAGE_KEY = "kyaru:bookshelf:prefs:v1";
 const MIN_ZOOM = 75;
@@ -220,7 +227,11 @@ function formatUnitHeading(unit: BookshelfUnit): string {
             ? "Route"
             : "Part";
   const num = unit.numberLabel.trim();
-  return num ? `${prefix} ${num}` : unit.title.trim() || prefix;
+  if (!num) return unit.title.trim() || prefix;
+  if (/^(?:vol\.?|ch\.?|ep\.?|route|part)\s+/i.test(num)) {
+    return num;
+  }
+  return `${prefix} ${num}`;
 }
 
 function formatBookshelfSummary(work: BookshelfWork): string {
@@ -290,6 +301,19 @@ export function BookshelfView({
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSeriesUid, setSelectedSeriesUid] = useState<string | null>(null);
 
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedWorkUids, setSelectedWorkUids] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [openMenuWorkUid, setOpenMenuWorkUid] = useState<string | null>(null);
+  const [seriesModalWorkUids, setSeriesModalWorkUids] = useState<
+    string[] | null
+  >(null);
+  const [seriesNotice, setSeriesNotice] = useState<{
+    text: string;
+    targetWorkUid: string;
+  } | null>(null);
+
   const [importModalMode, setImportModalMode] = useState<"novel" | "manga" | null>(
     null,
   );
@@ -310,6 +334,24 @@ export function BookshelfView({
   const mountedRef = useRef(true);
   const activeDownloadUidsRef = useRef<Set<string>>(new Set());
   const activeUnsubsRef = useRef<Set<() => void>>(new Set());
+
+  useEffect(() => {
+    if (!openMenuWorkUid) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("[data-bookshelf-card-menu]")) return;
+      setOpenMenuWorkUid(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenMenuWorkUid(null);
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [openMenuWorkUid]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -556,6 +598,81 @@ export function BookshelfView({
   ]);
 
   const posterMinWidth = Math.round(182 * (prefs.gridZoom / 100));
+
+  const toggleSelectionMode = useCallback(() => {
+    setSelectionMode((prev) => {
+      const next = !prev;
+      if (!next) {
+        setSelectedWorkUids(new Set());
+      } else {
+        setOpenMenuWorkUid(null);
+        setSeriesNotice(null);
+      }
+      return next;
+    });
+  }, []);
+
+  const exitSelectionMode = useCallback(() => {
+    setSelectionMode(false);
+    setSelectedWorkUids(new Set());
+  }, []);
+
+  const toggleBookSelected = useCallback((workUid: string) => {
+    setSelectedWorkUids((prev) => {
+      const next = new Set(prev);
+      if (next.has(workUid)) {
+        next.delete(workUid);
+      } else {
+        next.add(workUid);
+      }
+      return next;
+    });
+  }, []);
+
+  const selectAllFiltered = useCallback(() => {
+    setSelectedWorkUids(new Set(filteredBooks.map((b) => b.uid)));
+  }, [filteredBooks]);
+
+  const clearSelection = useCallback(() => {
+    setSelectedWorkUids(new Set());
+  }, []);
+
+  const openSeriesModalFor = useCallback((workUids: string[]) => {
+    if (workUids.length === 0) return;
+    setOpenMenuWorkUid(null);
+    setError(null);
+    setSeriesModalWorkUids(workUids);
+  }, []);
+
+  const seriesModalBooks = useMemo(() => {
+    if (!seriesModalWorkUids || seriesModalWorkUids.length === 0) return [];
+    const uidSet = new Set(seriesModalWorkUids);
+    return books.filter((b) => uidSet.has(b.uid));
+  }, [books, seriesModalWorkUids]);
+
+  const selectedCount = useMemo(() => {
+    let count = 0;
+    for (const book of books) {
+      if (selectedWorkUids.has(book.uid)) count += 1;
+    }
+    return count;
+  }, [books, selectedWorkUids]);
+
+  const handleSeriesLinked = useCallback(
+    (result: BookshelfSeriesLinkedResult) => {
+      setSeriesModalWorkUids(null);
+      setSelectionMode(false);
+      setSelectedWorkUids(new Set());
+      const unitWord = result.linkedCount === 1 ? "book" : "books";
+      setSeriesNotice({
+        text: `Linked ${result.linkedCount} ${unitWord} into "${result.seriesTitle}"`,
+        targetWorkUid: result.targetWorkUid,
+      });
+      void loadBookshelf();
+      onShelfMutated?.();
+    },
+    [loadBookshelf, onShelfMutated],
+  );
 
   if (selectedSeries) {
     return (
@@ -964,6 +1081,22 @@ export function BookshelfView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {books.length > 0 && (
+              <button
+                type="button"
+                aria-pressed={selectionMode}
+                onClick={toggleSelectionMode}
+                className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-xs font-medium transition cursor-pointer ${
+                  selectionMode
+                    ? "bg-[var(--m3-primary-container)] font-semibold text-[var(--m3-on-primary-container)]"
+                    : "border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)]"
+                }`}
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+                <span>Select</span>
+              </button>
+            )}
+
             <div
               className="inline-flex h-9 items-center gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-1 text-xs"
               role="group"
@@ -1116,6 +1249,90 @@ export function BookshelfView({
         </div>
       </div>
 
+      {selectionMode && (
+        <div
+          role="region"
+          aria-label="Selection actions"
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-4 py-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="font-semibold tabular-nums text-[var(--m3-on-surface)]">
+              {selectedCount} selected
+            </span>
+            <button
+              type="button"
+              onClick={selectAllFiltered}
+              disabled={filteredBooks.length === 0}
+              className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1 font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] disabled:opacity-40 cursor-pointer"
+            >
+              Select All
+            </button>
+            {selectedCount > 0 && (
+              <button
+                type="button"
+                onClick={clearSelection}
+                className="rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1 font-medium text-[var(--m3-on-surface-variant)] transition hover:bg-[var(--m3-surface-high)] hover:text-[var(--m3-on-surface)] cursor-pointer"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={selectedCount < 1}
+              onClick={() =>
+                openSeriesModalFor(
+                  books
+                    .filter((b) => selectedWorkUids.has(b.uid))
+                    .map((b) => b.uid),
+                )
+              }
+              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-3.5 font-semibold text-[var(--m3-on-primary)] transition hover:opacity-90 disabled:opacity-40 cursor-pointer"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              <span>Link to Series</span>
+            </button>
+            <button
+              type="button"
+              onClick={exitSelectionMode}
+              className="h-8 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3.5 font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+
+      {seriesNotice && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-4 py-2.5 text-xs text-[var(--m3-on-surface)]"
+        >
+          <span className="font-medium">{seriesNotice.text}</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedSeriesUid(seriesNotice.targetWorkUid);
+                setSeriesNotice(null);
+              }}
+              className="rounded-full bg-[var(--m3-primary-container)] px-3 py-1 font-semibold text-[var(--m3-on-primary-container)] transition hover:opacity-90 cursor-pointer"
+            >
+              Open Series
+            </button>
+            <button
+              type="button"
+              onClick={() => setSeriesNotice(null)}
+              aria-label="Dismiss notice"
+              className="rounded-full p-1 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {error && (
         <div className="rounded-2xl bg-[var(--m3-error)]/15 px-4 py-2.5 text-xs text-[var(--m3-error)]">
           {error}
@@ -1176,6 +1393,8 @@ export function BookshelfView({
               const singleDownload = singleUnit
                 ? downloadsByUnit[singleUnit.uid] ?? null
                 : null;
+              const isSelected = selectionMode && selectedWorkUids.has(book.uid);
+              const isMenuOpen = !selectionMode && openMenuWorkUid === book.uid;
               const isSyncedUnbound =
                 book.units.length > 0 &&
                 book.units.every(
@@ -1238,6 +1457,10 @@ export function BookshelfView({
               const progressSummary = formatBookshelfSummary(book);
 
               const handleCardPrimaryAction = () => {
+                if (selectionMode) {
+                  toggleBookSelected(book.uid);
+                  return;
+                }
                 if (isSingle && singleUnit) {
                   if (singleUnit.isBound) {
                     onOpenReader(book.uid, singleUnit.uid);
@@ -1259,95 +1482,186 @@ export function BookshelfView({
                   key={book.uid}
                   className="group flex min-w-0 flex-col"
                 >
-                  <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[22px] bg-[var(--m3-surface)] shadow-md">
-                    <button
-                      type="button"
-                      disabled={Boolean(singleDownload)}
-                      onClick={handleCardPrimaryAction}
-                      className="block h-full w-full cursor-pointer text-left disabled:cursor-wait"
+                  <div className="relative aspect-[2/3] w-full">
+                    <div
+                      className={`relative h-full w-full overflow-hidden rounded-[22px] bg-[var(--m3-surface)] shadow-md transition ${
+                        isSelected
+                          ? "ring-2 ring-[var(--m3-primary)] ring-offset-2 ring-offset-[var(--m3-bg)]"
+                          : ""
+                      }`}
                     >
-                      <CoverImage
-                        services={services}
-                        sha256={book.coverBlobSha256}
-                        title={book.title}
-                        className="h-full w-full rounded-none transition-transform duration-300 group-hover:scale-[1.03]"
-                      />
-                      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
-                      {topBadge && (
-                        <span
-                          className={`absolute left-2.5 top-2.5 rounded-full px-2.5 py-0.5 text-xs font-semibold backdrop-blur-md ${
-                            book.isFinished
-                              ? "bg-emerald-500/85 text-white"
-                              : isSyncedUnbound && isSingle
-                                ? "bg-black/60 text-white/90"
-                                : "bg-black/65 text-white"
-                          }`}
-                        >
-                          {topBadge}
-                        </span>
-                      )}
-                      <div
-                        className={`pointer-events-none absolute inset-x-3 bottom-5 flex items-center justify-center transition-all duration-200 ${
-                          singleDownload
-                            ? "translate-y-0 opacity-100"
-                            : "translate-y-1.5 opacity-0 group-hover:translate-y-0 group-hover:opacity-100"
-                        }`}
-                      >
-                        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-3.5 py-1.5 text-xs font-semibold tabular-nums text-[var(--m3-on-primary)] shadow-lg">
-                          {singleDownload ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : singleCloudAvailable ? (
-                            <CloudDownload className="h-3.5 w-3.5" />
-                          ) : singleNeedsBind ? (
-                            <Link2 className="h-3.5 w-3.5" />
-                          ) : (
-                            <Play className="h-3.5 w-3.5" />
-                          )}
-                          <span>{hoverLabel}</span>
-                        </span>
-                      </div>
-                      <div className="absolute inset-x-0 bottom-0 h-1.5 bg-white/25">
-                        <div
-                          className="h-full bg-[var(--m3-primary)] transition-all"
-                          style={{ width: `${barPct}%` }}
-                        />
-                      </div>
-                    </button>
-
-                    {isSingle && singleUnit && (
                       <button
                         type="button"
+                        disabled={!selectionMode && Boolean(singleDownload)}
+                        aria-pressed={selectionMode ? isSelected : undefined}
                         aria-label={
-                          book.webnovelUrl
-                            ? "Novel details and check for new chapters"
-                            : "Bind media file"
+                          selectionMode
+                            ? `${isSelected ? "Deselect" : "Select"} ${book.title}`
+                            : undefined
                         }
-                        title={
-                          book.webnovelUrl
-                            ? "Novel details & check for new chapters"
-                            : "Bind media file"
-                        }
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (book.webnovelUrl) {
-                            setSelectedSeriesUid(book.uid);
-                          } else {
-                            setBindTarget({
-                              work: { uid: book.uid, title: book.title },
-                              unit: singleUnit,
-                            });
-                          }
-                        }}
-                        className="absolute right-2.5 top-2.5 flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-md transition hover:bg-black/85 cursor-pointer"
+                        onClick={handleCardPrimaryAction}
+                        className="block h-full w-full cursor-pointer text-left disabled:cursor-wait"
                       >
-                        <MoreHorizontal className="h-4 w-4" />
+                        <CoverImage
+                          services={services}
+                          sha256={book.coverBlobSha256}
+                          title={book.title}
+                          className="h-full w-full rounded-none transition-transform duration-300 group-hover:scale-[1.03]"
+                        />
+                        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
+                        {topBadge && (
+                          <span
+                            className={`absolute left-2.5 top-2.5 rounded-full px-2.5 py-0.5 text-xs font-semibold backdrop-blur-md ${
+                              book.isFinished
+                                ? "bg-emerald-500/85 text-white"
+                                : isSyncedUnbound && isSingle
+                                  ? "bg-black/60 text-white/90"
+                                  : "bg-black/65 text-white"
+                            }`}
+                          >
+                            {topBadge}
+                          </span>
+                        )}
+                        {selectionMode ? (
+                          <span
+                            aria-hidden="true"
+                            className={`absolute right-2.5 top-2.5 flex h-6 w-6 items-center justify-center rounded-full border transition ${
+                              isSelected
+                                ? "border-[var(--m3-primary)] bg-[var(--m3-primary)] text-[var(--m3-on-primary)]"
+                                : "border-white/80 bg-black/55 text-transparent"
+                            }`}
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                          </span>
+                        ) : (
+                          <div
+                            className={`pointer-events-none absolute inset-x-3 bottom-5 flex items-center justify-center transition-all duration-200 ${
+                              singleDownload
+                                ? "translate-y-0 opacity-100"
+                                : "translate-y-1.5 opacity-0 group-hover:translate-y-0 group-hover:opacity-100"
+                            }`}
+                          >
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-3.5 py-1.5 text-xs font-semibold tabular-nums text-[var(--m3-on-primary)] shadow-lg">
+                              {singleDownload ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : singleCloudAvailable ? (
+                                <CloudDownload className="h-3.5 w-3.5" />
+                              ) : singleNeedsBind ? (
+                                <Link2 className="h-3.5 w-3.5" />
+                              ) : (
+                                <Play className="h-3.5 w-3.5" />
+                              )}
+                              <span>{hoverLabel}</span>
+                            </span>
+                          </div>
+                        )}
+                        <div className="absolute inset-x-0 bottom-0 h-1.5 bg-white/25">
+                          <div
+                            className="h-full bg-[var(--m3-primary)] transition-all"
+                            style={{ width: `${barPct}%` }}
+                          />
+                        </div>
                       </button>
+                    </div>
+
+                    {!selectionMode && (
+                      <div
+                        data-bookshelf-card-menu
+                        className="absolute right-2.5 top-2.5 z-20"
+                      >
+                        <button
+                          type="button"
+                          aria-label={`More actions for ${book.title}`}
+                          aria-haspopup="menu"
+                          aria-expanded={isMenuOpen}
+                          title={`More actions for ${book.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setOpenMenuWorkUid((prev) =>
+                              prev === book.uid ? null : book.uid,
+                            );
+                          }}
+                          className="flex h-8 w-8 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-md transition hover:bg-black/85 cursor-pointer"
+                        >
+                          <MoreHorizontal className="h-4 w-4" />
+                        </button>
+
+                        {isMenuOpen && (
+                          <div
+                            role="menu"
+                            aria-label={`Actions for ${book.title}`}
+                            className="absolute right-0 top-9 z-30 min-w-[180px] rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-1 text-xs shadow-lg"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openSeriesModalFor([book.uid]);
+                              }}
+                              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                            >
+                              <Layers className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
+                              <span>Add to Series...</span>
+                            </button>
+                            {isSingle && singleUnit ? (
+                              <>
+                                {book.webnovelUrl && (
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setOpenMenuWorkUid(null);
+                                      setSelectedSeriesUid(book.uid);
+                                    }}
+                                    className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                                  >
+                                    <BookOpen className="h-3.5 w-3.5 text-[var(--m3-on-surface-variant)]" />
+                                    <span>Details &amp; Chapters</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setOpenMenuWorkUid(null);
+                                    setBindTarget({
+                                      work: { uid: book.uid, title: book.title },
+                                      unit: singleUnit,
+                                    });
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                                >
+                                  <Link2 className="h-3.5 w-3.5 text-[var(--m3-on-surface-variant)]" />
+                                  <span>Bind media file</span>
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenMenuWorkUid(null);
+                                  setSelectedSeriesUid(book.uid);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                              >
+                                <BookOpen className="h-3.5 w-3.5 text-[var(--m3-on-surface-variant)]" />
+                                <span>Open Volumes</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
 
                   <button
                     type="button"
-                    disabled={Boolean(singleDownload)}
+                    disabled={!selectionMode && Boolean(singleDownload)}
                     onClick={handleCardPrimaryAction}
                     className="min-w-0 space-y-1 px-0.5 pt-2.5 text-left cursor-pointer disabled:cursor-wait"
                   >
@@ -1381,6 +1695,16 @@ export function BookshelfView({
           </div>
         )}
       </div>
+
+      {seriesModalBooks.length > 0 && (
+        <BookshelfSeriesModal
+          services={services}
+          selectedBooks={seriesModalBooks}
+          allBooks={books}
+          onLinked={handleSeriesLinked}
+          onClose={() => setSeriesModalWorkUids(null)}
+        />
+      )}
 
       {importModalMode !== null && (
         <EpubImportModal

@@ -2462,6 +2462,8 @@ export interface ScannedVideoFolderResult {
   totalSubtitleCount: number;
   matchedSubtitleCount: number;
   unmatchedSubtitles: string[];
+  truncated?: boolean;
+  scannedEntries?: number;
 }
 
 export interface ImportScannedEpisodeSpec {

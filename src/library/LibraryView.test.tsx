@@ -403,4 +403,128 @@ describe("LibraryView upgrades", () => {
       expect(screen.getByRole("heading", { level: 1, name: frieren.title })).toBeTruthy();
     });
   });
+
+  it("auto-defaults category from subcategory in WorkFormModal with manual override + reset, and offers one-click alignment in WorkDetailView and LibraryView", async () => {
+    const { services } = await setupSeededLibrary();
+
+    // Seeded works are aligned, so Align categories button stays hidden.
+    expect(screen.queryByRole("button", { name: /^Align categories/i })).toBeNull();
+
+    // 1) Open Add Work modal and verify auto-defaulting + manual override + Reset to default
+    fireEvent.click(screen.getByRole("button", { name: "Add Work" }));
+    const titleInput = screen.getByLabelText(/Title \*/i);
+    const categorySelect = screen.getByLabelText("Category") as HTMLSelectElement;
+    const subcategoryInput = screen.getByLabelText("Subcategory") as HTMLInputElement;
+
+    expect(categorySelect.value).toBe("Reading");
+
+    // Typing "Video Game" automatically updates Category to "Playing"
+    fireEvent.change(subcategoryInput, { target: { value: "Video Game" } });
+    expect(categorySelect.value).toBe("Playing");
+    expect(screen.queryByRole("button", { name: /Reset to default/i })).toBeNull();
+
+    // Typing "Audiobook" updates Category to "Listening"
+    fireEvent.change(subcategoryInput, { target: { value: "Audiobook" } });
+    expect(categorySelect.value).toBe("Listening");
+
+    // Typing "Video Game" again updates back to "Playing"
+    fireEvent.change(subcategoryInput, { target: { value: "Video Game" } });
+    expect(categorySelect.value).toBe("Playing");
+
+    // Manually overriding Category to "Watching" preserves subcategory and locks against auto-revert
+    fireEvent.change(categorySelect, { target: { value: "Watching" } });
+    expect(categorySelect.value).toBe("Watching");
+    expect(subcategoryInput.value).toBe("Video Game");
+    expect(
+      screen.getByRole("button", { name: "Reset to default (Playing)" }),
+    ).toBeTruthy();
+
+    // Editing subcategory while overridden does NOT revert manual Watching choice
+    fireEvent.change(subcategoryInput, { target: { value: "Visual Novel" } });
+    expect(categorySelect.value).toBe("Watching");
+    expect(
+      screen.getByRole("button", { name: "Reset to default (Playing)" }),
+    ).toBeTruthy();
+
+    // Clicking Reset to default restores Playing and re-enables auto-defaulting
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reset to default (Playing)" }),
+    );
+    expect(categorySelect.value).toBe("Playing");
+    expect(screen.queryByRole("button", { name: /Reset to default/i })).toBeNull();
+
+    // Override back to Watching for a Video Game and save it as a misclassified work
+    fireEvent.change(subcategoryInput, { target: { value: "Video Game" } });
+    fireEvent.change(categorySelect, { target: { value: "Watching" } });
+    fireEvent.change(titleInput, { target: { value: "Persona 5 Royal" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create Work" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Persona 5 Royal")).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Align categories (1)" }),
+      ).toBeTruthy();
+    });
+
+    // 2) Open WorkDetailView for the misclassified work -> verify Edit Work preserves override & inline Move to Playing works
+    fireEvent.click(screen.getByText("Persona 5 Royal").closest("button")!);
+    await waitFor(() => {
+      expect(
+        screen.getByRole("heading", { level: 1, name: "Persona 5 Royal" }),
+      ).toBeTruthy();
+    });
+
+    // Edit Work preserves intentional custom category and shows Reset to default (Playing)
+    fireEvent.click(screen.getByRole("button", { name: "Edit Work" }));
+    const editCategorySelect = screen.getByLabelText("Category") as HTMLSelectElement;
+    const editSubcategoryInput = screen.getByLabelText("Subcategory") as HTMLInputElement;
+    expect(editCategorySelect.value).toBe("Watching");
+    expect(
+      screen.getByRole("button", { name: "Reset to default (Playing)" }),
+    ).toBeTruthy();
+    fireEvent.change(editSubcategoryInput, { target: { value: "Video Game RPG" } });
+    expect(editCategorySelect.value).toBe("Watching");
+    fireEvent.click(screen.getByRole("button", { name: "Close modal" }));
+
+    // Inline one-click Move to Playing aligns it cleanly
+    const moveBtn = screen.getByRole("button", { name: "Move to Playing" });
+    fireEvent.click(moveBtn);
+    await waitFor(async () => {
+      expect(screen.queryByRole("button", { name: "Move to Playing" })).toBeNull();
+      const snap = await services.getLibrarySnapshot({ includeArchived: true });
+      const updated = snap.works.find((w) => w.title === "Persona 5 Royal")!;
+      expect(updated.category).toBe("Playing");
+    });
+
+    // 3) Return to Media catalog, create another misclassified work with description, and test one-click Align categories
+    fireEvent.click(screen.getByRole("button", { name: "Media" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add Work" }));
+    fireEvent.change(screen.getByLabelText(/Title \*/i), {
+      target: { value: "Higurashi" },
+    });
+    fireEvent.change(screen.getByLabelText("Subcategory"), {
+      target: { value: "Visual Novel" },
+    });
+    fireEvent.change(screen.getByLabelText("Category"), {
+      target: { value: "Reading" },
+    });
+    fireEvent.change(screen.getByLabelText("Description"), {
+      target: { value: "Keep VN description" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create Work" }));
+
+    const alignBtn = await screen.findByRole("button", {
+      name: "Align categories (1)",
+    });
+    fireEvent.click(alignBtn);
+
+    await waitFor(async () => {
+      expect(screen.queryByRole("button", { name: /^Align categories/i })).toBeNull();
+      const snap = await services.getLibrarySnapshot({ includeArchived: true });
+      const aligned = snap.works.find((w) => w.title === "Higurashi")!;
+      expect(aligned.category).toBe("Playing");
+      const alignedDetail = await services.getWorkDetail(aligned.uid);
+      expect(alignedDetail.work.description).toBe("Keep VN description");
+    });
+  });
 });

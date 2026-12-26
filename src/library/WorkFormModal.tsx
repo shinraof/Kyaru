@@ -11,6 +11,7 @@ import type {
   WorkStatus,
 } from "../services/types";
 import { CoverImage } from "./CoverImage";
+import { inferDefaultCategoryFromSubcategory } from "./mediaCategoryDefaults";
 import { groupByTagNamespace } from "./tagGroups";
 
 interface WorkFormModalProps {
@@ -32,7 +33,7 @@ const CATEGORIES: Array<{ value: MediaCategory; label: string; presets: string[]
     label: "Reading",
     presets: ["Light Novel", "Novel", "Web Novel", "Manga", "Article"],
   },
-  { value: "Playing", label: "Playing", presets: ["Visual Novel", "Game", "Videogame"] },
+  { value: "Playing", label: "Playing", presets: ["Visual Novel", "Video Game", "Game"] },
 ];
 const WORK_STATUSES: WorkStatus[] = ["Active", "Archived"];
 const TRACKING_STATUSES: TrackingStatus[] = [
@@ -63,6 +64,18 @@ export function WorkFormModal({
   );
   const [subcategory, setSubcategory] = useState(
     existing?.work.subcategory ?? "Light Novel",
+  );
+  const [categoryManuallyOverridden, setCategoryManuallyOverridden] = useState<boolean>(
+    () => {
+      if (!existing) return false;
+      const initialDefault = inferDefaultCategoryFromSubcategory(
+        existing.work.subcategory,
+      );
+      return initialDefault !== null && existing.work.category !== initialDefault;
+    },
+  );
+  const [subcategoryTouched, setSubcategoryTouched] = useState<boolean>(
+    Boolean(existing),
   );
   const [status, setStatus] = useState<WorkStatus>(
     existing?.work.status ?? "Active",
@@ -96,6 +109,8 @@ export function WorkFormModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const defaultCategory = inferDefaultCategoryFromSubcategory(subcategory);
+
   const toggleTag = (uid: string) => {
     setSelectedTagUids((prev) =>
       prev.includes(uid) ? prev.filter((x) => x !== uid) : [...prev, uid],
@@ -121,12 +136,30 @@ export function WorkFormModal({
 
   const handleCategoryChange = (next: MediaCategory) => {
     setCategory(next);
-    if (!existing) {
+    setCategoryManuallyOverridden(true);
+    if (!existing && !subcategoryTouched) {
       const found = CATEGORIES.find((c) => c.value === next);
       if (found && found.presets.length > 0) {
         setSubcategory(found.presets[0]);
       }
     }
+  };
+
+  const handleSubcategoryChange = (nextSub: string) => {
+    setSubcategory(nextSub);
+    setSubcategoryTouched(true);
+    if (!categoryManuallyOverridden) {
+      const inferred = inferDefaultCategoryFromSubcategory(nextSub);
+      if (inferred) {
+        setCategory(inferred);
+      }
+    }
+  };
+
+  const handleResetCategoryToDefault = () => {
+    if (!defaultCategory) return;
+    setCategory(defaultCategory);
+    setCategoryManuallyOverridden(false);
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -299,11 +332,26 @@ export function WorkFormModal({
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <label className="block">
-              <span className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                Category
-              </span>
+            <div className="block">
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label
+                  htmlFor="work-form-category"
+                  className="text-xs font-medium text-[var(--text-secondary)]"
+                >
+                  Category
+                </label>
+                {defaultCategory && defaultCategory !== category && (
+                  <button
+                    type="button"
+                    onClick={handleResetCategoryToDefault}
+                    className="text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    Reset to default ({defaultCategory})
+                  </button>
+                )}
+              </div>
               <select
+                id="work-form-category"
                 value={category}
                 onChange={(e) => handleCategoryChange(e.target.value as MediaCategory)}
                 className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 text-sm text-[var(--text-primary)]"
@@ -314,7 +362,7 @@ export function WorkFormModal({
                   </option>
                 ))}
               </select>
-            </label>
+            </div>
             <div className="block">
               <label className="block">
                 <span className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
@@ -323,8 +371,8 @@ export function WorkFormModal({
                 <input
                   type="text"
                   value={subcategory}
-                  onChange={(e) => setSubcategory(e.target.value)}
-                  placeholder="Light Novel, Visual Novel, Anime..."
+                  onChange={(e) => handleSubcategoryChange(e.target.value)}
+                  placeholder="Light Novel, Visual Novel, Video Game, Anime..."
                   className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 text-sm text-[var(--text-primary)]"
                 />
               </label>
@@ -333,8 +381,8 @@ export function WorkFormModal({
                   <button
                     key={preset}
                     type="button"
-                    onClick={() => setSubcategory(preset)}
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                    onClick={() => handleSubcategoryChange(preset)}
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
                       subcategory === preset
                         ? "bg-[var(--accent-soft)] text-[var(--accent)]"
                         : "bg-[var(--surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"

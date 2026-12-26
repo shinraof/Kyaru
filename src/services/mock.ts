@@ -2424,12 +2424,63 @@ export function createMockServices(): AppServices {
       workTags.set(targetWorkUid, Array.from(targetTagSet));
 
       // Merge / re-parent units
+      const unitHasBoundMedia = (u: Unit): boolean =>
+        Boolean(u.mediaAssetSha256?.trim() || u.mediaAssetUri?.trim());
+      const unitsHaveDistinctBoundMedia = (tgt: Unit, src: Unit): boolean => {
+        const tgtSha = tgt.mediaAssetSha256?.trim() || null;
+        const srcSha = src.mediaAssetSha256?.trim() || null;
+        const tgtUri = tgt.mediaAssetUri?.trim() || null;
+        const srcUri = src.mediaAssetUri?.trim() || null;
+        if (!(tgtSha || tgtUri) || !(srcSha || srcUri)) return false;
+        if (tgtSha && srcSha) return tgtSha.toLowerCase() !== srcSha.toLowerCase();
+        if (tgtUri && srcUri) return tgtUri !== srcUri;
+        return true;
+      };
+      const nextNonCollidingNumberLabel = (
+        existingLabels: Set<string>,
+        srcLabel: string,
+      ): string => {
+        const trimmed = srcLabel.trim();
+        const lower = trimmed.toLowerCase();
+        if (trimmed && !existingLabels.has(lower)) return trimmed;
+        const usesVolPrefix = lower.startsWith("vol.") || lower.startsWith("vol ");
+        let n = 1;
+        while (true) {
+          const candidate = usesVolPrefix ? `Vol. ${n}` : String(n);
+          const key = candidate.toLowerCase();
+          if (
+            !existingLabels.has(key) &&
+            !existingLabels.has(`vol. ${n}`) &&
+            !existingLabels.has(`vol ${n}`) &&
+            !existingLabels.has(String(n))
+          ) {
+            return candidate;
+          }
+          n += 1;
+        }
+      };
+
       const targetUnits = Array.from(units.values()).filter(
         (u) => u.workUid === targetWorkUid,
       );
+      const targetInitialCount = targetUnits.length;
+      let targetSingleUnitTitleFilled = false;
+      const labelsByKind = new Map<Unit["unitKind"], Set<string>>();
+      for (const tu of targetUnits) {
+        const lbl = tu.numberLabel.trim().toLowerCase();
+        if (!lbl) continue;
+        let set = labelsByKind.get(tu.unitKind);
+        if (!set) {
+          set = new Set<string>();
+          labelsByKind.set(tu.unitKind, set);
+        }
+        set.add(lbl);
+      }
+
       const sourceUnits = Array.from(units.values())
         .filter((u) => u.workUid === sourceWorkUid)
         .sort((a, b) => a.sortIndex - b.sortIndex || a.uid.localeCompare(b.uid));
+      const sourceUnitCount = sourceUnits.length;
       let maxSortIndex = targetUnits.reduce(
         (max, u) => Math.max(max, u.sortIndex),
         0,
@@ -2458,12 +2509,15 @@ export function createMockServices(): AppServices {
         const matched = targetUnits.find((tu) => {
           if (tu.unitKind !== srcUnit.unitKind) return false;
           const tuNum = tu.numberLabel.trim().toLowerCase();
-          if (srcNum && tuNum) return srcNum === tuNum;
           const tuTitle = tu.title.trim().toLowerCase();
-          return Boolean(srcTitle && tuTitle && srcTitle === tuTitle);
+          return tuNum === srcNum && tuTitle === srcTitle;
         });
 
-        if (matched) {
+        const canCoalesce = Boolean(
+          matched && !unitsHaveDistinctBoundMedia(matched, srcUnit),
+        );
+
+        if (canCoalesce && matched) {
           const targetHasProgress =
             matched.readerProgressJson.trim().length > 2 &&
             matched.readerProgressJson.trim() !== "{}";
@@ -2495,15 +2549,74 @@ export function createMockServices(): AppServices {
             updatedAt: ts,
           };
           units.set(matched.uid, nextUnit);
+          const idx = targetUnits.findIndex((tu) => tu.uid === matched.uid);
+          if (idx >= 0) targetUnits[idx] = nextUnit;
           units.delete(srcUnit.uid);
           unitUidRemap.set(srcUnit.uid, matched.uid);
           mergedUnits += 1;
         } else {
+          if (
+            !targetSingleUnitTitleFilled &&
+            targetInitialCount === 1 &&
+            target.title.trim() &&
+            (matched || unitHasBoundMedia(srcUnit))
+          ) {
+            const onlyTarget = targetUnits[0];
+            if (onlyTarget && !onlyTarget.title.trim()) {
+              const titledTarget: Unit = {
+                ...onlyTarget,
+                title: target.title.trim(),
+                updatedAt: ts,
+              };
+              units.set(onlyTarget.uid, titledTarget);
+              targetUnits[0] = titledTarget;
+              targetSingleUnitTitleFilled = true;
+            }
+          }
+
+          const movedTitle =
+            !srcUnit.title.trim() &&
+            source.title.trim() &&
+            source.title.trim() !== target.title.trim()
+              ? source.title.trim()
+              : srcUnit.title;
+
+          let kindLabels = labelsByKind.get(srcUnit.unitKind);
+          if (!kindLabels) {
+            kindLabels = new Set<string>();
+            labelsByKind.set(srcUnit.unitKind, kindLabels);
+          }
+          const labelCollides = Boolean(srcNum && kindLabels.has(srcNum));
+          const tupleExists = targetUnits.some(
+            (tu) =>
+              tu.unitKind === srcUnit.unitKind &&
+              tu.numberLabel.trim().toLowerCase() === srcNum &&
+              tu.title.trim().toLowerCase() === movedTitle.trim().toLowerCase(),
+          );
+          const movedNumberLabel =
+            (labelCollides && (matched || unitHasBoundMedia(srcUnit))) ||
+            tupleExists
+              ? nextNonCollidingNumberLabel(kindLabels, srcUnit.numberLabel)
+              : srcUnit.numberLabel;
+          if (movedNumberLabel.trim()) {
+            kindLabels.add(movedNumberLabel.trim().toLowerCase());
+          }
+
+          const movedCover =
+            srcUnit.coverBlobSha256?.trim()
+              ? srcUnit.coverBlobSha256
+              : sourceUnitCount === 1
+                ? source.coverBlobSha256
+                : null;
+
           maxSortIndex += 1;
           const movedUnit: Unit = {
             ...srcUnit,
             workUid: targetWorkUid,
             sortIndex: maxSortIndex,
+            numberLabel: movedNumberLabel,
+            title: movedTitle,
+            coverBlobSha256: movedCover,
             updatedAt: ts,
           };
           units.set(srcUnit.uid, movedUnit);

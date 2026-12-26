@@ -29,9 +29,29 @@ use crate::torrent::episodes::{
 };
 
 const MAX_SUBTITLE_BYTES: usize = 20 * 1024 * 1024; // 20 MiB cap for subtitle files
-const MAX_VIDEO_SCAN_ENTRIES: usize = 20_000;
-const SCAN_VIDEO_EXTS: &[&str] = &["mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "ogv"];
+const MAX_VIDEO_SCAN_ENTRIES: usize = 500_000;
+const SCAN_VIDEO_EXTS: &[&str] = &[
+    "mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "ogv", "flv", "wmv", "mpg", "mpeg",
+    "rmvb", "ogm", "3gp", "divx", "asf", "vob",
+];
 const SCAN_SUBTITLE_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt"];
+const SKIPPED_SCAN_DIRS_LOWER: &[&str] = &[
+    "@eadir",
+    "#recycle",
+    "$recycle.bin",
+    "system volume information",
+    "extrafanart",
+    "extrathumbs",
+    "theme-music",
+    "clipinf",
+    "backup",
+    "auxdata",
+    "meta",
+    "jar",
+    "certificate",
+    ".git",
+    "node_modules",
+];
 const YTDLP_INSPECT_TIMEOUT_SECS: u64 = 45;
 const YTDLP_DOWNLOAD_TIMEOUT_SECS: u64 = 900;
 
@@ -254,6 +274,10 @@ pub struct ScannedVideoFolderResult {
     pub total_subtitle_count: usize,
     pub matched_subtitle_count: usize,
     pub unmatched_subtitles: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub scanned_entries: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1211,6 +1235,49 @@ fn is_hidden_walk_entry(entry: &walkdir::DirEntry) -> bool {
             .unwrap_or(false)
 }
 
+fn is_skipped_scan_dir(entry: &walkdir::DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return false;
+    }
+    entry
+        .file_name()
+        .to_str()
+        .map(|name| {
+            let lower = name.trim().to_ascii_lowercase();
+            SKIPPED_SCAN_DIRS_LOWER.contains(&lower.as_str())
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum DirIdentity {
+    #[cfg(unix)]
+    DevIno(u64, u64),
+    Path(PathBuf),
+}
+
+fn dir_identity_from_path(path: &Path) -> Option<DirIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            return Some(DirIdentity::DevIno(meta.dev(), meta.ino()));
+        }
+    }
+    std::fs::canonicalize(path).ok().map(DirIdentity::Path)
+}
+
+fn dir_identity_from_entry(entry: &walkdir::DirEntry) -> Option<DirIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = entry.metadata() {
+            return Some(DirIdentity::DevIno(meta.dev(), meta.ino()));
+        }
+    }
+    dir_identity_from_path(entry.path())
+}
+
 fn compile_re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("valid regex"))
 }
@@ -1265,7 +1332,7 @@ fn is_season_or_aux_dir(name: &str) -> bool {
 
     if compile_re(
         &SEASON_ONLY,
-        r"(?i)^(?:(?:season|series|cour|part)\s*[._\- ]?\s*\d{1,2}|s\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+season)$",
+        r"(?i)^(?:(?:season|series|cour|part|disc|disk|volume|vol\.?|cd)\s*[._\- ]?\s*\d{1,3}|s\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+season)$",
     )
     .is_match(&stripped)
     {
@@ -1291,6 +1358,7 @@ fn is_season_or_aux_dir(name: &str) -> bool {
             | "extras"
             | "extra"
             | "bonus"
+            | "nc"
             | "ncop"
             | "nced"
             | "op"
@@ -1299,9 +1367,17 @@ fn is_season_or_aux_dir(name: &str) -> bool {
             | "eds"
             | "pv"
             | "cm"
+            | "credits"
+            | "trailer"
+            | "trailers"
             | "menu"
             | "bd"
             | "bdmv"
+            | "stream"
+            | "video"
+            | "videos"
+            | "episodes"
+            | "batch"
             | "subs"
             | "subtitles"
             | "sub"
@@ -1320,6 +1396,45 @@ fn is_season_or_aux_dir(name: &str) -> bool {
             | "srt"
             | "vtt"
     ) || matches!(stripped.as_str(), "日本語" | "字幕")
+}
+
+fn is_subtitle_only_lang_dir(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "en" | "eng"
+            | "english"
+            | "en-us"
+            | "en_us"
+            | "chs"
+            | "cht"
+            | "zh"
+            | "chinese"
+            | "ko"
+            | "kor"
+            | "korean"
+            | "es"
+            | "spa"
+            | "fr"
+            | "fre"
+            | "de"
+            | "ger"
+            | "ru"
+            | "rus"
+    )
+}
+
+fn resolve_show_dirs(rel_dirs: &[String], is_subtitle: bool) -> &[String] {
+    let mut end = rel_dirs.len();
+    while end > 0 {
+        let last = &rel_dirs[end - 1];
+        if is_season_or_aux_dir(last) || (is_subtitle && is_subtitle_only_lang_dir(last)) {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    &rel_dirs[..end]
 }
 
 fn subtitle_lang_with_dirs(file_name: &str, rel_dirs: &[String]) -> SubtitleLang {
@@ -1427,6 +1542,7 @@ fn stem_prefix_match(a: &str, b: &str) -> bool {
 #[derive(Debug, Clone)]
 struct DiscoveredVideoFile {
     abs_path: String,
+    canonical_abs_path: Option<String>,
     file_name: String,
     file_stem: String,
     relative_path: String,
@@ -1592,9 +1708,22 @@ fn format_scanned_episode_label(
     }
 }
 
-fn scan_video_folder_fs(
+struct FolderScanRaw {
+    root_folder_path: String,
+    videos: Vec<DiscoveredVideoFile>,
+    subtitles: Vec<DiscoveredSubtitleFile>,
+    truncated: bool,
+    scanned_entries: usize,
+}
+
+fn scan_video_folder_fs(folder_path: &str) -> Result<FolderScanRaw, DbError> {
+    scan_video_folder_fs_with_limit(folder_path, MAX_VIDEO_SCAN_ENTRIES)
+}
+
+fn scan_video_folder_fs_with_limit(
     folder_path: &str,
-) -> Result<(String, Vec<DiscoveredVideoFile>, Vec<DiscoveredSubtitleFile>), DbError> {
+    max_entries: usize,
+) -> Result<FolderScanRaw, DbError> {
     let trimmed = folder_path.trim();
     if trimmed.is_empty() {
         return Err(DbError::Validation("Folder path cannot be empty".into()));
@@ -1625,17 +1754,45 @@ fn scan_video_folder_fs(
     let mut videos = Vec::new();
     let mut subtitles = Vec::new();
     let mut visited = 0usize;
+    let mut truncated = false;
+
+    // Track visited canonical directories (pre-seeding strict ancestors of `root`)
+    // so symlinks pointing upward or creating cycles/duplicates cannot loop or double-count.
+    let mut visited_dirs: HashSet<DirIdentity> = HashSet::new();
+    for ancestor in root.ancestors().skip(1) {
+        if let Some(id) = dir_identity_from_path(ancestor) {
+            visited_dirs.insert(id);
+        }
+    }
 
     let walker = WalkDir::new(&root)
-        .follow_links(false)
+        .follow_links(true)
+        .sort_by(|a, b| {
+            a.path_is_symlink()
+                .cmp(&b.path_is_symlink())
+                .then_with(|| a.file_name().cmp(b.file_name()))
+        })
         .into_iter()
-        .filter_entry(|e| !is_hidden_walk_entry(e));
+        .filter_entry(move |e| {
+            if e.depth() > 0 && (is_hidden_walk_entry(e) || is_skipped_scan_dir(e)) {
+                return false;
+            }
+            if e.file_type().is_dir() {
+                match dir_identity_from_entry(e) {
+                    Some(id) => visited_dirs.insert(id),
+                    None => e.depth() == 0,
+                }
+            } else {
+                true
+            }
+        });
 
     for entry in walker.flatten() {
-        visited += 1;
-        if visited > MAX_VIDEO_SCAN_ENTRIES {
+        if visited >= max_entries {
+            truncated = true;
             break;
         }
+        visited += 1;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -1666,23 +1823,26 @@ fn scan_video_folder_fs(
         let relative_path = rel_components.join("/");
         let parent_rel = rel_dirs.join("/");
 
-        let (show_key, show_folder_path, show_raw_name, inner_dirs) =
-            if rel_dirs.is_empty() || is_season_or_aux_dir(&rel_dirs[0]) {
-                (
-                    "root".to_string(),
-                    root_str.clone(),
-                    root_name.clone(),
-                    rel_dirs.to_vec(),
-                )
-            } else {
-                let top = &rel_dirs[0];
-                (
-                    format!("dir:{top}"),
-                    root.join(top).to_string_lossy().to_string(),
-                    top.clone(),
-                    rel_dirs[1..].to_vec(),
-                )
-            };
+        let show_dirs = resolve_show_dirs(rel_dirs, is_sub);
+        let (show_key, show_folder_path, show_raw_name, inner_dirs) = if show_dirs.is_empty() {
+            (
+                "root".to_string(),
+                root_str.clone(),
+                root_name.clone(),
+                rel_dirs.to_vec(),
+            )
+        } else {
+            let mut folder = root.clone();
+            for seg in show_dirs {
+                folder.push(seg);
+            }
+            (
+                format!("dir:{}", show_dirs.join("/")),
+                folder.to_string_lossy().to_string(),
+                show_dirs.last().cloned().unwrap_or_else(|| root_name.clone()),
+                rel_dirs[show_dirs.len()..].to_vec(),
+            )
+        };
 
         let abs_path = path.to_string_lossy().to_string();
         let season_number = infer_season_from_name_and_dirs(&file_name, &inner_dirs);
@@ -1690,8 +1850,13 @@ fn scan_video_folder_fs(
 
         if is_video {
             let file_size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let canonical_abs_path = std::fs::canonicalize(path)
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+                .filter(|c| c != &abs_path);
             videos.push(DiscoveredVideoFile {
                 abs_path,
+                canonical_abs_path,
                 file_name,
                 file_stem,
                 relative_path,
@@ -1721,7 +1886,13 @@ fn scan_video_folder_fs(
         }
     }
 
-    Ok((root_str, videos, subtitles))
+    Ok(FolderScanRaw {
+        root_folder_path: root_str,
+        videos,
+        subtitles,
+        truncated,
+        scanned_entries: visited,
+    })
 }
 
 pub async fn scan_local_video_folder(
@@ -1729,10 +1900,15 @@ pub async fn scan_local_video_folder(
     input: ScanLocalVideoFolderInput,
 ) -> Result<ScannedVideoFolderResult, DbError> {
     let folder_path = input.folder_path.clone();
-    let (root_folder_path, videos, subtitles) =
-        tokio::task::spawn_blocking(move || scan_video_folder_fs(&folder_path))
-            .await
-            .map_err(|e| DbError::Validation(format!("Video folder scan failed: {e}")))??;
+    let FolderScanRaw {
+        root_folder_path,
+        videos,
+        subtitles,
+        truncated,
+        scanned_entries,
+    } = tokio::task::spawn_blocking(move || scan_video_folder_fs(&folder_path))
+        .await
+        .map_err(|e| DbError::Validation(format!("Video folder scan failed: {e}")))??;
 
     // Fetch existing Watching works and bound unit media paths for matching
     let (existing_works, imported_unit_by_uri) = db
@@ -1950,7 +2126,14 @@ pub async fn scan_local_video_folder(
                 }
                 None => (None, None),
             };
-            let already_imported_unit_uid = imported_unit_by_uri.get(&v.abs_path).cloned();
+            let already_imported_unit_uid = imported_unit_by_uri
+                .get(&v.abs_path)
+                .or_else(|| {
+                    v.canonical_abs_path
+                        .as_ref()
+                        .and_then(|canon| imported_unit_by_uri.get(canon))
+                })
+                .cloned();
             episodes.push(ScannedVideoEpisode {
                 video_path: v.abs_path.clone(),
                 file_name: v.file_name.clone(),
@@ -2002,6 +2185,8 @@ pub async fn scan_local_video_folder(
         total_subtitle_count,
         matched_subtitle_count,
         unmatched_subtitles,
+        truncated,
+        scanned_entries,
     })
 }
 
@@ -3325,5 +3510,262 @@ mod tests {
         assert_eq!(shelf.len(), 1);
         assert_eq!(shelf[0].uid, imported.shows[0].work_uid);
         assert_eq!(shelf[0].episode_count, 1);
+    }
+
+    #[tokio::test]
+    async fn video_folder_scan_discovers_over_120_distinct_show_subfolders() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("many_shows.db")).unwrap();
+        let root = dir.path().join("LargeAnimeLibrary");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let total_shows = 125usize;
+        for i in 1..=total_shows {
+            let show_dir = root.join(format!("Anime Show {:03}", i));
+            std::fs::create_dir_all(&show_dir).unwrap();
+            std::fs::write(show_dir.join("01.mkv"), b"video").unwrap();
+        }
+
+        let scanned = scan_local_video_folder(
+            &db,
+            ScanLocalVideoFolderInput {
+                folder_path: root.to_string_lossy().to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(scanned.shows.len(), total_shows);
+        assert_eq!(scanned.total_video_count, total_shows);
+        assert!(!scanned.truncated);
+        assert!(scanned.scanned_entries >= total_shows * 2);
+        assert_eq!(scanned.shows[0].suggested_title, "Anime Show 001");
+        assert_eq!(
+            scanned.shows[total_shows - 1].suggested_title,
+            format!("Anime Show {:03}", total_shows)
+        );
+    }
+
+    #[tokio::test]
+    async fn video_folder_scan_resolves_nested_category_year_bdmv_and_pairs_subtitles() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("nested_scan.db")).unwrap();
+        let root = dir.path().join("Anime");
+
+        let ass = "[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,テスト\n";
+
+        // Nested under year bucket: 2024/Show A with 2 seasons + Subs/
+        let show_a = root.join("2024/Show A");
+        std::fs::create_dir_all(show_a.join("Season 1")).unwrap();
+        std::fs::create_dir_all(show_a.join("Season 2")).unwrap();
+        std::fs::create_dir_all(show_a.join("Subs")).unwrap();
+        std::fs::create_dir_all(show_a.join("Subs/EN")).unwrap();
+        std::fs::write(show_a.join("Season 1/Show A - 01.mkv"), b"a-s1e1").unwrap();
+        std::fs::write(show_a.join("Season 2/Show A S02E01.mkv"), b"a-s2e1").unwrap();
+        std::fs::write(show_a.join("Subs/Show A - 01.ja.ass"), ass).unwrap();
+        std::fs::write(show_a.join("Subs/Show A S02E01.ja.ass"), ass).unwrap();
+        std::fs::write(show_a.join("Subs/EN/Show A - 01.srt"), ass).unwrap();
+
+        // Sibling show in same 2024 bucket must NOT merge into 2024
+        let show_b = root.join("2024/Show B");
+        std::fs::create_dir_all(&show_b).unwrap();
+        std::fs::write(show_b.join("01.mkv"), b"b-e1").unwrap();
+
+        // Movies bucket
+        let film_c = root.join("Movies/Film C");
+        std::fs::create_dir_all(&film_c).unwrap();
+        std::fs::write(film_c.join("movie.mkv"), b"film-c").unwrap();
+
+        // BDMV/STREAM layout
+        let frieren = root.join("Frieren");
+        std::fs::create_dir_all(frieren.join("BDMV/STREAM")).unwrap();
+        std::fs::write(frieren.join("BDMV/STREAM/00001.m2ts"), b"bdmv-stream").unwrap();
+
+        // Multi-disc / aux dirs + newly supported legacy extensions
+        let classic = root.join("Completed/Classic OVA");
+        std::fs::create_dir_all(classic.join("Disc 1")).unwrap();
+        std::fs::create_dir_all(classic.join("Vol. 2/Videos")).unwrap();
+        std::fs::create_dir_all(classic.join("Credits")).unwrap();
+        std::fs::write(classic.join("Disc 1/01.flv"), b"flv").unwrap();
+        std::fs::write(classic.join("Vol. 2/Videos/02.wmv"), b"wmv").unwrap();
+        std::fs::write(classic.join("Credits/nced.rmvb"), b"rmvb").unwrap();
+
+        let scanned = scan_local_video_folder(
+            &db,
+            ScanLocalVideoFolderInput {
+                folder_path: root.to_string_lossy().to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!scanned.truncated);
+        assert_eq!(scanned.shows.len(), 5);
+        let titles: Vec<&str> = scanned
+            .shows
+            .iter()
+            .map(|s| s.suggested_title.as_str())
+            .collect();
+        assert_eq!(
+            titles,
+            vec!["Classic OVA", "Film C", "Frieren", "Show A", "Show B"]
+        );
+
+        let show_a_res = scanned
+            .shows
+            .iter()
+            .find(|s| s.suggested_title == "Show A")
+            .unwrap();
+        assert_eq!(show_a_res.key, "dir:2024/Show A");
+        assert_eq!(show_a_res.episodes.len(), 2);
+        assert_eq!(show_a_res.subtitled_count, 2);
+
+        let show_b_res = scanned
+            .shows
+            .iter()
+            .find(|s| s.suggested_title == "Show B")
+            .unwrap();
+        assert_eq!(show_b_res.key, "dir:2024/Show B");
+        assert_eq!(show_b_res.episodes.len(), 1);
+
+        let film_c_res = scanned
+            .shows
+            .iter()
+            .find(|s| s.suggested_title == "Film C")
+            .unwrap();
+        assert_eq!(film_c_res.key, "dir:Movies/Film C");
+        assert_eq!(film_c_res.episodes.len(), 1);
+
+        let frieren_res = scanned
+            .shows
+            .iter()
+            .find(|s| s.suggested_title == "Frieren")
+            .unwrap();
+        assert_eq!(frieren_res.key, "dir:Frieren");
+        assert_eq!(frieren_res.episodes.len(), 1);
+        assert_eq!(frieren_res.episodes[0].file_name, "00001.m2ts");
+
+        let classic_res = scanned
+            .shows
+            .iter()
+            .find(|s| s.suggested_title == "Classic OVA")
+            .unwrap();
+        assert_eq!(classic_res.key, "dir:Completed/Classic OVA");
+        assert_eq!(classic_res.episodes.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn video_folder_scan_follows_symlinks_and_guards_against_cycles_and_broken_links() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("symlink_scan.db")).unwrap();
+        let root = dir.path().join("AnimeRoot");
+        let external = dir.path().join("ExternalDrive");
+        std::fs::create_dir_all(root.join("Real Show")).unwrap();
+        std::fs::create_dir_all(external.join("Linked Show")).unwrap();
+        std::fs::create_dir_all(external.join("LooseVideos")).unwrap();
+
+        std::fs::write(root.join("Real Show/01.mkv"), b"real-ep1").unwrap();
+        std::fs::write(external.join("Linked Show/01.mkv"), b"linked-show-ep1").unwrap();
+        std::fs::write(external.join("LooseVideos/file_ep01.mkv"), b"linked-file-ep1").unwrap();
+
+        // Symlinked show folder
+        symlink(external.join("Linked Show"), root.join("Linked Show")).unwrap();
+        // Duplicate symlink pointing to the same external show folder (must not duplicate!)
+        symlink(external.join("Linked Show"), root.join("Linked Show Alias")).unwrap();
+        // Symlinked video file inside a real show folder
+        let file_show = root.join("Symlinked File Show");
+        std::fs::create_dir_all(&file_show).unwrap();
+        symlink(
+            external.join("LooseVideos/file_ep01.mkv"),
+            file_show.join("ep01.mkv"),
+        )
+        .unwrap();
+        // Deliberate cycles: self-loop, loop back to root, and loop to parent of root
+        symlink(root.join("Real Show"), root.join("Real Show/self_loop")).unwrap();
+        symlink(&root, root.join("Real Show/root_loop")).unwrap();
+        symlink(dir.path(), root.join("Real Show/parent_loop")).unwrap();
+        // Broken symlink (must be skipped safely without aborting scan)
+        symlink(dir.path().join("does-not-exist"), root.join("Broken Link")).unwrap();
+
+        let scanned = scan_local_video_folder(
+            &db,
+            ScanLocalVideoFolderInput {
+                folder_path: root.to_string_lossy().to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!scanned.truncated);
+        assert_eq!(scanned.total_video_count, 3);
+        let titles: Vec<&str> = scanned
+            .shows
+            .iter()
+            .map(|s| s.suggested_title.as_str())
+            .collect();
+        assert_eq!(
+            titles,
+            vec!["Linked Show", "Real Show", "Symlinked File Show"]
+        );
+        assert_eq!(
+            scanned
+                .shows
+                .iter()
+                .find(|s| s.suggested_title == "Symlinked File Show")
+                .unwrap()
+                .episodes[0]
+                .file_size_bytes,
+            b"linked-file-ep1".len() as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn video_folder_scan_skips_bloat_dirs_and_reports_truncation_when_cap_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("bloat_scan.db")).unwrap();
+        let root = dir.path().join("AnimeBloat");
+
+        let frieren = root.join("Frieren");
+        std::fs::create_dir_all(frieren.join("BDMV/STREAM")).unwrap();
+        std::fs::create_dir_all(frieren.join("BDMV/CLIPINF")).unwrap();
+        std::fs::create_dir_all(frieren.join("BDMV/BACKUP")).unwrap();
+        std::fs::create_dir_all(frieren.join("@eaDir")).unwrap();
+        std::fs::create_dir_all(frieren.join("extrafanart")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/some_pkg")).unwrap();
+
+        std::fs::write(frieren.join("BDMV/STREAM/00001.m2ts"), b"stream").unwrap();
+        // Dummy files inside skipped bloat dirs must be ignored completely
+        std::fs::write(frieren.join("BDMV/CLIPINF/00001.mkv"), b"ignored-clipinf").unwrap();
+        std::fs::write(frieren.join("BDMV/BACKUP/00001.mkv"), b"ignored-backup").unwrap();
+        std::fs::write(frieren.join("@eaDir/thumb.mkv"), b"ignored-eadir").unwrap();
+        std::fs::write(frieren.join("extrafanart/fanart.mkv"), b"ignored-fanart").unwrap();
+        std::fs::write(
+            root.join("node_modules/some_pkg/demo.mp4"),
+            b"ignored-node-modules",
+        )
+        .unwrap();
+
+        let scanned = scan_local_video_folder(
+            &db,
+            ScanLocalVideoFolderInput {
+                folder_path: root.to_string_lossy().to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!scanned.truncated);
+        assert_eq!(scanned.shows.len(), 1);
+        assert_eq!(scanned.shows[0].suggested_title, "Frieren");
+        assert_eq!(scanned.total_video_count, 1);
+        assert_eq!(scanned.shows[0].episodes[0].file_name, "00001.m2ts");
+
+        // Verify entry cap triggers truncated = true cleanly
+        let limited = scan_video_folder_fs_with_limit(&root.to_string_lossy(), 2).unwrap();
+        assert!(limited.truncated);
+        assert_eq!(limited.scanned_entries, 2);
     }
 }

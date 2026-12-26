@@ -235,16 +235,17 @@ fn infer_category_from_content_type(
     content_type: &str,
     default_activity_type: Option<&str>,
 ) -> MediaCategory {
-    let trimmed = content_type.trim();
-    if trimmed.eq_ignore_ascii_case("livestream") {
-        MediaCategory::Watching
-    } else if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
-        default_activity_type
-            .and_then(|s| MediaCategory::from_db(s).ok())
-            .unwrap_or(MediaCategory::Reading)
-    } else {
-        MediaCategory::infer_from_subcategory(trimmed)
-    }
+    resolve_optional_category_update(content_type, default_activity_type)
+        .unwrap_or(MediaCategory::Reading)
+}
+
+fn resolve_optional_category_update(
+    content_type: &str,
+    default_activity_type: Option<&str>,
+) -> Option<MediaCategory> {
+    default_activity_type
+        .and_then(|s| MediaCategory::from_db(s).ok())
+        .or_else(|| MediaCategory::infer_default_from_subcategory(content_type))
 }
 
 fn extract_multipart_boundary(content_type: &str) -> Option<String> {
@@ -566,22 +567,11 @@ async fn upsert_media(
                 } else {
                     crate::db::library::normalize_and_serialize_extra_data(&merged_extra)?
                 };
-                let new_cat =
-                    if !trimmed_ct.is_empty() && !trimmed_ct.eq_ignore_ascii_case("Unknown") {
-                        Some(
-                            infer_category_from_content_type(
-                                trimmed_ct,
-                                input.default_activity_type.as_deref(),
-                            )
-                            .as_str(),
-                        )
-                    } else {
-                        input
-                            .default_activity_type
-                            .as_deref()
-                            .and_then(|s| MediaCategory::from_db(s).ok())
-                            .map(|c| c.as_str())
-                    };
+                let new_cat = resolve_optional_category_update(
+                    trimmed_ct,
+                    input.default_activity_type.as_deref(),
+                )
+                .map(|c| c.as_str());
                 conn.execute(
                     "UPDATE works SET
                         subcategory = COALESCE(NULLIF(?2, ''), subcategory),
@@ -711,22 +701,11 @@ async fn update_media(
             let now = chrono::Utc::now().timestamp_millis();
             let title = input.title.trim();
             let trimmed_ct = input.content_type.trim();
-            let new_cat =
-                if !trimmed_ct.is_empty() && !trimmed_ct.eq_ignore_ascii_case("Unknown") {
-                    Some(
-                        infer_category_from_content_type(
-                            trimmed_ct,
-                            input.default_activity_type.as_deref(),
-                        )
-                        .as_str(),
-                    )
-                } else {
-                    input
-                        .default_activity_type
-                        .as_deref()
-                        .and_then(|s| MediaCategory::from_db(s).ok())
-                        .map(|c| c.as_str())
-                };
+            let new_cat = resolve_optional_category_update(
+                trimmed_ct,
+                input.default_activity_type.as_deref(),
+            )
+            .map(|c| c.as_str());
             if !title.is_empty() {
                 conn.execute(
                     "UPDATE works SET
@@ -1238,4 +1217,46 @@ async fn upload_media_cover(
         "path": format!("/api/v1/covers/{sha_ret}"),
         "sha256": sha_ret,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kechimochi_category_inference_respects_explicit_override_and_subcategory_defaults() {
+        // Explicit default_activity_type always wins over inferred subcategory default.
+        assert_eq!(
+            infer_category_from_content_type("Visual Novel", Some("Reading")),
+            MediaCategory::Reading
+        );
+        assert_eq!(
+            resolve_optional_category_update("Video Game", Some("Watching")),
+            Some(MediaCategory::Watching)
+        );
+
+        // When default_activity_type is omitted, infer accurately from content_type.
+        assert_eq!(
+            infer_category_from_content_type("Video Game", None),
+            MediaCategory::Playing
+        );
+        assert_eq!(
+            infer_category_from_content_type("Visual Novel", None),
+            MediaCategory::Playing
+        );
+        assert_eq!(
+            infer_category_from_content_type("Audiobook", None),
+            MediaCategory::Listening
+        );
+        assert_eq!(
+            infer_category_from_content_type("Livestream", None),
+            MediaCategory::Watching
+        );
+
+        // Unknown / unrecognized custom labels return None on update so existing category is preserved,
+        // while defaulting new works to Reading.
+        assert_eq!(resolve_optional_category_update("Unknown", None), None);
+        assert_eq!(resolve_optional_category_update("Nova", None), None);
+        assert_eq!(infer_category_from_content_type("Unknown", None), MediaCategory::Reading);
+    }
 }

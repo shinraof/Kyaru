@@ -170,4 +170,52 @@ describe("diffEngine computeMetadataDiff and buildApplyImportInput", () => {
     expect(plan.units[0].defaultSelected).toBe(false);
     expect(sel.selectedUnitIndices.size).toBe(0);
   });
+
+  it("normalizes proposed category from subcategory and surfaces mismatched existing work category", () => {
+    const misclassifiedGame: WorkDetail = {
+      ...existingWork,
+      work: {
+        ...existingWork.work,
+        category: "Watching",
+        subcategory: "Video Game",
+      },
+    };
+    const incomingGame: ProposedMetadata = {
+      ...proposed,
+      category: "Watching",
+      subcategory: "Video Game",
+      units: [],
+    };
+
+    const plan = computeMetadataDiff(misclassifiedGame, incomingGame);
+    const catRow = plan.scalars.find((s) => s.id === "category");
+    expect(catRow).toBeDefined();
+    expect(catRow?.oldDisplay).toBe("Watching · Video Game");
+    expect(catRow?.newDisplay).toBe("Playing · Video Game");
+    expect(catRow?.changed).toBe(true);
+    expect(catRow?.defaultSelected).toBe(true);
+
+    const sel = defaultDiffSelection(plan);
+    expect(sel.selectedScalars.has("category")).toBe(true);
+
+    const applyInput = buildApplyImportInput(
+      misclassifiedGame,
+      incomingGame,
+      sel,
+      null,
+    );
+    expect(applyInput.category).toBe("Playing");
+    expect(applyInput.subcategory).toBe("Video Game");
+
+    // User can uncheck the category row to preserve their existing category override.
+    sel.selectedScalars.delete("category");
+    const uncheckedInput = buildApplyImportInput(
+      misclassifiedGame,
+      incomingGame,
+      sel,
+      null,
+    );
+    expect(uncheckedInput.category).toBeUndefined();
+    expect(uncheckedInput.subcategory).toBeUndefined();
+  });
 });

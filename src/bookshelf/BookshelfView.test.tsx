@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EpubImportModal } from "../reader/EpubImportModal";
 import { createMockServices } from "../services/mock";
@@ -1022,5 +1022,276 @@ describe("EpubImportModal Bookshelf grouping", () => {
       expect(dlSpy).toHaveBeenCalledWith("u-host-m1");
       expect(onOpenReader).toHaveBeenCalledWith("work-host-manga", "u-host-m1");
     });
+  });
+});
+
+describe("BookshelfView series linking", () => {
+  it("enters selection mode, links 3 separately imported EPUB books into a new series with auto-suggested title, and preserves all 3 bound volumes", async () => {
+    const services = createMockServices();
+    const onOpenReader = vi.fn();
+    const onShelfMutated = vi.fn();
+
+    const seedImportedBook = async (
+      title: string,
+      fileName: string,
+      coverSha: string,
+    ) => {
+      const created = await services.createWork({
+        title,
+        variant: "",
+        category: "Reading",
+        subcategory: "Light Novel",
+        status: "Active",
+        trackingStatus: "Ongoing",
+        language: "Japanese",
+        description: "",
+        coverBlobSha256: coverSha,
+        characterCountTarget: 90_000,
+        unitCountTarget: 1,
+        extraData: {},
+        tagUids: [],
+      });
+      const unit = await services.upsertUnit({
+        workUid: created.work.uid,
+        unitKind: "volume",
+        sortIndex: 1,
+        numberLabel: "1",
+        title: "",
+        characterCount: 90_000,
+        pageCount: 0,
+        durationSeconds: 0,
+        trackingStatus: "Ongoing",
+      });
+      await services.uploadUnitMediaFile(
+        unit.uid,
+        fileName,
+        new TextEncoder().encode(`epub-bytes-${fileName}`),
+      );
+      return { workUid: created.work.uid, unitUid: unit.uid };
+    };
+
+    const b1 = await seedImportedBook("無職転生 1", "mushoku_1.epub", "c1".repeat(32));
+    const b2 = await seedImportedBook("無職転生 2", "mushoku_2.epub", "c2".repeat(32));
+    const b3 = await seedImportedBook("無職転生 3", "mushoku_3.epub", "c3".repeat(32));
+
+    const upsertUnitSpy = vi.spyOn(services, "upsertUnit");
+    const updateWorkSpy = vi.spyOn(services, "updateWork");
+    const mergeWorksSpy = vi.spyOn(services, "mergeWorks");
+
+    render(
+      <BookshelfView
+        services={services}
+        onTitleChange={vi.fn()}
+        onOpenReader={onOpenReader}
+        onShelfMutated={onShelfMutated}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("無職転生 1")).toBeTruthy();
+      expect(screen.getByText("無職転生 2")).toBeTruthy();
+      expect(screen.getByText("無職転生 3")).toBeTruthy();
+    });
+
+    // Enter selection mode
+    fireEvent.click(screen.getByRole("button", { name: "Select" }));
+    const selectionBar = await screen.findByRole("region", {
+      name: "Selection actions",
+    });
+    expect(within(selectionBar).getByText("0 selected")).toBeTruthy();
+    const linkBtn = within(selectionBar).getByRole("button", {
+      name: "Link to Series",
+    }) as HTMLButtonElement;
+    expect(linkBtn.disabled).toBe(true);
+
+    // Click the 3 imported books to select them (must NOT launch reader)
+    fireEvent.click(screen.getByText("無職転生 2"));
+    fireEvent.click(screen.getByText("無職転生 1"));
+    fireEvent.click(screen.getByText("無職転生 3"));
+
+    expect(onOpenReader).not.toHaveBeenCalled();
+    expect(within(selectionBar).getByText("3 selected")).toBeTruthy();
+    expect(linkBtn.disabled).toBe(false);
+
+    // Open BookshelfSeriesModal
+    fireEvent.click(linkBtn);
+    const dialog = await screen.findByRole("dialog", { name: "Link to Series" });
+
+    // Auto-suggested series title strips volume numbers
+    const nameInput = within(dialog).getByLabelText("Series Name") as HTMLInputElement;
+    expect(nameInput.value).toBe("無職転生");
+
+    // Pick Book 2's cover for the series cover
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Use cover from 無職転生 2" }),
+    );
+
+    // Modal stays 100% stat-free
+    expect(document.body.textContent).not.toMatch(/\b(chars|cph|pph|lookup)\b/i);
+
+    // Confirm New Series creation
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create Series" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Link to Series" })).toBeNull();
+      expect(screen.getByRole("status").textContent).toContain(
+        'Linked 3 books into "無職転生"',
+      );
+    });
+
+    // Vol 1's original book title preserved before rename, anchor renamed, remaining 2 merged
+    expect(upsertUnitSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        uid: b1.unitUid,
+        workUid: b1.workUid,
+        title: "無職転生 1",
+      }),
+    );
+    expect(updateWorkSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        uid: b1.workUid,
+        title: "無職転生",
+        coverBlobSha256: "c2".repeat(32),
+      }),
+    );
+    expect(mergeWorksSpy).toHaveBeenCalledTimes(2);
+    expect(mergeWorksSpy).toHaveBeenNthCalledWith(1, {
+      sourceWorkUid: b2.workUid,
+      targetWorkUid: b1.workUid,
+    });
+    expect(mergeWorksSpy).toHaveBeenNthCalledWith(2, {
+      sourceWorkUid: b3.workUid,
+      targetWorkUid: b1.workUid,
+    });
+    expect(onShelfMutated).toHaveBeenCalledTimes(1);
+
+    // Shelf now shows one unified "無職転生" series card with all 3 books preserved
+    await waitFor(() => {
+      const seriesHeading = screen.getByText("無職転生");
+      expect(seriesHeading).toBeTruthy();
+      const seriesCard = seriesHeading.closest(".group") as HTMLElement;
+      expect(within(seriesCard).getByText("3 books")).toBeTruthy();
+      expect(screen.queryByText("無職転生 1")).toBeNull();
+      expect(screen.queryByText("無職転生 2")).toBeNull();
+      expect(screen.queryByText("無職転生 3")).toBeNull();
+    });
+
+    // Clicking the new series card opens the Volumes view with all 3 bound volumes launchable
+    fireEvent.click(screen.getByText("無職転生"));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Volumes" })).toBeTruthy();
+      expect(screen.getByText("3 volumes")).toBeTruthy();
+      expect(screen.getByText("無職転生 1")).toBeTruthy();
+      expect(screen.getByText("無職転生 2")).toBeTruthy();
+      expect(screen.getByText("無職転生 3")).toBeTruthy();
+    });
+
+    const readButtons = screen.getAllByRole("button", { name: "Read" });
+    expect(readButtons).toHaveLength(3);
+    fireEvent.click(readButtons[1]);
+    expect(onOpenReader).toHaveBeenCalledWith(b1.workUid, b2.unitUid);
+  });
+
+  it("adds a single standalone book to an existing series via the card overflow menu", async () => {
+    const services = createMockServices();
+    const onShelfMutated = vi.fn();
+
+    const extraBook = await services.createWork({
+      title: "本好きの下剋上 4",
+      variant: "",
+      category: "Reading",
+      subcategory: "Light Novel",
+      status: "Active",
+      trackingStatus: "Ongoing",
+      language: "Japanese",
+      description: "",
+      characterCountTarget: 95_000,
+      unitCountTarget: 1,
+      extraData: {},
+      tagUids: [],
+    });
+    const extraUnit = await services.upsertUnit({
+      workUid: extraBook.work.uid,
+      unitKind: "volume",
+      sortIndex: 1,
+      numberLabel: "1",
+      title: "本好きの下剋上 4",
+      characterCount: 95_000,
+      pageCount: 0,
+      durationSeconds: 0,
+      trackingStatus: "Ongoing",
+    });
+    await services.uploadUnitMediaFile(
+      extraUnit.uid,
+      "bookworm_4.epub",
+      new TextEncoder().encode("epub-bytes-bookworm-4"),
+    );
+
+    const mergeWorksSpy = vi.spyOn(services, "mergeWorks");
+
+    render(
+      <BookshelfView
+        services={services}
+        onTitleChange={vi.fn()}
+        onOpenReader={vi.fn()}
+        onShelfMutated={onShelfMutated}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("本好きの下剋上")).toBeTruthy();
+      expect(screen.getByText("本好きの下剋上 4")).toBeTruthy();
+    });
+
+    // Open card overflow menu and click "Add to Series..."
+    fireEvent.click(
+      screen.getByRole("button", { name: "More actions for 本好きの下剋上 4" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Add to Series..." }),
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "Link to Series" });
+
+    // Defaults to Existing Series mode for a single selected book
+    const existingTab = within(dialog).getByRole("tab", {
+      name: "Existing Series",
+    });
+    expect(existingTab.getAttribute("aria-selected")).toBe("true");
+
+    // Search and select "本好きの下剋上"
+    fireEvent.change(within(dialog).getByLabelText("Search existing series"), {
+      target: { value: "本好き" },
+    });
+    fireEvent.click(
+      within(dialog).getByRole("option", { name: /本好きの下剋上/ }),
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Add to Series" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Link to Series" })).toBeNull();
+      expect(screen.getByRole("status").textContent).toContain(
+        'Linked 1 book into "本好きの下剋上"',
+      );
+    });
+
+    expect(mergeWorksSpy).toHaveBeenCalledWith({
+      sourceWorkUid: extraBook.work.uid,
+      targetWorkUid: "work-bookworm",
+    });
+    expect(onShelfMutated).toHaveBeenCalledTimes(1);
+
+    // Standalone card is gone; target series now holds the newly added volume too
+    await waitFor(() => {
+      expect(screen.queryByText("本好きの下剋上 4")).toBeNull();
+    });
+
+    const detail = await services.getWorkDetail("work-bookworm");
+    expect(detail.units.some((u) => u.uid === extraUnit.uid)).toBe(true);
+    expect(
+      detail.units.find((u) => u.uid === extraUnit.uid)?.mediaAssetUri,
+    ).toBeTruthy();
   });
 });

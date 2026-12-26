@@ -269,4 +269,95 @@ describe("WatchView (Watch tab & YouTube yt-dlp import)", () => {
       ).toBeTruthy();
     });
   });
+
+  it("renders all shows from a large folder scan, shows a calm truncation notice, and filters without losing selection", async () => {
+    const services = createMockServices();
+    const shows = Array.from({ length: 25 }, (_, i) => {
+      const idx = String(i + 1).padStart(2, "0");
+      const title = i === 18 ? "Sousou no Frieren" : `Anime Series ${idx}`;
+      const folderPath =
+        i === 18
+          ? `/mnt/Anime/2024/${title}`
+          : `/mnt/Anime/Archive/${title}`;
+      return {
+        key: `dir:${i === 18 ? "2024" : "Archive"}/${title}`,
+        suggestedTitle: title,
+        subcategory: "Anime",
+        folderPath,
+        matchedWorkUid: null,
+        matchedWorkTitle: null,
+        subtitledCount: 1,
+        episodes: [
+          {
+            videoPath: `${folderPath}/01.mkv`,
+            fileName: "01.mkv",
+            relativePath: `${i === 18 ? "2024" : "Archive"}/${title}/01.mkv`,
+            fileSizeBytes: 512_000_000,
+            episodeNumber: 1,
+            seasonNumber: null,
+            numberLabel: "Ep. 1",
+            title: "01",
+            sortIndex: 0,
+            subtitlePath: `${folderPath}/01.ja.ass`,
+            subtitleFileName: "01.ja.ass",
+            alreadyImportedUnitUid: null,
+          },
+        ],
+      };
+    });
+
+    vi.spyOn(services, "scanLocalVideoFolder").mockResolvedValue({
+      rootFolderPath: "/mnt/Anime",
+      shows,
+      totalVideoCount: 25,
+      totalSubtitleCount: 25,
+      matchedSubtitleCount: 25,
+      unmatchedSubtitles: [],
+      truncated: true,
+      scannedEntries: 500_000,
+    });
+
+    render(<WatchView services={services} onOpenPlayer={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Watch" })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getAllByRole("button", { name: /Import Video/i })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /Local Folder/i }));
+
+    const pathInput = screen.getByLabelText("Local video folder path");
+    fireEvent.change(pathInput, { target: { value: "/mnt/Anime" } });
+    fireEvent.click(screen.getByRole("button", { name: /Scan Folder/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/^25 shows$/i)).toBeTruthy();
+      expect(screen.getByText(/Scan reached the safety entry limit/i)).toBeTruthy();
+      expect(screen.getByText(/500,000 entries scanned/i)).toBeTruthy();
+    });
+
+    // All 25 shows rendered (first, middle, last) and all selected
+    expect(screen.getByLabelText("Select show Anime Series 01")).toBeTruthy();
+    expect(screen.getByLabelText("Select show Sousou no Frieren")).toBeTruthy();
+    expect(screen.getByLabelText("Select show Anime Series 25")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /Import 25 Shows \(25 Episodes\)/i }),
+    ).toBeTruthy();
+
+    // Quick search filter appears when >10 shows and filters by title/folder without dropping selections
+    const filterInput = screen.getByLabelText("Filter detected shows");
+    fireEvent.change(filterInput, { target: { value: "2024" } });
+
+    expect(screen.getByText("1/25")).toBeTruthy();
+    expect(screen.getByLabelText("Select show Sousou no Frieren")).toBeTruthy();
+    expect(screen.queryByLabelText("Select show Anime Series 01")).toBeNull();
+    // Total selected count still includes all 25 selected shows
+    expect(
+      screen.getByRole("button", { name: /Import 25 Shows \(25 Episodes\)/i }),
+    ).toBeTruthy();
+
+    // Clearing filter restores all 25 shows
+    fireEvent.click(screen.getByLabelText("Clear show filter"));
+    expect(screen.getByLabelText("Select show Anime Series 01")).toBeTruthy();
+    expect(screen.getByLabelText("Select show Anime Series 25")).toBeTruthy();
+  });
 });

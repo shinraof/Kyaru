@@ -1217,7 +1217,12 @@ fn parse_activity_csv(csv_content: &str) -> Result<Vec<ParsedActivityCsvRow>, Db
             default_activity_raw
         };
         let category = if chosen_activity.trim().is_empty() {
-            MediaCategory::Reading
+            let subcat_hint = get_first_cell(
+                &col_idx,
+                &rec,
+                &["subcategory", "content type", "content_type", "type"],
+            );
+            MediaCategory::infer_from_subcategory(&subcat_hint)
         } else {
             MediaCategory::from_db(chosen_activity.trim()).map_err(DbError::Validation)?
         };
@@ -1959,5 +1964,27 @@ Brand New Work,,Watching,Anime,Active,Ongoing,Japanese,Fresh anime,0,12,genre:Ac
         assert_eq!(session_count, 3);
         assert_eq!(zero_dur_chars, 81);
         assert_eq!(marker_notes, "[GSM sync:abc:456]");
+    }
+
+    #[tokio::test]
+    async fn media_csv_infers_default_category_from_subcategory_and_respects_explicit_override() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("csv_cat.db")).unwrap();
+        let csv_data = concat!(
+            "Title,Category,Content Type\n",
+            "\"Persona 5 Royal\",,Video Game\n",
+            "\"Kiki Audiobook\",,Audiobook\n",
+            "\"Umineko\",Reading,Visual Novel\n",
+        );
+
+        let c = csv_data.to_string();
+        let analysis = db
+            .read(move |conn| analyze_media_csv(conn, &c))
+            .await
+            .unwrap();
+        assert_eq!(analysis.new_rows.len(), 3);
+        assert_eq!(analysis.new_rows[0].incoming.category, MediaCategory::Playing);
+        assert_eq!(analysis.new_rows[1].incoming.category, MediaCategory::Listening);
+        assert_eq!(analysis.new_rows[2].incoming.category, MediaCategory::Reading);
     }
 }

@@ -828,6 +828,66 @@ fn pick_richer_reader_progress_json(target_raw: &str, source_raw: &str) -> Strin
     target_raw.to_string()
 }
 
+fn non_empty_trimmed(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn unit_has_bound_media(unit: &Unit) -> bool {
+    non_empty_trimmed(unit.media_asset_sha256.as_deref()).is_some()
+        || non_empty_trimmed(unit.media_asset_uri.as_deref()).is_some()
+}
+
+fn units_have_distinct_bound_media(tgt: &Unit, src: &Unit) -> bool {
+    let tgt_sha = non_empty_trimmed(tgt.media_asset_sha256.as_deref());
+    let src_sha = non_empty_trimmed(src.media_asset_sha256.as_deref());
+    let tgt_uri = non_empty_trimmed(tgt.media_asset_uri.as_deref());
+    let src_uri = non_empty_trimmed(src.media_asset_uri.as_deref());
+
+    let tgt_has_media = tgt_sha.is_some() || tgt_uri.is_some();
+    let src_has_media = src_sha.is_some() || src_uri.is_some();
+    if !tgt_has_media || !src_has_media {
+        return false;
+    }
+
+    match (tgt_sha, src_sha) {
+        (Some(t), Some(s)) => !t.eq_ignore_ascii_case(s),
+        _ => match (tgt_uri, src_uri) {
+            (Some(t), Some(s)) => t != s,
+            _ => true,
+        },
+    }
+}
+
+fn next_non_colliding_number_label(existing_labels: &HashSet<String>, src_label: &str) -> String {
+    let trimmed = src_label.trim();
+    let lower = trimmed.to_lowercase();
+    if !trimmed.is_empty() && !existing_labels.contains(&lower) {
+        return trimmed.to_string();
+    }
+
+    let uses_vol_prefix = lower.starts_with("vol.") || lower.starts_with("vol ");
+    let mut n = 1usize;
+    loop {
+        let candidate = if uses_vol_prefix {
+            format!("Vol. {n}")
+        } else {
+            n.to_string()
+        };
+        let key = candidate.to_lowercase();
+        let alt_vol_dot = format!("vol. {n}");
+        let alt_vol_sp = format!("vol {n}");
+        let plain_num = n.to_string();
+        if !existing_labels.contains(&key)
+            && !existing_labels.contains(&alt_vol_dot)
+            && !existing_labels.contains(&alt_vol_sp)
+            && !existing_labels.contains(&plain_num)
+        {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 pub fn merge_works(
     conn: &mut Connection,
     device_id: &str,
@@ -986,6 +1046,26 @@ pub fn merge_works(
     )?;
 
     // Merge or move source units onto target.
+    let target_initial_units: Vec<Unit> = {
+        let mut stmt = tx.prepare(
+            "SELECT * FROM units WHERE work_id = ?1 ORDER BY sort_index ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![target.id], unit_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let target_initial_unit_count = target_initial_units.len();
+    let mut target_single_unit_title_filled = false;
+    let mut labels_by_kind: HashMap<String, HashSet<String>> = HashMap::new();
+    for tu in &target_initial_units {
+        let lbl = tu.number_label.trim().to_lowercase();
+        if !lbl.is_empty() {
+            labels_by_kind
+                .entry(tu.unit_kind.as_str().to_string())
+                .or_default()
+                .insert(lbl);
+        }
+    }
+
     let max_sort: i64 = tx.query_row(
         "SELECT COALESCE(MAX(sort_index), -1) FROM units WHERE work_id = ?1",
         params![target.id],
@@ -1000,6 +1080,7 @@ pub fn merge_works(
         let rows = stmt.query_map(params![source.id], unit_from_row)?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
+    let source_unit_count = source_units.len();
 
     let mut moved_units = 0usize;
     let mut merged_units = 0usize;
@@ -1019,7 +1100,13 @@ pub fn merge_works(
             )
             .optional()?;
 
-        if let Some(tgt_unit) = matching_target {
+        let can_coalesce = matching_target
+            .as_ref()
+            .map(|tgt_unit| !units_have_distinct_bound_media(tgt_unit, &src_unit))
+            .unwrap_or(false);
+
+        if can_coalesce {
+            let tgt_unit = matching_target.expect("can_coalesce implies matching_target");
             let next_chars = tgt_unit.character_count.max(src_unit.character_count);
             let next_pages = tgt_unit.page_count.max(src_unit.page_count);
             let next_dur = tgt_unit.duration_seconds.max(src_unit.duration_seconds);
@@ -1125,14 +1212,105 @@ pub fn merge_works(
             tx.execute("DELETE FROM units WHERE id = ?1", params![src_unit.id])?;
             merged_units += 1;
         } else {
+            // If target originally had a single untitled unit and we're adding distinct media
+            // volumes into it, preserve target's readable title on that unit without clobbering
+            // any existing non-empty title.
+            if !target_single_unit_title_filled
+                && target_initial_unit_count == 1
+                && !target.title.trim().is_empty()
+                && (matching_target.is_some() || unit_has_bound_media(&src_unit))
+            {
+                if let Some(only_tgt) = target_initial_units.first() {
+                    if only_tgt.title.trim().is_empty() {
+                        tx.execute(
+                            "UPDATE units
+                             SET title = ?2, updated_at = ?3, updated_by_device_id = ?4
+                             WHERE id = ?1",
+                            params![only_tgt.id, target.title.trim(), now, device_id],
+                        )?;
+                        target_single_unit_title_filled = true;
+                    }
+                }
+            }
+
+            let moved_title = if src_unit.title.trim().is_empty()
+                && !source.title.trim().is_empty()
+                && source.title.trim() != target.title.trim()
+            {
+                source.title.trim().to_string()
+            } else {
+                src_unit.title.clone()
+            };
+
+            let kind_labels = labels_by_kind
+                .entry(src_unit.unit_kind.as_str().to_string())
+                .or_default();
+            let src_label_trimmed = src_unit.number_label.trim();
+            let src_label_lower = src_label_trimmed.to_lowercase();
+            let label_collides =
+                !src_label_trimmed.is_empty() && kind_labels.contains(&src_label_lower);
+            let tuple_exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM units
+                     WHERE work_id = ?1 AND unit_kind = ?2 AND number_label = ?3 AND title = ?4",
+                    params![
+                        target.id,
+                        src_unit.unit_kind.as_str(),
+                        src_unit.number_label,
+                        moved_title,
+                    ],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+
+            let moved_number_label = if (label_collides
+                && (matching_target.is_some() || unit_has_bound_media(&src_unit)))
+                || tuple_exists
+            {
+                next_non_colliding_number_label(kind_labels, &src_unit.number_label)
+            } else {
+                src_unit.number_label.clone()
+            };
+            if !moved_number_label.trim().is_empty() {
+                kind_labels.insert(moved_number_label.trim().to_lowercase());
+            }
+
+            let moved_cover = src_unit
+                .cover_blob_sha256
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .or_else(|| {
+                    if source_unit_count == 1 {
+                        source
+                            .cover_blob_sha256
+                            .as_ref()
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                    } else {
+                        None
+                    }
+                });
+
             tx.execute(
                 "UPDATE units
-                 SET work_id = ?1, work_uid = ?2, sort_index = ?3, updated_at = ?4, updated_by_device_id = ?5
-                 WHERE id = ?6",
+                 SET work_id = ?1,
+                     work_uid = ?2,
+                     sort_index = ?3,
+                     number_label = ?4,
+                     title = ?5,
+                     cover_blob_sha256 = ?6,
+                     updated_at = ?7,
+                     updated_by_device_id = ?8
+                 WHERE id = ?9",
                 params![
                     target.id,
                     target.uid,
                     next_sort_index,
+                    moved_number_label,
+                    moved_title,
+                    moved_cover,
                     now,
                     device_id,
                     src_unit.id,
@@ -3187,5 +3365,345 @@ mod tests {
             Some(r#"{"key":"k6","source":"s6"}"#)
         );
         assert!(!m4.target_work.work.extra_data.contains_key(GSM_SYNC_ALIASES_KEY));
+    }
+
+    #[tokio::test]
+    async fn merge_works_preserves_all_distinct_epub_books_when_linking_into_series() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("kyaru.db")).expect("open db");
+        let dev = db.device_id().to_string();
+
+        let prog1 = r#"{"schemaVersion":1,"activeSurface":"epub","percentComplete":100,"updatedAt":1000,"epub":{"bookmark":{"chapterIndex":12,"progress":1.0,"characterCount":95000},"highlights":[{"id":"h1","text":"異世界転生","color":"yellow","note":"vol1 note"}]}}"#;
+        let prog2 = r#"{"schemaVersion":1,"activeSurface":"epub","percentComplete":45,"updatedAt":2000,"epub":{"bookmark":{"chapterIndex":5,"progress":0.45,"characterCount":41000},"highlights":[{"id":"h2","text":"魔術の修行","color":"blue","note":"vol2 note"}]}}"#;
+        let prog3 = r#"{"schemaVersion":1,"activeSurface":"epub","percentComplete":10,"updatedAt":3000,"epub":{"bookmark":{"chapterIndex":1,"progress":0.1,"characterCount":9000},"highlights":[{"id":"h3","text":"旅立ち","color":"green","note":"vol3 note"}]}}"#;
+
+        let (w1_uid, w2_uid, w3_uid, u1_uid, u2_uid, u3_uid) = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| {
+                    let seed_book = |conn: &mut Connection,
+                                     title: &str,
+                                     cover_char: &str,
+                                     uri: &str,
+                                     sha_char: &str,
+                                     prog: &str,
+                                     gsm_key: &str|
+                     -> Result<(String, String), DbError> {
+                        let work = create_work(
+                            conn,
+                            &dev,
+                            CreateWorkInput {
+                                title: title.into(),
+                                variant: "".into(),
+                                category: MediaCategory::Reading,
+                                subcategory: "Light Novel".into(),
+                                status: WorkStatus::Active,
+                                tracking_status: TrackingStatus::Ongoing,
+                                language: "Japanese".into(),
+                                description: "".into(),
+                                cover_blob_sha256: Some(cover_char.repeat(64)),
+                                character_count_target: 95_000,
+                                unit_count_target: 1,
+                                extra_data: BTreeMap::from([(
+                                    "gsm_sync".into(),
+                                    format!(r#"{{"key":"{gsm_key}","source":"epub"}}"#),
+                                )]),
+                                tag_uids: vec![],
+                            },
+                        )?;
+                        let unit = upsert_unit(
+                            conn,
+                            &dev,
+                            UpsertUnitInput {
+                                uid: None,
+                                work_uid: work.work.uid.clone(),
+                                unit_kind: UnitKind::Volume,
+                                sort_index: 0,
+                                number_label: "Vol. 1".into(),
+                                title: "".into(),
+                                character_count: 95_000,
+                                page_count: 0,
+                                duration_seconds: 0,
+                                cover_blob_sha256: None,
+                                tracking_status: TrackingStatus::Ongoing,
+                            },
+                        )?;
+                        conn.execute(
+                            "UPDATE units
+                             SET media_asset_uri = ?1, media_asset_sha256 = ?2, reader_progress_json = ?3
+                             WHERE id = ?4",
+                            params![uri, sha_char.repeat(64), prog, unit.id],
+                        )?;
+                        Ok((work.work.uid, unit.uid))
+                    };
+
+                    let (w1, u1) = seed_book(
+                        conn,
+                        "無職転生 1",
+                        "1",
+                        "managed://mushoku_1.epub",
+                        "a",
+                        prog1,
+                        "mushoku-1",
+                    )?;
+                    let (w2, u2) = seed_book(
+                        conn,
+                        "無職転生 2",
+                        "2",
+                        "managed://mushoku_2.epub",
+                        "b",
+                        prog2,
+                        "mushoku-2",
+                    )?;
+                    let (w3, u3) = seed_book(
+                        conn,
+                        "無職転生 3",
+                        "3",
+                        "managed://mushoku_3.epub",
+                        "c",
+                        prog3,
+                        "mushoku-3",
+                    )?;
+                    Ok((w1, w2, w3, u1, u2, u3))
+                }
+            })
+            .await
+            .expect("seed 3 separately imported EPUB books");
+
+        // Merge Book 2 into Book 1
+        let m1 = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                let s = w2_uid.clone();
+                let t = w1_uid.clone();
+                move |conn| {
+                    merge_works(
+                        conn,
+                        &dev,
+                        MergeWorksInput {
+                            source_work_uid: s,
+                            target_work_uid: t,
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("merge book 2 into book 1");
+        assert_eq!(m1.moved_units, 1);
+        assert_eq!(m1.merged_units, 0);
+        assert_eq!(m1.target_work.units.len(), 2);
+
+        // Merge Book 3 into Book 1
+        let m2 = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                let s = w3_uid.clone();
+                let t = w1_uid.clone();
+                move |conn| {
+                    merge_works(
+                        conn,
+                        &dev,
+                        MergeWorksInput {
+                            source_work_uid: s,
+                            target_work_uid: t,
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("merge book 3 into book 1");
+        assert_eq!(m2.moved_units, 1);
+        assert_eq!(m2.merged_units, 0);
+
+        let units = &m2.target_work.units;
+        assert_eq!(units.len(), 3, "all 3 distinct EPUB books must be preserved");
+
+        let by_uid = |uid: &str| {
+            units
+                .iter()
+                .find(|u| u.uid == uid)
+                .unwrap_or_else(|| panic!("missing unit {uid}"))
+        };
+
+        let unit1 = by_uid(&u1_uid);
+        let unit2 = by_uid(&u2_uid);
+        let unit3 = by_uid(&u3_uid);
+
+        // All 3 media files, hashes, and progress/highlights preserved verbatim
+        assert_eq!(unit1.media_asset_uri.as_deref(), Some("managed://mushoku_1.epub"));
+        assert_eq!(unit2.media_asset_uri.as_deref(), Some("managed://mushoku_2.epub"));
+        assert_eq!(unit3.media_asset_uri.as_deref(), Some("managed://mushoku_3.epub"));
+        assert_eq!(unit1.media_asset_sha256.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(unit2.media_asset_sha256.as_deref(), Some("b".repeat(64).as_str()));
+        assert_eq!(unit3.media_asset_sha256.as_deref(), Some("c".repeat(64).as_str()));
+        assert_eq!(unit1.reader_progress_json, prog1);
+        assert_eq!(unit2.reader_progress_json, prog2);
+        assert_eq!(unit3.reader_progress_json, prog3);
+
+        // Readable unit titles preserved and non-colliding volume labels assigned
+        assert_eq!(unit1.title, "無職転生 1");
+        assert_eq!(unit2.title, "無職転生 2");
+        assert_eq!(unit3.title, "無職転生 3");
+        assert_eq!(unit1.number_label, "Vol. 1");
+        assert_eq!(unit2.number_label, "Vol. 2");
+        assert_eq!(unit3.number_label, "Vol. 3");
+        assert!(unit1.sort_index < unit2.sort_index && unit2.sort_index < unit3.sort_index);
+
+        // Single-unit covers preserved on moved volumes & series keeps target cover
+        assert_eq!(
+            m2.target_work.work.cover_blob_sha256.as_deref(),
+            Some("1".repeat(64).as_str())
+        );
+        assert_eq!(unit2.cover_blob_sha256.as_deref(), Some("2".repeat(64).as_str()));
+        assert_eq!(unit3.cover_blob_sha256.as_deref(), Some("3".repeat(64).as_str()));
+
+        // GSM sync primary + aliases preserved across all 3 books
+        assert_eq!(
+            m2.target_work.work.extra_data.get(GSM_SYNC_KEY).map(String::as_str),
+            Some(r#"{"key":"mushoku-1","source":"epub"}"#)
+        );
+        let aliases = extract_gsm_sync_aliases(&m2.target_work.work.extra_data);
+        assert_eq!(
+            aliases,
+            vec![
+                r#"{"key":"mushoku-2","source":"epub"}"#,
+                r#"{"key":"mushoku-3","source":"epub"}"#,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_works_preserves_distinct_uri_without_sha_and_coalesces_same_sha() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("kyaru.db")).expect("open db");
+        let dev = db.device_id().to_string();
+
+        let (wa_uid, wb_uid, wc_uid, wd_uid) = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| {
+                    let make = |conn: &mut Connection,
+                                title: &str,
+                                uri: &str,
+                                sha: Option<String>,
+                                prog: &str|
+                     -> Result<String, DbError> {
+                        let w = create_work(
+                            conn,
+                            &dev,
+                            CreateWorkInput {
+                                title: title.into(),
+                                variant: "".into(),
+                                category: MediaCategory::Reading,
+                                subcategory: "Manga".into(),
+                                status: WorkStatus::Active,
+                                tracking_status: TrackingStatus::Ongoing,
+                                language: "Japanese".into(),
+                                description: "".into(),
+                                cover_blob_sha256: None,
+                                character_count_target: 0,
+                                unit_count_target: 1,
+                                extra_data: BTreeMap::new(),
+                                tag_uids: vec![],
+                            },
+                        )?;
+                        let u = upsert_unit(
+                            conn,
+                            &dev,
+                            UpsertUnitInput {
+                                uid: None,
+                                work_uid: w.work.uid.clone(),
+                                unit_kind: UnitKind::Volume,
+                                sort_index: 0,
+                                number_label: "1".into(),
+                                title: "Same Generic Title".into(),
+                                character_count: 0,
+                                page_count: 180,
+                                duration_seconds: 0,
+                                cover_blob_sha256: None,
+                                tracking_status: TrackingStatus::Ongoing,
+                            },
+                        )?;
+                        conn.execute(
+                            "UPDATE units
+                             SET media_asset_uri = ?1, media_asset_sha256 = ?2, reader_progress_json = ?3
+                             WHERE id = ?4",
+                            params![uri, sha, prog, u.id],
+                        )?;
+                        Ok(w.work.uid)
+                    };
+
+                    let wa = make(conn, "Manga A", "/manga/vol1.cbz", None, r#"{"schemaVersion":1,"percentComplete":20,"updatedAt":100}"#)?;
+                    let wb = make(conn, "Manga B", "/manga/vol2.cbz", None, r#"{"schemaVersion":1,"percentComplete":60,"updatedAt":200}"#)?;
+                    let same_sha = "f".repeat(64);
+                    let wc = make(conn, "Same Copy A", "/manga/copy1.cbz", Some(same_sha.clone()), r#"{"schemaVersion":1,"percentComplete":15,"updatedAt":100}"#)?;
+                    let wd = make(conn, "Same Copy B", "/manga/copy2.cbz", Some(same_sha), r#"{"schemaVersion":1,"percentComplete":85,"updatedAt":500}"#)?;
+                    Ok((wa, wb, wc, wd))
+                }
+            })
+            .await
+            .expect("seed works");
+
+        // Distinct URIs without SHA -> MUST NOT coalesce
+        let res_distinct = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| {
+                    merge_works(
+                        conn,
+                        &dev,
+                        MergeWorksInput {
+                            source_work_uid: wb_uid,
+                            target_work_uid: wa_uid,
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("merge distinct uri works");
+        assert_eq!(res_distinct.moved_units, 1);
+        assert_eq!(res_distinct.merged_units, 0);
+        assert_eq!(res_distinct.target_work.units.len(), 2);
+        let uris: HashSet<_> = res_distinct
+            .target_work
+            .units
+            .iter()
+            .filter_map(|u| u.media_asset_uri.as_deref())
+            .collect();
+        assert!(uris.contains("/manga/vol1.cbz"));
+        assert!(uris.contains("/manga/vol2.cbz"));
+        let labels: Vec<_> = res_distinct
+            .target_work
+            .units
+            .iter()
+            .map(|u| u.number_label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["1", "2"]);
+
+        // Identical SHA -> coalesces into 1 unit and keeps richer progress
+        let res_same = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| {
+                    merge_works(
+                        conn,
+                        &dev,
+                        MergeWorksInput {
+                            source_work_uid: wd_uid,
+                            target_work_uid: wc_uid,
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("merge identical sha works");
+        assert_eq!(res_same.moved_units, 0);
+        assert_eq!(res_same.merged_units, 1);
+        assert_eq!(res_same.target_work.units.len(), 1);
+        let prog = crate::media_assets::parse_unit_progress(
+            &res_same.target_work.units[0].reader_progress_json,
+        );
+        assert_eq!(prog.updated_at, 500);
+        assert!((prog.percent_complete - 85.0).abs() < 1e-6);
     }
 }
