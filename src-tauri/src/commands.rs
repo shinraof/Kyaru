@@ -1699,6 +1699,95 @@ pub async fn import_local_video_cmd(
 }
 
 #[tauri::command]
+pub async fn pick_local_folder(
+    app: tauri::AppHandle,
+    title: Option<String>,
+) -> Result<Option<String>, DbError> {
+    let dialog_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Select Folder")
+        .to_string();
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gtk::prelude::{FileChooserExt, NativeDialogExt};
+        use tauri::Manager;
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        let app_for_main = app.clone();
+        app.run_on_main_thread(move || {
+            let parent = app_for_main
+                .get_webview_window("main")
+                .and_then(|w| w.gtk_window().ok());
+            let chooser = gtk::FileChooserNative::new(
+                Some(&dialog_title),
+                parent.as_ref(),
+                gtk::FileChooserAction::SelectFolder,
+                Some("Select"),
+                Some("Cancel"),
+            );
+            chooser.set_modal(true);
+            chooser.set_select_multiple(false);
+
+            let tx_cell = RefCell::new(Some(tx));
+            let holder: Rc<RefCell<Option<gtk::FileChooserNative>>> =
+                Rc::new(RefCell::new(Some(chooser.clone())));
+            let holder_cb = Rc::clone(&holder);
+
+            chooser.connect_response(move |dlg, resp| {
+                let picked = if resp == gtk::ResponseType::Accept {
+                    dlg.filename().map(|p| p.to_string_lossy().to_string())
+                } else {
+                    None
+                };
+                if let Some(sender) = tx_cell.borrow_mut().take() {
+                    let _ = sender.send(picked);
+                }
+                dlg.destroy();
+                holder_cb.borrow_mut().take();
+            });
+            chooser.show();
+        })
+        .map_err(|e| DbError::Validation(format!("Failed to open folder picker: {e}")))?;
+
+        rx.await
+            .map_err(|_| DbError::Validation("Folder picker channel closed".into()))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        let handle = rfd::AsyncFileDialog::new()
+            .set_title(&dialog_title)
+            .pick_folder()
+            .await;
+        Ok(handle.map(|h| h.path().to_string_lossy().to_string()))
+    }
+}
+
+#[tauri::command]
+pub async fn scan_local_video_folder(
+    db: State<'_, DbHandle>,
+    input: crate::video::ScanLocalVideoFolderInput,
+) -> Result<crate::video::ScannedVideoFolderResult, DbError> {
+    crate::video::scan_local_video_folder(db.inner(), input).await
+}
+
+#[tauri::command]
+pub async fn import_scanned_video_shows(
+    db: State<'_, DbHandle>,
+    media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    input: crate::video::ImportScannedVideoShowsInput,
+) -> Result<crate::video::ImportScannedVideoShowsResult, DbError> {
+    crate::video::import_scanned_video_shows(db.inner(), media_store.inner(), input).await
+}
+
+#[tauri::command]
 pub async fn check_ytdlp_status_cmd() -> crate::video::YtdlpStatus {
     crate::video::check_ytdlp_status().await
 }

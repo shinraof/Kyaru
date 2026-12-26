@@ -1,9 +1,14 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Download,
   Film,
+  FolderOpen,
+  FolderSearch,
+  Link2,
   Loader2,
   Magnet,
   Play,
@@ -17,7 +22,12 @@ import {
 import type {
   AppServices,
   ImportMediaServerSeriesResult,
+  ImportScannedVideoShowsInput,
+  ImportScannedVideoShowsResult,
   ImportTorrentResult,
+  ScannedVideoEpisode,
+  ScannedVideoFolderResult,
+  ScannedVideoShow,
   WatchShelfWork,
   YoutubeImportResult,
   YoutubeInspectResult,
@@ -33,6 +43,7 @@ export interface VideoImportModalProps {
   defaultWorkUid?: string | null;
   onClose: () => void;
   onImported: (result: YoutubeImportResult, openImmediately: boolean) => void;
+  onLocalFolderImported?: (result: ImportScannedVideoShowsResult) => void;
   onTorrentImported?: (result: ImportTorrentResult) => void;
   onMediaServerImported?: (result: ImportMediaServerSeriesResult) => void;
   onOpenMediaServerSettings?: () => void;
@@ -40,12 +51,36 @@ export interface VideoImportModalProps {
 
 type ImportTab = "youtube" | "local" | "mediaServer" | "torrent";
 
+interface LocalShowDraft {
+  selected: boolean;
+  workUid: string;
+  title: string;
+  subcategory: string;
+  expanded: boolean;
+  selectedEpisodePaths: Set<string>;
+}
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${Math.round(bytes / (1024 * 1024))} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`;
+  }
+  return `${bytes} B`;
+}
+
 export function VideoImportModal({
   services,
   existingShows,
   defaultWorkUid = null,
   onClose,
   onImported,
+  onLocalFolderImported,
   onTorrentImported,
   onMediaServerImported,
   onOpenMediaServerSettings,
@@ -64,14 +99,16 @@ export function VideoImportModal({
   const [openAfterImport, setOpenAfterImport] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Local video state
-  const [localVideoPath, setLocalVideoPath] = useState("");
-  const [localSubtitlePath, setLocalSubtitlePath] = useState("");
-  const [localWorkUid, setLocalWorkUid] = useState<string>(defaultWorkUid ?? "");
-  const [localWorkTitle, setLocalWorkTitle] = useState("");
-  const [localNumberLabel, setLocalNumberLabel] = useState("");
-  const [localUnitTitle, setLocalUnitTitle] = useState("");
-  const [localSubcategory, setLocalSubcategory] = useState("Anime");
+  // Local folder scan & link state
+  const [folderPath, setFolderPath] = useState("");
+  const [browsingFolder, setBrowsingFolder] = useState(false);
+  const [scanningFolder, setScanningFolder] = useState(false);
+  const [scanResult, setScanResult] = useState<ScannedVideoFolderResult | null>(
+    null,
+  );
+  const [showDrafts, setShowDrafts] = useState<Record<string, LocalShowDraft>>(
+    {},
+  );
 
   useEffect(() => {
     let active = true;
@@ -130,25 +167,190 @@ export function VideoImportModal({
     }
   };
 
-  const handleImportLocal = async (e: FormEvent) => {
+  const runFolderScan = async (targetPath: string) => {
+    const trimmed = targetPath.trim();
+    if (!trimmed) {
+      setError("Select or enter a folder path to scan.");
+      return;
+    }
+    setScanningFolder(true);
+    setError(null);
+    try {
+      const res = await services.scanLocalVideoFolder({ folderPath: trimmed });
+      const nextDrafts: Record<string, LocalShowDraft> = {};
+      for (const show of res.shows) {
+        const prelinkedWorkUid =
+          show.matchedWorkUid ??
+          (res.shows.length === 1 && defaultWorkUid ? defaultWorkUid : "");
+        nextDrafts[show.key] = {
+          selected: show.episodes.length > 0,
+          workUid: prelinkedWorkUid,
+          title: show.suggestedTitle,
+          subcategory: show.subcategory || "Anime",
+          expanded: res.shows.length <= 2,
+          selectedEpisodePaths: new Set(show.episodes.map((ep) => ep.videoPath)),
+        };
+      }
+      setScanResult(res);
+      setShowDrafts(nextDrafts);
+    } catch (err) {
+      setScanResult(null);
+      setShowDrafts({});
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanningFolder(false);
+    }
+  };
+
+  const handleBrowseFolder = async () => {
+    setBrowsingFolder(true);
+    setError(null);
+    try {
+      const picked = await services.pickLocalFolder(
+        "Select video library or show folder",
+      );
+      if (picked && picked.trim()) {
+        setFolderPath(picked);
+        await runFolderScan(picked);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBrowsingFolder(false);
+    }
+  };
+
+  const handleScanFolderSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!localVideoPath.trim()) {
-      setError("Enter a local video file path.");
+    await runFolderScan(folderPath);
+  };
+
+  const updateShowDraft = (
+    showKey: string,
+    updater: (prev: LocalShowDraft) => LocalShowDraft,
+  ) => {
+    setShowDrafts((prev) => {
+      const current = prev[showKey];
+      if (!current) return prev;
+      return { ...prev, [showKey]: updater(current) };
+    });
+  };
+
+  const toggleShowSelected = (show: ScannedVideoShow) => {
+    updateShowDraft(show.key, (draft) => {
+      const nextSelected = !draft.selected;
+      const nextPaths =
+        nextSelected && draft.selectedEpisodePaths.size === 0
+          ? new Set(show.episodes.map((ep) => ep.videoPath))
+          : draft.selectedEpisodePaths;
+      return {
+        ...draft,
+        selected: nextSelected,
+        selectedEpisodePaths: nextPaths,
+      };
+    });
+  };
+
+  const toggleEpisodeSelected = (showKey: string, videoPath: string) => {
+    updateShowDraft(showKey, (draft) => {
+      const nextPaths = new Set(draft.selectedEpisodePaths);
+      if (nextPaths.has(videoPath)) {
+        nextPaths.delete(videoPath);
+      } else {
+        nextPaths.add(videoPath);
+      }
+      return {
+        ...draft,
+        selected: nextPaths.size > 0,
+        selectedEpisodePaths: nextPaths,
+      };
+    });
+  };
+
+  const selectedShowEntries = useMemo(() => {
+    if (!scanResult) return [];
+    return scanResult.shows
+      .map((show) => {
+        const draft = showDrafts[show.key];
+        if (!draft || !draft.selected) return null;
+        const episodes = show.episodes.filter((ep) =>
+          draft.selectedEpisodePaths.has(ep.videoPath),
+        );
+        if (episodes.length === 0) return null;
+        return { show, draft, episodes };
+      })
+      .filter(
+        (
+          entry,
+        ): entry is {
+          show: ScannedVideoShow;
+          draft: LocalShowDraft;
+          episodes: ScannedVideoEpisode[];
+        } => entry !== null,
+      );
+  }, [scanResult, showDrafts]);
+
+  const selectedShowCount = selectedShowEntries.length;
+  const selectedEpisodeCount = selectedShowEntries.reduce(
+    (sum, entry) => sum + entry.episodes.length,
+    0,
+  );
+
+  const allShowsSelected = Boolean(
+    scanResult &&
+      scanResult.shows.length > 0 &&
+      scanResult.shows.every((show) => showDrafts[show.key]?.selected),
+  );
+
+  const handleToggleAllShows = () => {
+    if (!scanResult) return;
+    const selectAll = !allShowsSelected;
+    setShowDrafts((prev) => {
+      const next: Record<string, LocalShowDraft> = { ...prev };
+      for (const show of scanResult.shows) {
+        const draft = next[show.key];
+        if (!draft) continue;
+        next[show.key] = {
+          ...draft,
+          selected: selectAll,
+          selectedEpisodePaths:
+            selectAll && draft.selectedEpisodePaths.size === 0
+              ? new Set(show.episodes.map((ep) => ep.videoPath))
+              : draft.selectedEpisodePaths,
+        };
+      }
+      return next;
+    });
+  };
+
+  const handleImportScannedShows = async () => {
+    if (selectedShowEntries.length === 0) {
+      setError("Select at least one show and episode to import.");
       return;
     }
     setImporting(true);
     setError(null);
     try {
-      const res = await services.importLocalVideo({
-        videoPath: localVideoPath.trim(),
-        subtitlePath: localSubtitlePath.trim() || null,
-        workUid: localWorkUid || null,
-        workTitle: localWorkUid ? null : localWorkTitle.trim() || null,
-        numberLabel: localNumberLabel.trim() || null,
-        unitTitle: localUnitTitle.trim() || null,
-        subcategory: localSubcategory.trim() || "Anime",
-      });
-      onImported(res, openAfterImport);
+      const payload: ImportScannedVideoShowsInput = {
+        shows: selectedShowEntries.map(({ show, draft, episodes }) => ({
+          workUid: draft.workUid || null,
+          title: (draft.title.trim() || show.suggestedTitle).trim(),
+          subcategory: (
+            draft.subcategory.trim() ||
+            show.subcategory ||
+            "Anime"
+          ).trim(),
+          episodes: episodes.map((ep) => ({
+            videoPath: ep.videoPath,
+            numberLabel: ep.numberLabel,
+            title: ep.title,
+            sortIndex: ep.sortIndex,
+            subtitlePath: ep.subtitlePath,
+          })),
+        })),
+      };
+      const res = await services.importScannedVideoShows(payload);
+      onLocalFolderImported?.(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -160,7 +362,7 @@ export function VideoImportModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
       <div
         className={`flex max-h-[90vh] w-full flex-col overflow-hidden rounded-[28px] border border-[var(--border-subtle)] bg-[var(--m3-surface)] shadow-2xl ${
-          tab === "mediaServer" ? "max-w-2xl" : "max-w-xl"
+          tab === "mediaServer" || tab === "local" ? "max-w-2xl" : "max-w-xl"
         }`}
       >
         {/* Header */}
@@ -210,8 +412,8 @@ export function VideoImportModal({
                 : "text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)]"
             }`}
           >
-            <Film className="h-3.5 w-3.5" />
-            Local Video File
+            <FolderOpen className="h-3.5 w-3.5" />
+            Local Folder
           </button>
           <button
             type="button"
@@ -489,119 +691,369 @@ export function VideoImportModal({
               </div>
             </form>
           ) : (
-            <form onSubmit={(e) => void handleImportLocal(e)} className="space-y-4">
-              <label className="block space-y-1">
-                <span className="font-medium text-[var(--m3-on-surface-variant)]">
-                  Local Video Path (.mp4, .webm, .mkv)
-                </span>
-                <input
-                  type="text"
-                  value={localVideoPath}
-                  onChange={(e) => setLocalVideoPath(e.target.value)}
-                  placeholder="/path/to/Frieren_01.mp4"
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3 py-2 font-mono text-xs text-[var(--m3-on-surface)]"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="font-medium text-[var(--m3-on-surface-variant)]">
-                  Subtitle Path (Optional — auto-pairs sibling .srt/.vtt/.ass)
-                </span>
-                <input
-                  type="text"
-                  value={localSubtitlePath}
-                  onChange={(e) => setLocalSubtitlePath(e.target.value)}
-                  placeholder="Leave blank to auto-detect matching subtitle"
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3 py-2 font-mono text-xs text-[var(--m3-on-surface)]"
-                />
-              </label>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <label className="block space-y-1">
-                  <span className="font-medium text-[var(--m3-on-surface-variant)]">
-                    Add to Existing Show
-                  </span>
-                  <select
-                    value={localWorkUid}
-                    onChange={(e) => setLocalWorkUid(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3 py-2 text-xs text-[var(--m3-on-surface)]"
+            <div className="space-y-4">
+              {/* Step 1: Select & Scan Folder */}
+              <form
+                onSubmit={(e) => void handleScanFolderSubmit(e)}
+                className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-[var(--m3-on-surface)]">
+                      1. Select &amp; Scan Folder
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[var(--m3-on-surface-variant)]">
+                      Recursively scans subfolders for videos (.mkv, .mp4, .webm, etc.)
+                      and auto-pairs matching .srt/.ass/.vtt subtitles.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={browsingFolder || scanningFolder || importing}
+                    onClick={() => void handleBrowseFolder()}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--m3-primary-container)] px-4 py-2 text-xs font-semibold text-[var(--m3-on-primary-container)] transition hover:opacity-90 disabled:opacity-50 cursor-pointer"
                   >
-                    <option value="">Create New Show</option>
-                    {existingShows.map((s) => (
-                      <option key={s.uid} value={s.uid}>
-                        {s.title}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                    {browsingFolder ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <FolderOpen className="h-3.5 w-3.5" />
+                    )}
+                    Browse Folder...
+                  </button>
+                </div>
 
-                {!localWorkUid && (
-                  <label className="block space-y-1">
-                    <span className="font-medium text-[var(--m3-on-surface-variant)]">
-                      Show Title
-                    </span>
-                    <input
-                      type="text"
-                      value={localWorkTitle}
-                      onChange={(e) => setLocalWorkTitle(e.target.value)}
-                      placeholder="Auto from filename"
-                      className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3 py-2 text-xs text-[var(--m3-on-surface)]"
-                    />
-                  </label>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <label className="block space-y-1">
-                  <span className="font-medium text-[var(--m3-on-surface-variant)]">
-                    Episode Label
-                  </span>
+                <div className="flex gap-2">
                   <input
                     type="text"
-                    value={localNumberLabel}
-                    onChange={(e) => setLocalNumberLabel(e.target.value)}
-                    placeholder="Ep. 1"
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3 py-2 text-xs text-[var(--m3-on-surface)]"
+                    aria-label="Local video folder path"
+                    value={folderPath}
+                    onChange={(e) => setFolderPath(e.target.value)}
+                    placeholder="/path/to/Videos/Anime"
+                    className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-2 font-mono text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)]/70"
                   />
-                </label>
-                <label className="block space-y-1">
-                  <span className="font-medium text-[var(--m3-on-surface-variant)]">
-                    Episode Title
-                  </span>
-                  <input
-                    type="text"
-                    value={localUnitTitle}
-                    onChange={(e) => setLocalUnitTitle(e.target.value)}
-                    placeholder="Auto from filename"
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3 py-2 text-xs text-[var(--m3-on-surface)]"
-                  />
-                </label>
-                <label className="block space-y-1">
-                  <span className="font-medium text-[var(--m3-on-surface-variant)]">
-                    Subcategory
-                  </span>
-                  <input
-                    type="text"
-                    value={localSubcategory}
-                    onChange={(e) => setLocalSubcategory(e.target.value)}
-                    placeholder="Anime"
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3 py-2 text-xs text-[var(--m3-on-surface)]"
-                  />
-                </label>
-              </div>
+                  <button
+                    type="submit"
+                    disabled={scanningFolder || importing || !folderPath.trim()}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-high)] px-3.5 py-2 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] disabled:opacity-50 cursor-pointer"
+                  >
+                    {scanningFolder ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <FolderSearch className="h-3.5 w-3.5" />
+                    )}
+                    Scan Folder
+                  </button>
+                </div>
+              </form>
 
-              <label className="flex cursor-pointer items-center gap-2 pt-1">
-                <input
-                  type="checkbox"
-                  checked={openAfterImport}
-                  onChange={(e) => setOpenAfterImport(e.target.checked)}
-                  className="accent-[var(--m3-primary)]"
-                />
-                <span className="text-[var(--m3-on-surface)]">
-                  Open in player immediately after import
-                </span>
-              </label>
+              {/* Scanning state */}
+              {scanningFolder && (
+                <div className="flex items-center justify-center gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)]/60 py-10 text-xs text-[var(--m3-on-surface-variant)]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--m3-primary)]" />
+                  <span>Scanning folder and subfolders for episodes &amp; subtitles...</span>
+                </div>
+              )}
 
+              {/* Empty scan result */}
+              {!scanningFolder && scanResult && scanResult.shows.length === 0 && (
+                <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--m3-surface-low)]/60 px-5 py-8 text-center">
+                  <Film className="mx-auto mb-2 h-7 w-7 text-[var(--m3-on-surface-variant)]/50" />
+                  <div className="text-xs font-semibold text-[var(--m3-on-surface)]">
+                    No supported video files found
+                  </div>
+                  <p className="mt-1 text-[11px] text-[var(--m3-on-surface-variant)]">
+                    Checked{" "}
+                    <span className="font-mono">{scanResult.rootFolderPath}</span> and
+                    all subfolders for supported video formats (.mkv, .mp4, .webm, .m4v,
+                    .mov, .avi, .ts).
+                  </p>
+                </div>
+              )}
+
+              {/* Step 2: Review Detected Shows, Episodes & Subtitles */}
+              {!scanningFolder && scanResult && scanResult.shows.length > 0 && (
+                <div className="space-y-3">
+                  {/* Summary Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 py-2.5 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--m3-on-surface)]">
+                      <span>
+                        {scanResult.shows.length}{" "}
+                        {scanResult.shows.length === 1 ? "show" : "shows"}
+                      </span>
+                      <span className="text-[var(--m3-on-surface-variant)]">·</span>
+                      <span>
+                        {scanResult.totalVideoCount}{" "}
+                        {scanResult.totalVideoCount === 1 ? "video" : "videos"}
+                      </span>
+                      <span className="text-[var(--m3-on-surface-variant)]">·</span>
+                      <span className="text-emerald-300">
+                        {scanResult.matchedSubtitleCount} paired{" "}
+                        {scanResult.matchedSubtitleCount === 1
+                          ? "subtitle"
+                          : "subtitles"}
+                      </span>
+                      {scanResult.unmatchedSubtitles.length > 0 && (
+                        <>
+                          <span className="text-[var(--m3-on-surface-variant)]">·</span>
+                          <span className="text-[var(--m3-on-surface-variant)]">
+                            {scanResult.unmatchedSubtitles.length} unmatched
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    {scanResult.shows.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={handleToggleAllShows}
+                        className="text-[11px] font-semibold text-[var(--m3-primary)] hover:underline cursor-pointer"
+                      >
+                        {allShowsSelected ? "Deselect all" : "Select all"}
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Detected Show Cards */}
+                  <div className="space-y-3">
+                    {scanResult.shows.map((show) => {
+                      const draft = showDrafts[show.key];
+                      if (!draft) return null;
+                      const selectedEpCount = show.episodes.filter((ep) =>
+                        draft.selectedEpisodePaths.has(ep.videoPath),
+                      ).length;
+                      const linkedExistingShow = existingShows.find(
+                        (s) => s.uid === draft.workUid,
+                      );
+                      const hasMatchedOptionOutsideShelf = Boolean(
+                        show.matchedWorkUid &&
+                          !existingShows.some((s) => s.uid === show.matchedWorkUid),
+                      );
+                      const displayTitle = linkedExistingShow
+                        ? linkedExistingShow.title
+                        : draft.workUid && draft.workUid === show.matchedWorkUid
+                          ? show.matchedWorkTitle || show.suggestedTitle
+                          : draft.title.trim() || show.suggestedTitle;
+
+                      return (
+                        <div
+                          key={show.key}
+                          className={`rounded-2xl border transition ${
+                            draft.selected
+                              ? "border-[var(--border-subtle)] bg-[var(--m3-surface-low)]"
+                              : "border-[var(--border-subtle)]/60 bg-[var(--m3-surface-low)]/40 opacity-70"
+                          }`}
+                        >
+                          {/* Show Header */}
+                          <div className="flex items-start justify-between gap-3 p-3.5">
+                            <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5">
+                              <input
+                                type="checkbox"
+                                aria-label={`Select show ${show.suggestedTitle}`}
+                                checked={draft.selected}
+                                onChange={() => toggleShowSelected(show)}
+                                className="mt-0.5 accent-[var(--m3-primary)]"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="truncate text-sm font-semibold text-[var(--m3-on-surface)]">
+                                    {displayTitle}
+                                  </span>
+                                  <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[10px] font-medium text-[var(--m3-on-surface-variant)]">
+                                    {selectedEpCount}/{show.episodes.length} ep
+                                    {show.episodes.length === 1 ? "" : "s"}
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                      show.subtitledCount > 0
+                                        ? "bg-emerald-500/15 text-emerald-300"
+                                        : "bg-[var(--m3-surface-high)] text-[var(--m3-on-surface-variant)]"
+                                    }`}
+                                  >
+                                    <Subtitles className="h-3 w-3" />
+                                    {show.subtitledCount}/{show.episodes.length} subs
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--m3-on-surface-variant)]">
+                                  {show.folderPath}
+                                </div>
+                              </div>
+                            </label>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateShowDraft(show.key, (prev) => ({
+                                  ...prev,
+                                  expanded: !prev.expanded,
+                                }))
+                              }
+                              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                            >
+                              {draft.expanded ? (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              )}
+                              Episodes
+                            </button>
+                          </div>
+
+                          {/* Link to Show Controls */}
+                          <div className="grid grid-cols-1 gap-2.5 border-t border-[var(--border-subtle)]/70 px-3.5 py-3 sm:grid-cols-12">
+                            <label className="block space-y-1 sm:col-span-5">
+                              <span className="font-medium text-[11px] text-[var(--m3-on-surface-variant)]">
+                                Link to Show
+                              </span>
+                              <select
+                                aria-label={`Link ${show.suggestedTitle} to show`}
+                                value={draft.workUid}
+                                onChange={(e) =>
+                                  updateShowDraft(show.key, (prev) => ({
+                                    ...prev,
+                                    workUid: e.target.value,
+                                  }))
+                                }
+                                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 text-xs text-[var(--m3-on-surface)]"
+                              >
+                                <option value="">Create new show</option>
+                                {hasMatchedOptionOutsideShelf && show.matchedWorkUid && (
+                                  <option value={show.matchedWorkUid}>
+                                    {show.matchedWorkTitle ?? "Existing show"} (matched)
+                                  </option>
+                                )}
+                                {existingShows.map((existing) => (
+                                  <option key={existing.uid} value={existing.uid}>
+                                    {existing.title}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+
+                            {!draft.workUid ? (
+                              <>
+                                <label className="block space-y-1 sm:col-span-4">
+                                  <span className="font-medium text-[11px] text-[var(--m3-on-surface-variant)]">
+                                    Show Title
+                                  </span>
+                                  <input
+                                    type="text"
+                                    aria-label={`Show title for ${show.suggestedTitle}`}
+                                    value={draft.title}
+                                    onChange={(e) =>
+                                      updateShowDraft(show.key, (prev) => ({
+                                        ...prev,
+                                        title: e.target.value,
+                                      }))
+                                    }
+                                    placeholder={show.suggestedTitle}
+                                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 text-xs text-[var(--m3-on-surface)]"
+                                  />
+                                </label>
+                                <label className="block space-y-1 sm:col-span-3">
+                                  <span className="font-medium text-[11px] text-[var(--m3-on-surface-variant)]">
+                                    Subcategory
+                                  </span>
+                                  <input
+                                    type="text"
+                                    aria-label={`Subcategory for ${show.suggestedTitle}`}
+                                    value={draft.subcategory}
+                                    onChange={(e) =>
+                                      updateShowDraft(show.key, (prev) => ({
+                                        ...prev,
+                                        subcategory: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="Anime"
+                                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1.5 text-xs text-[var(--m3-on-surface)]"
+                                  />
+                                </label>
+                              </>
+                            ) : (
+                              <div className="flex items-end sm:col-span-7">
+                                <div className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--m3-primary)]/35 bg-[var(--m3-primary-container)]/35 px-3 py-1.5 text-[11px] font-medium text-[var(--m3-on-surface)]">
+                                  <Link2 className="h-3.5 w-3.5 text-[var(--m3-primary)]" />
+                                  <span>
+                                    {draft.workUid === show.matchedWorkUid
+                                      ? "Auto-matched to existing Watch show"
+                                      : "Linked to existing Watch show"}
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Expandable Episode List */}
+                          {draft.expanded && (
+                            <div className="space-y-1.5 border-t border-[var(--border-subtle)]/70 px-3.5 py-2.5">
+                              {show.episodes.map((ep) => {
+                                const epChecked = draft.selectedEpisodePaths.has(
+                                  ep.videoPath,
+                                );
+                                const sizeLabel = formatFileSize(ep.fileSizeBytes);
+                                return (
+                                  <label
+                                    key={ep.videoPath}
+                                    className={`flex cursor-pointer items-start gap-2.5 rounded-xl px-2.5 py-1.5 transition hover:bg-[var(--m3-surface-high)]/60 ${
+                                      epChecked ? "" : "opacity-55"
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      aria-label={`Select episode ${ep.numberLabel || ep.fileName}`}
+                                      checked={epChecked}
+                                      onChange={() =>
+                                        toggleEpisodeSelected(show.key, ep.videoPath)
+                                      }
+                                      className="mt-0.5 accent-[var(--m3-primary)]"
+                                    />
+                                    <div className="min-w-0 flex-1 space-y-0.5">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[10px] font-semibold text-[var(--m3-on-surface)]">
+                                          {ep.numberLabel || "Ep."}
+                                        </span>
+                                        <span className="truncate font-medium text-[var(--m3-on-surface)]">
+                                          {ep.title}
+                                        </span>
+                                        {ep.subtitleFileName ? (
+                                          <span className="inline-flex max-w-[240px] items-center gap-1 truncate rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                                            <Subtitles className="h-3 w-3 shrink-0" />
+                                            <span className="truncate">
+                                              {ep.subtitleFileName}
+                                            </span>
+                                          </span>
+                                        ) : (
+                                          <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[10px] text-[var(--m3-on-surface-variant)]">
+                                            No subtitle
+                                          </span>
+                                        )}
+                                        {ep.alreadyImportedUnitUid && (
+                                          <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                                            Already imported
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="flex items-center gap-2 truncate font-mono text-[10px] text-[var(--m3-on-surface-variant)]">
+                                        <span className="truncate">
+                                          {ep.relativePath || ep.fileName}
+                                        </span>
+                                        {sizeLabel && (
+                                          <span className="shrink-0">· {sizeLabel}</span>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Step 3: Import Actions Footer */}
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -611,8 +1063,14 @@ export function VideoImportModal({
                   Cancel
                 </button>
                 <button
-                  type="submit"
-                  disabled={importing || !localVideoPath.trim()}
+                  type="button"
+                  disabled={
+                    importing ||
+                    scanningFolder ||
+                    selectedShowCount === 0 ||
+                    selectedEpisodeCount === 0
+                  }
+                  onClick={() => void handleImportScannedShows()}
                   className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-5 py-2 text-xs font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
                 >
                   {importing ? (
@@ -620,10 +1078,12 @@ export function VideoImportModal({
                   ) : (
                     <Film className="h-3.5 w-3.5" />
                   )}
-                  Import Local Video
+                  {selectedShowCount > 0
+                    ? `Import ${selectedShowCount} ${selectedShowCount === 1 ? "Show" : "Shows"} (${selectedEpisodeCount} ${selectedEpisodeCount === 1 ? "Episode" : "Episodes"})`
+                    : "Import Shows"}
                 </button>
               </div>
-            </form>
+            </div>
           )}
         </div>
       </div>

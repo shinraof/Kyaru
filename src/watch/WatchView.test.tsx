@@ -46,4 +46,116 @@ describe("WatchView (Watch tab & YouTube yt-dlp import)", () => {
       expect(screen.getByText(/1\/1 subtitles paired/i)).toBeTruthy();
     });
   });
+
+  it("browses a local folder, reviews detected shows & paired subtitles, edits a title, and imports all shows to the Watch shelf", async () => {
+    const services = createMockServices();
+    const onOpenPlayer = vi.fn();
+
+    render(<WatchView services={services} onOpenPlayer={onOpenPlayer} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Watch" })).toBeTruthy();
+    });
+
+    // Open Import Video modal and switch to Local Folder tab
+    fireEvent.click(screen.getAllByRole("button", { name: /Import Video/i })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /Local Folder/i }));
+
+    // Browse folder -> automatically populates path and scans recursively
+    fireEvent.click(screen.getByRole("button", { name: /Browse Folder/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/^2 shows$/i)).toBeTruthy();
+      expect(screen.getByText(/^5 videos$/i)).toBeTruthy();
+      expect(screen.getByText(/^4 paired subtitles$/i)).toBeTruthy();
+    });
+
+    // Verify paired subtitle filenames, "No subtitle", and auto-match badge are visible
+    expect(
+      screen.getByText("[SubsPlease] Frieren - 01 (1080p).ja.ass"),
+    ).toBeTruthy();
+    expect(screen.getByText("Bocchi_the_Rock_S01E01.ja.srt")).toBeTruthy();
+    expect(screen.getByText("No subtitle")).toBeTruthy();
+    expect(screen.getByText(/Auto-matched to existing Watch show/i)).toBeTruthy();
+
+    // Edit title of second detected show (new show)
+    const bocchiTitleInput = screen.getByLabelText(
+      "Show title for ぼっち・ざ・ろっく！",
+    );
+    fireEvent.change(bocchiTitleInput, {
+      target: { value: "Bocchi the Rock!" },
+    });
+
+    // Uncheck Ep. 3 (the unsubtitled episode) and verify CTA count updates
+    expect(
+      screen.getByRole("button", { name: /Import 2 Shows \(5 Episodes\)/i }),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByLabelText("Select episode Ep. 3"));
+    const importBtn = screen.getByRole("button", {
+      name: /Import 2 Shows \(4 Episodes\)/i,
+    });
+    expect(importBtn).toBeTruthy();
+
+    // Import selected shows
+    fireEvent.click(importBtn);
+
+    // Both imported shows appear cleanly on the Watch shelf with success toast
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Imported 2 shows \(4 episodes, 4 subtitles paired\)\./i),
+      ).toBeTruthy();
+      expect(screen.getAllByText("葬送のフリーレン").length).toBeGreaterThanOrEqual(
+        1,
+      );
+      expect(screen.getByText("Bocchi the Rock!")).toBeTruthy();
+    });
+    expect(screen.getByText(/2\/2 subtitles paired/i)).toBeTruthy();
+  });
+
+  it("scans a typed folder path and links a detected show into an existing Watch show", async () => {
+    const services = createMockServices();
+    const existing = await services.importLocalVideo({
+      videoPath: "/Users/demo/Videos/Existing/Existing_00.mkv",
+      workTitle: "My Existing Anime",
+      numberLabel: "Ep. 0",
+      unitTitle: "Prologue",
+      subcategory: "Anime",
+    });
+
+    render(<WatchView services={services} onOpenPlayer={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("My Existing Anime")).toBeTruthy();
+    });
+
+    // Open Import Video -> Local Folder -> enter path manually and click Scan Folder
+    fireEvent.click(screen.getAllByRole("button", { name: /Import Video/i })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /Local Folder/i }));
+
+    const pathInput = screen.getByLabelText("Local video folder path");
+    fireEvent.change(pathInput, {
+      target: { value: "/Users/demo/Videos/Library" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Scan Folder/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/^2 shows$/i)).toBeTruthy();
+    });
+
+    // Unselect second show and link first show to "My Existing Anime"
+    fireEvent.click(screen.getByLabelText("Select show ぼっち・ざ・ろっく！"));
+    const linkSelect = screen.getByLabelText("Link 葬送のフリーレン to show");
+    fireEvent.change(linkSelect, { target: { value: existing.workUid } });
+
+    expect(screen.getByText(/Linked to existing Watch show/i)).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Import 1 Show \(3 Episodes\)/i }),
+    );
+
+    // Existing show now has 1 original + 3 newly linked episodes = 4 eps (3 subtitled)
+    await waitFor(() => {
+      expect(screen.getByText(/3\/4 subtitles paired/i)).toBeTruthy();
+    });
+  });
 });

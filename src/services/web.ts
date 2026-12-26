@@ -18,6 +18,7 @@ import type {
   ImportedMangaResult,
   ImportEpubTargetInput,
   ImportMangaTargetInput,
+  ImportScannedVideoShowsResult,
   LibrarySnapshot,
   LibrarySnapshotRequest,
   LibraryUiPreferences,
@@ -34,6 +35,7 @@ import type {
   ReadingEventInput,
   RelinkWorkAssetsResult,
   SaveUnitReaderProgressInput,
+  ScannedVideoFolderResult,
   SessionSummary,
   Tag,
   TelemetryConfig,
@@ -1026,6 +1028,24 @@ export function createWebServices(baseUrl = ""): AppServices {
         method: "POST",
         body: JSON.stringify(req),
       });
+    },
+    pickLocalFolder() {
+      return Promise.resolve(null);
+    },
+    scanLocalVideoFolder(input) {
+      return requestJson<ScannedVideoFolderResult>(api("/video/folder/scan"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    importScannedVideoShows(input) {
+      return requestJson<ImportScannedVideoShowsResult>(
+        api("/video/folder/import"),
+        {
+          method: "POST",
+          body: JSON.stringify(input),
+        },
+      );
     },
     checkYtdlpStatus() {
       return requestJson(api("/video/ytdlp/status"));

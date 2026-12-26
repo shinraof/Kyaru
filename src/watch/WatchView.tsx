@@ -19,6 +19,7 @@ import { formatTimestampSeconds } from "../reader/progress";
 import type {
   AppServices,
   ImportMediaServerSeriesResult,
+  ImportScannedVideoShowsResult,
   ImportTorrentResult,
   TorrentJobSnapshot,
   WatchShelfUnit,
@@ -220,6 +221,33 @@ export function WatchView({
       `Imported "${result.title}" (${result.importedCount} new${result.updatedCount > 0 ? `, ${result.updatedCount} updated` : ""}${totalTouched === 0 ? "0 changes" : ""}).`,
     );
     setSelectedWorkUid(result.workUid);
+    onShelfMutated?.();
+    void loadShelf();
+  };
+
+  const handleLocalFolderImported = (result: ImportScannedVideoShowsResult) => {
+    setShowImportModal(false);
+    const showCount = result.shows.length;
+    const totalEpisodes =
+      result.totalImportedEpisodes + result.totalUpdatedEpisodes;
+    const subPart =
+      result.totalPairedSubtitles > 0
+        ? `, ${result.totalPairedSubtitles} subtitle${result.totalPairedSubtitles === 1 ? "" : "s"} paired`
+        : "";
+    if (showCount === 1) {
+      const only = result.shows[0];
+      setToast(
+        `Imported "${only.title}" (${only.importedEpisodes} new${only.updatedEpisodes > 0 ? `, ${only.updatedEpisodes} updated` : ""}${subPart}).`,
+      );
+      if (selectedWorkUid !== only.workUid) {
+        setSelectedWorkUid(null);
+      }
+    } else {
+      setToast(
+        `Imported ${showCount} shows (${totalEpisodes} episode${totalEpisodes === 1 ? "" : "s"}${subPart}).`,
+      );
+      setSelectedWorkUid(null);
+    }
     onShelfMutated?.();
     void loadShelf();
   };
@@ -692,6 +720,7 @@ export function WatchView({
           defaultWorkUid={selectedWorkUid}
           onClose={() => setShowImportModal(false)}
           onImported={handleImported}
+          onLocalFolderImported={handleLocalFolderImported}
           onTorrentImported={handleTorrentImported}
           onMediaServerImported={handleMediaServerImported}
           onOpenMediaServerSettings={onOpenMediaServerSettings}

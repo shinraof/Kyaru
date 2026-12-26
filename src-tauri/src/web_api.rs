@@ -728,6 +728,14 @@ pub fn build_router_with_services(
                 post(import_local_video_handler),
             )
             .route(
+                "/api/v1/video/folder/scan",
+                post(scan_local_video_folder_handler),
+            )
+            .route(
+                "/api/v1/video/folder/import",
+                post(import_scanned_video_shows_handler),
+            )
+            .route(
                 "/api/v1/video/ytdlp/status",
                 get(check_ytdlp_status_handler),
             )
@@ -3784,6 +3792,43 @@ async fn import_local_video_handler(
             .into_response());
     }
     let res = crate::video::import_local_video(&state.db, &state.media_assets, req).await?;
+    Ok(Json(res).into_response())
+}
+
+async fn scan_local_video_folder_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::video::ScanLocalVideoFolderInput>,
+) -> Result<Response, ApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local filesystem video folder scanning is disabled when allow_lan = true"
+                    .to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let res = crate::video::scan_local_video_folder(&state.db, input).await?;
+    Ok(Json(res).into_response())
+}
+
+async fn import_scanned_video_shows_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::video::ImportScannedVideoShowsInput>,
+) -> Result<Response, ApiError> {
+    if state.allow_lan {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "Local filesystem video folder import is disabled when allow_lan = true"
+                    .to_string(),
+            }),
+        )
+            .into_response());
+    }
+    let res =
+        crate::video::import_scanned_video_shows(&state.db, &state.media_assets, input).await?;
     Ok(Json(res).into_response())
 }
 
@@ -7696,5 +7741,163 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(auto_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn video_folder_scan_and_import_http_roundtrip_and_lan_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("video_folder_http.db")).unwrap();
+        let root = dir.path().join("WatchLib");
+        std::fs::create_dir_all(root.join("Show Alpha")).unwrap();
+        std::fs::create_dir_all(root.join("Show Beta/Season 1")).unwrap();
+        std::fs::write(root.join("Show Alpha/ep01.mkv"), b"alpha-1").unwrap();
+        std::fs::write(
+            root.join("Show Alpha/ep01.ja.srt"),
+            "1\n00:00:01,000 --> 00:00:03,000\nテスト字幕\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Show Beta/Season 1/beta_01.mp4"), b"beta-1").unwrap();
+        std::fs::write(
+            root.join("Show Beta/Season 1/beta_01.ass"),
+            "[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,こんにちは\n",
+        )
+        .unwrap();
+
+        let local_app = build_router_with_options(
+            db.clone(),
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Full,
+            },
+        );
+        let lan_app = build_router_with_options(
+            db.clone(),
+            WebApiOptions {
+                allow_lan: true,
+                scope: ApiScope::Full,
+            },
+        );
+
+        let scan_payload = serde_json::json!({
+            "folderPath": root.to_string_lossy().to_string()
+        })
+        .to_string();
+
+        // LAN mode must forbid scanning local filesystem
+        let lan_scan = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/video/folder/scan")
+                    .header("host", "192.168.1.25:3031")
+                    .header("content-type", "application/json")
+                    .body(Body::from(scan_payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lan_scan.status(), StatusCode::FORBIDDEN);
+
+        // Local mode scans both shows and pairs subtitles
+        let scan_resp = local_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/video/folder/scan")
+                    .header("content-type", "application/json")
+                    .body(Body::from(scan_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scan_resp.status(), StatusCode::OK);
+        let scanned: crate::video::ScannedVideoFolderResult = serde_json::from_slice(
+            &scan_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(scanned.shows.len(), 2);
+        assert_eq!(scanned.total_video_count, 2);
+        assert_eq!(scanned.matched_subtitle_count, 2);
+
+        let import_body = serde_json::to_string(&crate::video::ImportScannedVideoShowsInput {
+            shows: scanned
+                .shows
+                .iter()
+                .map(|s| crate::video::ImportScannedShowSpec {
+                    work_uid: s.matched_work_uid.clone(),
+                    title: s.suggested_title.clone(),
+                    subcategory: s.subcategory.clone(),
+                    episodes: s
+                        .episodes
+                        .iter()
+                        .map(|e| crate::video::ImportScannedEpisodeSpec {
+                            video_path: e.video_path.clone(),
+                            number_label: e.number_label.clone(),
+                            title: e.title.clone(),
+                            sort_index: e.sort_index,
+                            subtitle_path: e.subtitle_path.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+        .unwrap();
+
+        // LAN mode must forbid importing local filesystem folders
+        let lan_import = lan_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/video/folder/import")
+                    .header("host", "192.168.1.25:3031")
+                    .header("content-type", "application/json")
+                    .body(Body::from(import_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lan_import.status(), StatusCode::FORBIDDEN);
+
+        // Local mode imports both shows and Watch shelf exposes them
+        let import_resp = local_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/video/folder/import")
+                    .header("content-type", "application/json")
+                    .body(Body::from(import_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(import_resp.status(), StatusCode::OK);
+        let imported: crate::video::ImportScannedVideoShowsResult = serde_json::from_slice(
+            &import_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(imported.shows.len(), 2);
+        assert_eq!(imported.total_imported_episodes, 2);
+        assert_eq!(imported.total_paired_subtitles, 2);
+
+        let shelf_resp = local_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/watch/shelf")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shelf_resp.status(), StatusCode::OK);
+        let shelf: Vec<crate::video::WatchShelfWork> = serde_json::from_slice(
+            &shelf_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(shelf.len(), 2);
+        assert!(shelf.iter().all(|w| w.episode_count == 1 && w.subtitled_count == 1));
     }
 }

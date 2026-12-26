@@ -23,6 +23,7 @@ import type {
   ImportedMangaResult,
   ImportEpubTargetInput,
   ImportMangaTargetInput,
+  ImportScannedVideoShowsResult,
   LibrarySnapshot,
   LibrarySnapshotRequest,
   LibraryUiPreferences,
@@ -39,6 +40,7 @@ import type {
   ReadingEventInput,
   RelinkWorkAssetsResult,
   SaveUnitReaderProgressInput,
+  ScannedVideoFolderResult,
   SessionSummary,
   Tag,
   TelemetryConfig,
@@ -742,6 +744,22 @@ export function createDesktopServices(): AppServices {
     },
     importLocalVideo(req) {
       return invoke("import_local_video_cmd", { req });
+    },
+    pickLocalFolder(title) {
+      return invoke<string | null>("pick_local_folder", {
+        title: title ?? null,
+      });
+    },
+    scanLocalVideoFolder(input) {
+      return invoke<ScannedVideoFolderResult>("scan_local_video_folder", {
+        input,
+      });
+    },
+    importScannedVideoShows(input) {
+      return invoke<ImportScannedVideoShowsResult>(
+        "import_scanned_video_shows",
+        { input },
+      );
     },
     checkYtdlpStatus() {
       return invoke("check_ytdlp_status_cmd");

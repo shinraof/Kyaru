@@ -661,6 +661,13 @@ export interface AppServices {
     bytes: number[],
   ): Promise<VideoSubtitleTrack>;
   importLocalVideo(req: LocalVideoImportRequest): Promise<YoutubeImportResult>;
+  pickLocalFolder(title?: string): Promise<string | null>;
+  scanLocalVideoFolder(
+    input: ScanLocalVideoFolderInput,
+  ): Promise<ScannedVideoFolderResult>;
+  importScannedVideoShows(
+    input: ImportScannedVideoShowsInput,
+  ): Promise<ImportScannedVideoShowsResult>;
   checkYtdlpStatus(): Promise<YtdlpStatus>;
   inspectYoutubeUrl(url: string): Promise<YoutubeInspectResult>;
   importYoutubeVideo(req: YoutubeImportRequest): Promise<YoutubeImportResult>;
@@ -2360,6 +2367,80 @@ export interface LocalVideoImportRequest {
   numberLabel?: string | null;
   unitTitle?: string | null;
   subcategory?: string | null;
+}
+
+export interface ScanLocalVideoFolderInput {
+  folderPath: string;
+}
+
+export interface ScannedVideoEpisode {
+  videoPath: string;
+  fileName: string;
+  relativePath: string;
+  fileSizeBytes: number;
+  episodeNumber: number | null;
+  seasonNumber: number | null;
+  numberLabel: string;
+  title: string;
+  sortIndex: number;
+  subtitlePath: string | null;
+  subtitleFileName: string | null;
+  alreadyImportedUnitUid: string | null;
+}
+
+export interface ScannedVideoShow {
+  key: string;
+  suggestedTitle: string;
+  subcategory: string;
+  folderPath: string;
+  matchedWorkUid: string | null;
+  matchedWorkTitle: string | null;
+  episodes: ScannedVideoEpisode[];
+  subtitledCount: number;
+}
+
+export interface ScannedVideoFolderResult {
+  rootFolderPath: string;
+  shows: ScannedVideoShow[];
+  totalVideoCount: number;
+  totalSubtitleCount: number;
+  matchedSubtitleCount: number;
+  unmatchedSubtitles: string[];
+}
+
+export interface ImportScannedEpisodeSpec {
+  videoPath: string;
+  numberLabel: string;
+  title: string;
+  sortIndex: number;
+  subtitlePath: string | null;
+}
+
+export interface ImportScannedShowSpec {
+  workUid: string | null;
+  title: string;
+  subcategory: string;
+  episodes: ImportScannedEpisodeSpec[];
+}
+
+export interface ImportScannedVideoShowsInput {
+  shows: ImportScannedShowSpec[];
+}
+
+export interface ImportedScannedShowSummary {
+  workUid: string;
+  title: string;
+  importedEpisodes: number;
+  updatedEpisodes: number;
+  pairedSubtitles: number;
+  firstUnitUid: string | null;
+}
+
+export interface ImportScannedVideoShowsResult {
+  shows: ImportedScannedShowSummary[];
+  totalImportedEpisodes: number;
+  totalUpdatedEpisodes: number;
+  totalPairedSubtitles: number;
 }
 
 export interface ResolvedVideoStream {

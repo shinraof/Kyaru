@@ -418,6 +418,21 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.importLocalVideo(req);
       }),
+    pickLocalFolder: (title) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.pickLocalFolder(title);
+      }),
+    scanLocalVideoFolder: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.scanLocalVideoFolder(input);
+      }),
+    importScannedVideoShows: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.importScannedVideoShows(input);
+      }),
     checkYtdlpStatus: () =>
       resolveBackend().then((s) => {
         rememberAutoBackend(s);

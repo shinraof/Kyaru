@@ -6474,6 +6474,303 @@ export function createMockServices(): AppServices {
         subtitleAssetUri: "managed://mock-local.ja.srt",
       };
     },
+    async pickLocalFolder() {
+      return "/Users/demo/Videos/Anime";
+    },
+    async scanLocalVideoFolder(input) {
+      const rootFolderPath = input.folderPath.trim().replace(/[\\/]+$/, "");
+      if (!rootFolderPath) {
+        throw new Error("Folder path cannot be empty.");
+      }
+      if (/(^|[\\/])empty$/i.test(rootFolderPath)) {
+        return {
+          rootFolderPath,
+          shows: [],
+          totalVideoCount: 0,
+          totalSubtitleCount: 0,
+          matchedSubtitleCount: 0,
+          unmatchedSubtitles: [],
+        };
+      }
+
+      const findMatchingWork = (suggestedTitle: string) => {
+        const needle = suggestedTitle.trim().toLowerCase();
+        for (const w of works.values()) {
+          if (w.category === "Watching" && w.title.trim().toLowerCase() === needle) {
+            return w;
+          }
+        }
+        return null;
+      };
+
+      const findImportedUnitUid = (videoPath: string): string | null => {
+        for (const u of units.values()) {
+          if (u.mediaAssetUri === videoPath) return u.uid;
+        }
+        return null;
+      };
+
+      const rawShows: Array<{
+        key: string;
+        suggestedTitle: string;
+        subcategory: string;
+        subFolder: string;
+        episodes: Array<{
+          fileName: string;
+          relativePath: string;
+          fileSizeBytes: number;
+          episodeNumber: number | null;
+          seasonNumber: number | null;
+          numberLabel: string;
+          title: string;
+          sortIndex: number;
+          subtitleFileName: string | null;
+        }>;
+      }> = [
+        {
+          key: `${rootFolderPath}/葬送のフリーレン`,
+          suggestedTitle: "葬送のフリーレン",
+          subcategory: "Anime",
+          subFolder: "葬送のフリーレン",
+          episodes: [
+            {
+              fileName: "[SubsPlease] Frieren - 01 (1080p).mkv",
+              relativePath: "葬送のフリーレン/[SubsPlease] Frieren - 01 (1080p).mkv",
+              fileSizeBytes: 1_450_000_000,
+              episodeNumber: 1,
+              seasonNumber: 1,
+              numberLabel: "Ep. 1",
+              title: "Episode 1",
+              sortIndex: 0,
+              subtitleFileName: "[SubsPlease] Frieren - 01 (1080p).ja.ass",
+            },
+            {
+              fileName: "[SubsPlease] Frieren - 02 (1080p).mkv",
+              relativePath: "葬送のフリーレン/[SubsPlease] Frieren - 02 (1080p).mkv",
+              fileSizeBytes: 1_380_000_000,
+              episodeNumber: 2,
+              seasonNumber: 1,
+              numberLabel: "Ep. 2",
+              title: "Episode 2",
+              sortIndex: 1,
+              subtitleFileName: "[SubsPlease] Frieren - 02 (1080p).ja.srt",
+            },
+            {
+              fileName: "[SubsPlease] Frieren - 03 (1080p).mkv",
+              relativePath: "葬送のフリーレン/[SubsPlease] Frieren - 03 (1080p).mkv",
+              fileSizeBytes: 1_410_000_000,
+              episodeNumber: 3,
+              seasonNumber: 1,
+              numberLabel: "Ep. 3",
+              title: "Episode 3",
+              sortIndex: 2,
+              subtitleFileName: null,
+            },
+          ],
+        },
+        {
+          key: `${rootFolderPath}/ぼっち・ざ・ろっく！`,
+          suggestedTitle: "ぼっち・ざ・ろっく！",
+          subcategory: "Anime",
+          subFolder: "ぼっち・ざ・ろっく！",
+          episodes: [
+            {
+              fileName: "Bocchi_the_Rock_S01E01.mp4",
+              relativePath: "ぼっち・ざ・ろっく！/Bocchi_the_Rock_S01E01.mp4",
+              fileSizeBytes: 620_000_000,
+              episodeNumber: 1,
+              seasonNumber: 1,
+              numberLabel: "S01E01",
+              title: "Episode 1",
+              sortIndex: 0,
+              subtitleFileName: "Bocchi_the_Rock_S01E01.ja.srt",
+            },
+            {
+              fileName: "Bocchi_the_Rock_S01E02.mp4",
+              relativePath: "ぼっち・ざ・ろっく！/Bocchi_the_Rock_S01E02.mp4",
+              fileSizeBytes: 640_000_000,
+              episodeNumber: 2,
+              seasonNumber: 1,
+              numberLabel: "S01E02",
+              title: "Episode 2",
+              sortIndex: 1,
+              subtitleFileName: "Bocchi_the_Rock_S01E02.ja.srt",
+            },
+          ],
+        },
+      ];
+
+      const shows: import("./types").ScannedVideoShow[] = rawShows.map((s) => {
+        const matched = findMatchingWork(s.suggestedTitle);
+        const showFolderPath = `${rootFolderPath}/${s.subFolder}`;
+        const episodes: import("./types").ScannedVideoEpisode[] = s.episodes.map(
+          (ep) => {
+            const videoPath = `${showFolderPath}/${ep.fileName}`;
+            const subtitlePath = ep.subtitleFileName
+              ? `${showFolderPath}/${ep.subtitleFileName}`
+              : null;
+            return {
+              videoPath,
+              fileName: ep.fileName,
+              relativePath: ep.relativePath,
+              fileSizeBytes: ep.fileSizeBytes,
+              episodeNumber: ep.episodeNumber,
+              seasonNumber: ep.seasonNumber,
+              numberLabel: ep.numberLabel,
+              title: ep.title,
+              sortIndex: ep.sortIndex,
+              subtitlePath,
+              subtitleFileName: ep.subtitleFileName,
+              alreadyImportedUnitUid: findImportedUnitUid(videoPath),
+            };
+          },
+        );
+        return {
+          key: s.key,
+          suggestedTitle: s.suggestedTitle,
+          subcategory: s.subcategory,
+          folderPath: showFolderPath,
+          matchedWorkUid: matched?.uid ?? null,
+          matchedWorkTitle: matched?.title ?? null,
+          episodes,
+          subtitledCount: episodes.filter((e) => Boolean(e.subtitlePath)).length,
+        };
+      });
+
+      const totalVideoCount = shows.reduce((sum, s) => sum + s.episodes.length, 0);
+      const matchedSubtitleCount = shows.reduce(
+        (sum, s) => sum + s.subtitledCount,
+        0,
+      );
+
+      return {
+        rootFolderPath,
+        shows,
+        totalVideoCount,
+        totalSubtitleCount: matchedSubtitleCount,
+        matchedSubtitleCount,
+        unmatchedSubtitles: [],
+      };
+    },
+    async importScannedVideoShows(input) {
+      const summaries: import("./types").ImportedScannedShowSummary[] = [];
+      let totalImportedEpisodes = 0;
+      let totalUpdatedEpisodes = 0;
+      let totalPairedSubtitles = 0;
+
+      for (const showSpec of input.shows) {
+        if (!showSpec.episodes || showSpec.episodes.length === 0) continue;
+        let workUid = showSpec.workUid ?? "";
+        let resolvedTitle = showSpec.title.trim() || "Untitled Show";
+
+        if (workUid && works.has(workUid)) {
+          const existingWork = works.get(workUid)!;
+          resolvedTitle = existingWork.title;
+        } else {
+          const created = await this.createWork({
+            title: resolvedTitle,
+            variant: "",
+            category: "Watching",
+            subcategory: showSpec.subcategory.trim() || "Anime",
+            status: "Active",
+            trackingStatus: "Ongoing",
+            language: "ja",
+            description: "",
+            characterCountTarget: 0,
+            unitCountTarget: 0,
+            extraData: {},
+            tagUids: [],
+          });
+          workUid = created.work.uid;
+          resolvedTitle = created.work.title;
+        }
+
+        let importedEpisodes = 0;
+        let updatedEpisodes = 0;
+        let pairedSubtitles = 0;
+        let firstUnitUid: string | null = null;
+
+        for (const ep of showSpec.episodes) {
+          const existingUnit = [...units.values()].find(
+            (u) => u.workUid === workUid && u.mediaAssetUri === ep.videoPath,
+          );
+          let unitUid: string;
+          if (existingUnit) {
+            existingUnit.numberLabel = ep.numberLabel;
+            existingUnit.title = ep.title;
+            existingUnit.sortIndex = ep.sortIndex;
+            unitUid = existingUnit.uid;
+            updatedEpisodes += 1;
+          } else {
+            const unit = await this.upsertUnit({
+              workUid,
+              unitKind: "episode",
+              sortIndex: ep.sortIndex,
+              numberLabel: ep.numberLabel,
+              title: ep.title,
+              characterCount: 0,
+              pageCount: 0,
+              durationSeconds: 1440,
+              trackingStatus: "Ongoing",
+            });
+            await this.bindUnitLocalMedia(unit.uid, ep.videoPath);
+            unitUid = unit.uid;
+            importedEpisodes += 1;
+          }
+
+          if (!firstUnitUid) {
+            firstUnitUid = unitUid;
+          }
+
+          if (ep.subtitlePath) {
+            const subFileName =
+              ep.subtitlePath.split(/[/\\]/).pop() ?? "subtitles.srt";
+            const ext = subFileName.split(".").pop()?.toLowerCase() ?? "srt";
+            const track: import("./types").VideoSubtitleTrack = {
+              unitUid,
+              subtitleAssetUri: ep.subtitlePath,
+              fileName: subFileName,
+              format: ext,
+              cues: DEFAULT_MOCK_VIDEO_CUES,
+            };
+            mockSubtitlesByUnit.set(unitUid, track);
+            const u = units.get(unitUid);
+            if (u) {
+              const prog = parseUnitReaderProgress(u.readerProgressJson);
+              prog.playback = {
+                positionSeconds: prog.playback?.positionSeconds ?? 0,
+                durationSeconds:
+                  prog.playback?.durationSeconds ?? u.durationSeconds ?? 1440,
+                playbackRate: prog.playback?.playbackRate ?? 1.0,
+                subtitleTrack: subFileName,
+                subtitleAssetUri: ep.subtitlePath,
+              };
+              u.readerProgressJson = JSON.stringify(prog);
+            }
+            pairedSubtitles += 1;
+          }
+        }
+
+        totalImportedEpisodes += importedEpisodes;
+        totalUpdatedEpisodes += updatedEpisodes;
+        totalPairedSubtitles += pairedSubtitles;
+        summaries.push({
+          workUid,
+          title: resolvedTitle,
+          importedEpisodes,
+          updatedEpisodes,
+          pairedSubtitles,
+          firstUnitUid,
+        });
+      }
+
+      return {
+        shows: summaries,
+        totalImportedEpisodes,
+        totalUpdatedEpisodes,
+        totalPairedSubtitles,
+      };
+    },
     async checkYtdlpStatus() {
       return {
         available: true,

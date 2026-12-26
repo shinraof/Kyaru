@@ -43,6 +43,7 @@ librqbit = { version = "9.1", default-features = false, features = ["rust-tls", 
 libloading = "0.9"
 matroska-demuxer = "0.8"
 unicode-normalization = "0.1"
+walkdir = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
@@ -50,6 +51,9 @@ glib = "0.22"
 gdk = "0.19"
 webkit2gtk = "3.1"
 libc = "0.2"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = { version = "0.15", default-features = false }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
