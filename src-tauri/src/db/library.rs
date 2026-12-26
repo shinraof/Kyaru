@@ -83,6 +83,157 @@ pub(crate) fn merge_extra_data_case_insensitive(
     normalize_and_serialize_extra_data(existing)
 }
 
+pub(crate) const GSM_SYNC_KEY: &str = "gsm_sync";
+pub(crate) const GSM_SYNC_ALIASES_KEY: &str = "gsm_sync_aliases";
+
+pub(crate) fn gsm_sync_values_equal(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a == b {
+        return true;
+    }
+    match (
+        serde_json::from_str::<serde_json::Value>(a),
+        serde_json::from_str::<serde_json::Value>(b),
+    ) {
+        (Ok(va), Ok(vb)) => va == vb,
+        _ => false,
+    }
+}
+
+pub(crate) fn parse_gsm_sync_aliases(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(trimmed)
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let candidate = match item {
+            serde_json::Value::String(s) => s.trim().to_string(),
+            serde_json::Value::Null => continue,
+            other => other.to_string(),
+        };
+        if candidate.is_empty() {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing| gsm_sync_values_equal(existing, &candidate))
+        {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+pub(crate) fn serialize_gsm_sync_aliases(aliases: &[String]) -> Option<String> {
+    let mut deduped: Vec<&str> = Vec::new();
+    for raw in aliases {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !deduped
+            .iter()
+            .any(|existing| gsm_sync_values_equal(existing, trimmed))
+        {
+            deduped.push(trimmed);
+        }
+    }
+    if deduped.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&deduped).ok()
+    }
+}
+
+pub(crate) fn extract_gsm_sync_primary(map: &BTreeMap<String, String>) -> Option<String> {
+    map.iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(GSM_SYNC_KEY))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn extract_gsm_sync_aliases(map: &BTreeMap<String, String>) -> Vec<String> {
+    map.iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(GSM_SYNC_ALIASES_KEY))
+        .map(|(_, v)| parse_gsm_sync_aliases(v))
+        .unwrap_or_default()
+}
+
+pub(crate) fn extra_data_matches_gsm_sync(map: &BTreeMap<String, String>, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    if let Some(primary) = extract_gsm_sync_primary(map) {
+        if gsm_sync_values_equal(&primary, needle) {
+            return true;
+        }
+    }
+    extract_gsm_sync_aliases(map)
+        .iter()
+        .any(|alias| gsm_sync_values_equal(alias, needle))
+}
+
+/// Merge GSM sync identities from `target` (preferred primary) and `source`
+/// (secondary) into `dest`, preserving target's primary `gsm_sync` (or adopting
+/// source's if target has none) and deduplicating all remaining identities into
+/// compact JSON under `gsm_sync_aliases` (removing any empty alias key).
+pub(crate) fn merge_gsm_sync_identities_into(
+    dest: &mut BTreeMap<String, String>,
+    target: &BTreeMap<String, String>,
+    source: &BTreeMap<String, String>,
+) {
+    let target_primary = extract_gsm_sync_primary(target);
+    let source_primary = extract_gsm_sync_primary(source);
+    let target_aliases = extract_gsm_sync_aliases(target);
+    let source_aliases = extract_gsm_sync_aliases(source);
+
+    let surviving_primary = target_primary.or_else(|| source_primary.clone());
+
+    let mut secondary: Vec<String> = Vec::new();
+    for candidate in target_aliases
+        .into_iter()
+        .chain(source_primary)
+        .chain(source_aliases)
+    {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(ref primary) = surviving_primary {
+            if gsm_sync_values_equal(primary, trimmed) {
+                continue;
+            }
+        }
+        if !secondary
+            .iter()
+            .any(|existing| gsm_sync_values_equal(existing, trimmed))
+        {
+            secondary.push(trimmed.to_string());
+        }
+    }
+
+    dest.retain(|k, _| {
+        let trimmed = k.trim();
+        !trimmed.eq_ignore_ascii_case(GSM_SYNC_KEY)
+            && !trimmed.eq_ignore_ascii_case(GSM_SYNC_ALIASES_KEY)
+    });
+
+    if let Some(primary) = surviving_primary {
+        dest.insert(GSM_SYNC_KEY.to_string(), primary);
+    }
+    if let Some(aliases_json) = serialize_gsm_sync_aliases(&secondary) {
+        dest.insert(GSM_SYNC_ALIASES_KEY.to_string(), aliases_json);
+    }
+}
+
 fn resolve_tag_ids(conn: &Connection, tag_uids: &[String]) -> Result<Vec<i64>, DbError> {
     let mut ids = Vec::with_capacity(tag_uids.len());
     let mut seen = HashSet::with_capacity(tag_uids.len());
@@ -753,6 +904,7 @@ pub fn merge_works(
             merged_extra.insert(k.to_string(), src_val.clone());
         }
     }
+    merge_gsm_sync_identities_into(&mut merged_extra, &target.extra_data, &source.extra_data);
     let extra_json = normalize_and_serialize_extra_data(&merged_extra)?;
     let next_created_at = target.created_at.min(source.created_at);
 
@@ -2763,5 +2915,233 @@ mod tests {
         })
         .await
         .expect("verify merged db rows");
+    }
+
+    #[tokio::test]
+    async fn merge_works_preserves_gsm_sync_aliases_transitively_and_canonically() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("kyaru.db")).expect("open db");
+        let dev = db.device_id().to_string();
+
+        let (w1_uid, w2_uid, w3_uid, w4_uid, w5_uid, w6_uid) = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                move |conn| {
+                    let make = |title: &str, extra: BTreeMap<String, String>| CreateWorkInput {
+                        title: title.into(),
+                        variant: "".into(),
+                        category: MediaCategory::Playing,
+                        subcategory: "Visual Novel".into(),
+                        status: WorkStatus::Active,
+                        tracking_status: TrackingStatus::Ongoing,
+                        language: "Japanese".into(),
+                        description: "".into(),
+                        cover_blob_sha256: None,
+                        character_count_target: 0,
+                        unit_count_target: 0,
+                        extra_data: extra,
+                        tag_uids: vec![],
+                    };
+
+                    let w1 = create_work(
+                        conn,
+                        &dev,
+                        make(
+                            "VN Primary",
+                            BTreeMap::from([(
+                                "gsm_sync".into(),
+                                r#"{"key":"k1","source":"s1"}"#.into(),
+                            )]),
+                        ),
+                    )?;
+                    let w2 = create_work(
+                        conn,
+                        &dev,
+                        make(
+                            "VN Dup Two",
+                            BTreeMap::from([(
+                                "GSM_Sync".into(),
+                                r#"{"key":"k2","source":"s2"}"#.into(),
+                            )]),
+                        ),
+                    )?;
+                    let w3 = create_work(
+                        conn,
+                        &dev,
+                        make(
+                            "VN Dup Three",
+                            BTreeMap::from([
+                                ("gsm_sync".into(), r#"{"key":"k3","source":"s3"}"#.into()),
+                                (
+                                    "GSM_SYNC_ALIASES".into(),
+                                    serde_json::to_string(&vec![
+                                        r#"{"source": "s2", "key": "k2"}"#,
+                                        r#"{"key":"k4","source":"s4"}"#,
+                                    ])
+                                    .unwrap(),
+                                ),
+                            ]),
+                        ),
+                    )?;
+                    // Canonical duplicate of w1's primary + empty aliases
+                    let w4 = create_work(
+                        conn,
+                        &dev,
+                        make(
+                            "VN Canonical Dup",
+                            BTreeMap::from([
+                                (
+                                    "gsm_sync".into(),
+                                    r#" { "source" : "s1" , "key" : "k1" } "#.into(),
+                                ),
+                                ("gsm_sync_aliases".into(), "[]".into()),
+                            ]),
+                        ),
+                    )?;
+                    // Target without gsm_sync adopting source's primary & stripping empty alias list
+                    let w5 = create_work(
+                        conn,
+                        &dev,
+                        make(
+                            "VN No GSM Yet",
+                            BTreeMap::from([("gsm_sync_aliases".into(), "[]".into())]),
+                        ),
+                    )?;
+                    let w6 = create_work(
+                        conn,
+                        &dev,
+                        make(
+                            "VN Adoptee",
+                            BTreeMap::from([(
+                                "gsm_sync".into(),
+                                r#"{"key":"k6","source":"s6"}"#.into(),
+                            )]),
+                        ),
+                    )?;
+
+                    Ok((
+                        w1.work.uid,
+                        w2.work.uid,
+                        w3.work.uid,
+                        w4.work.uid,
+                        w5.work.uid,
+                        w6.work.uid,
+                    ))
+                }
+            })
+            .await
+            .expect("seed works");
+
+        // 1. Merge w2 into w1: keeps w1 primary, stores w2 primary in gsm_sync_aliases.
+        let m1 = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                let s = w2_uid.clone();
+                let t = w1_uid.clone();
+                move |conn| {
+                    merge_works(
+                        conn,
+                        &dev,
+                        MergeWorksInput {
+                            source_work_uid: s,
+                            target_work_uid: t,
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("merge w2 -> w1");
+        assert_eq!(
+            m1.target_work.work.extra_data.get(GSM_SYNC_KEY).map(String::as_str),
+            Some(r#"{"key":"k1","source":"s1"}"#)
+        );
+        let aliases_1 = extract_gsm_sync_aliases(&m1.target_work.work.extra_data);
+        assert_eq!(aliases_1, vec![r#"{"key":"k2","source":"s2"}"#]);
+
+        // 2. Transitive 3-way merge (w3 -> w1): keeps k1 primary, deduplicates canonical k2, adds k3 & k4.
+        let m2 = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                let s = w3_uid.clone();
+                let t = w1_uid.clone();
+                move |conn| {
+                    merge_works(
+                        conn,
+                        &dev,
+                        MergeWorksInput {
+                            source_work_uid: s,
+                            target_work_uid: t,
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("merge w3 -> w1");
+        assert_eq!(
+            m2.target_work.work.extra_data.get(GSM_SYNC_KEY).map(String::as_str),
+            Some(r#"{"key":"k1","source":"s1"}"#)
+        );
+        let aliases_2 = extract_gsm_sync_aliases(&m2.target_work.work.extra_data);
+        assert_eq!(
+            aliases_2,
+            vec![
+                r#"{"key":"k2","source":"s2"}"#,
+                r#"{"key":"k3","source":"s3"}"#,
+                r#"{"key":"k4","source":"s4"}"#,
+            ]
+        );
+
+        // 3. Canonical JSON duplicate of primary (w4 -> w1): no duplicate alias added.
+        let m3 = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                let s = w4_uid.clone();
+                let t = w1_uid.clone();
+                move |conn| {
+                    merge_works(
+                        conn,
+                        &dev,
+                        MergeWorksInput {
+                            source_work_uid: s,
+                            target_work_uid: t,
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("merge w4 -> w1");
+        assert_eq!(
+            m3.target_work.work.extra_data.get(GSM_SYNC_KEY).map(String::as_str),
+            Some(r#"{"key":"k1","source":"s1"}"#)
+        );
+        assert_eq!(
+            extract_gsm_sync_aliases(&m3.target_work.work.extra_data),
+            aliases_2
+        );
+
+        // 4. Target without primary adopts source's primary and removes empty gsm_sync_aliases.
+        let m4 = db
+            .write(DbPriority::High, {
+                let dev = dev.clone();
+                let s = w6_uid.clone();
+                let t = w5_uid.clone();
+                move |conn| {
+                    merge_works(
+                        conn,
+                        &dev,
+                        MergeWorksInput {
+                            source_work_uid: s,
+                            target_work_uid: t,
+                        },
+                    )
+                }
+            })
+            .await
+            .expect("merge w6 -> w5");
+        assert_eq!(
+            m4.target_work.work.extra_data.get(GSM_SYNC_KEY).map(String::as_str),
+            Some(r#"{"key":"k6","source":"s6"}"#)
+        );
+        assert!(!m4.target_work.work.extra_data.contains_key(GSM_SYNC_ALIASES_KEY));
     }
 }

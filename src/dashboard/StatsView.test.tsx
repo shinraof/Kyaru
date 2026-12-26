@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createMockServices } from "../services/mock";
 import { ThemeProvider } from "../theme/ThemeContext";
 import { StatsView, type StatsTabId } from "./StatsView";
@@ -365,5 +365,84 @@ describe("StatsView", () => {
         expect(unit.progressLabel).toMatch(/^(Finished|No file|Unread|\d+%)$/);
       }
     }
+  });
+
+  it("returns from an open WorkDetailView to the main Media catalog when clicking the active Media tab, restores title, and allows reopening works", async () => {
+    const services = createMockServices();
+    const onTitleChange = vi.fn();
+
+    function TestHarness() {
+      const [tab, setTab] = useState<StatsTabId>("media");
+      const [externalWorkUid, setExternalWorkUid] = useState<string | null>(null);
+      return (
+        <ThemeProvider services={services}>
+          <button
+            type="button"
+            onClick={() => {
+              setTab("media");
+              setExternalWorkUid("work-frieren");
+            }}
+          >
+            Jump to Frieren
+          </button>
+          <StatsView
+            services={services}
+            activeSubTab={tab}
+            onSubTabChange={setTab}
+            onTitleChange={onTitleChange}
+            externalOpenWorkUid={externalWorkUid}
+            onExternalWorkHandled={() => setExternalWorkUid(null)}
+          />
+        </ThemeProvider>
+      );
+    }
+
+    render(<TestHarness />);
+    const nav = screen.getByRole("navigation", { name: "Stats sections" });
+
+    // 1. Main Media catalog loads
+    await waitFor(() => {
+      expect(screen.getByText("本好きの下剋上")).toBeTruthy();
+      expect(screen.getByText("葬送のフリーレン")).toBeTruthy();
+    });
+
+    // 2. Click a media card to open WorkDetailView
+    fireEvent.click(screen.getByText("本好きの下剋上"));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1, name: "本好きの下剋上" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Log Session" })).toBeTruthy();
+    });
+
+    // 3. Click the active Media tab button -> WorkDetailView closes without clicking Back
+    onTitleChange.mockClear();
+    fireEvent.click(within(nav).getByRole("button", { name: "Media" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("heading", { level: 1, name: "本好きの下剋上" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Log Session" })).toBeNull();
+      expect(screen.getByPlaceholderText(/Search titles, variants, tags, or facets/i)).toBeTruthy();
+    });
+    expect(onTitleChange).toHaveBeenCalledWith("Stats");
+
+    // 4. Clicking a media card again afterwards opens WorkDetailView normally
+    fireEvent.click(screen.getByText("葬送のフリーレン"));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1, name: "葬送のフリーレン" })).toBeTruthy();
+    });
+
+    // 5. Clicking Media again closes the second WorkDetailView too
+    fireEvent.click(within(nav).getByRole("button", { name: "Media" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("heading", { level: 1, name: "葬送のフリーレン" })).toBeNull();
+    });
+
+    // 6. Switching away to Overview and jumping to a work via externalOpenWorkUid is not clobbered by prior resetSelectionNonce
+    fireEvent.click(within(nav).getByRole("button", { name: "Overview" }));
+    await waitFor(() => {
+      expect(screen.getByText("Stats — Overview")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Jump to Frieren" }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1, name: "葬送のフリーレン" })).toBeTruthy();
+    });
   });
 });

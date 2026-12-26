@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import {
   BarChart3,
   Brain,
@@ -70,6 +70,7 @@ export function StatsView({
   externalOpenWorkUid = null,
   onExternalWorkHandled,
 }: StatsViewProps) {
+  const [mediaResetNonce, setMediaResetNonce] = useState(0);
   const currentTab = STATS_TABS.find((t) => t.id === activeSubTab) ?? STATS_TABS[0];
   const hasActiveSession = Boolean(liveStats?.activeSessionUid && liveStats?.activeWorkUid);
 
@@ -88,6 +89,9 @@ export function StatsView({
   };
 
   const handleSelectSubTab = (tab: StatsTabId) => {
+    if (tab === "media" && activeSubTab === "media") {
+      setMediaResetNonce((n) => n + 1);
+    }
     onSubTabChange(tab);
     if (tab !== "media") {
       onTitleChange?.("Stats");
@@ -162,6 +166,7 @@ export function StatsView({
             externalOpenWorkUid={externalOpenWorkUid}
             onExternalWorkHandled={onExternalWorkHandled}
             refreshNonce={refreshNonce}
+            resetSelectionNonce={mediaResetNonce}
             embeddedInStats
           />
         </div>

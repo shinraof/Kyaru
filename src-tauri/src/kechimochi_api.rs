@@ -474,6 +474,39 @@ async fn get_media(
     Ok(Json(dto))
 }
 
+fn find_work_by_gsm_sync(
+    conn: &Connection,
+    needle: &str,
+) -> Result<Option<(i64, String)>, DbError> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, extra_data FROM works WHERE instr(lower(extra_data), 'gsm_sync') > 0 ORDER BY id ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut alias_match: Option<(i64, String)> = None;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let extra_raw: String = row.get(1)?;
+        let Ok(extra_map) = serde_json::from_str::<BTreeMap<String, String>>(&extra_raw) else {
+            continue;
+        };
+        if let Some(primary) = crate::db::library::extract_gsm_sync_primary(&extra_map) {
+            if crate::db::library::gsm_sync_values_equal(&primary, needle) {
+                return Ok(Some((id, extra_raw)));
+            }
+        }
+        if alias_match.is_none()
+            && crate::db::library::extra_data_matches_gsm_sync(&extra_map, needle)
+        {
+            alias_match = Some((id, extra_raw));
+        }
+    }
+    Ok(alias_match)
+}
+
 async fn upsert_media(
     State(state): State<AppState>,
     Json(input): Json<KechimochiMediaInput>,
@@ -490,24 +523,46 @@ async fn upsert_media(
                 return Err(DbError::Validation("Media title cannot be empty".into()));
             }
             let variant = input.variant.trim();
-            let existing: Option<(i64, String)> = conn
-                .query_row(
+            let existing: Option<(i64, String)> = if let Some(needle) = incoming_extra
+                .as_ref()
+                .and_then(crate::db::library::extract_gsm_sync_primary)
+            {
+                match find_work_by_gsm_sync(conn, &needle)? {
+                    Some(found) => Some(found),
+                    None => conn
+                        .query_row(
+                            "SELECT id, extra_data FROM works WHERE title = ?1 AND variant = ?2",
+                            params![title, variant],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?,
+                }
+            } else {
+                conn.query_row(
                     "SELECT id, extra_data FROM works WHERE title = ?1 AND variant = ?2",
                     params![title, variant],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .optional()?;
+                .optional()?
+            };
 
             let now = chrono::Utc::now().timestamp_millis();
             let trimmed_ct = input.content_type.trim();
             if let Some((work_id, existing_extra_json)) = existing {
-                let mut merged_extra: BTreeMap<String, String> =
+                let existing_extra: BTreeMap<String, String> =
                     serde_json::from_str(&existing_extra_json).unwrap_or_default();
+                let mut merged_extra = existing_extra.clone();
                 let extra_json = if let Some(incoming) = incoming_extra {
                     crate::db::library::merge_extra_data_case_insensitive(
                         &mut merged_extra,
-                        incoming,
-                    )?
+                        incoming.clone(),
+                    )?;
+                    crate::db::library::merge_gsm_sync_identities_into(
+                        &mut merged_extra,
+                        &existing_extra,
+                        &incoming,
+                    );
+                    crate::db::library::normalize_and_serialize_extra_data(&merged_extra)?
                 } else {
                     crate::db::library::normalize_and_serialize_extra_data(&merged_extra)?
                 };
@@ -635,21 +690,23 @@ async fn update_media(
                 params![work_id],
                 |r| r.get(0),
             )?;
-            let merged_extra: BTreeMap<String, String> =
+            let existing_extra: BTreeMap<String, String> =
                 serde_json::from_str(&existing_extra_json).unwrap_or_default();
-            let preserved_gsm = merged_extra.get("gsm_sync").cloned();
 
             let extra_json = if let Some(incoming) = incoming_extra {
                 let mut next = BTreeMap::new();
-                crate::db::library::merge_extra_data_case_insensitive(&mut next, incoming)?;
-                if !next.keys().any(|k| k.eq_ignore_ascii_case("gsm_sync")) {
-                    if let Some(gsm) = preserved_gsm {
-                        next.insert("gsm_sync".to_string(), gsm);
-                    }
-                }
+                crate::db::library::merge_extra_data_case_insensitive(
+                    &mut next,
+                    incoming.clone(),
+                )?;
+                crate::db::library::merge_gsm_sync_identities_into(
+                    &mut next,
+                    &existing_extra,
+                    &incoming,
+                );
                 crate::db::library::normalize_and_serialize_extra_data(&next)?
             } else {
-                crate::db::library::normalize_and_serialize_extra_data(&merged_extra)?
+                crate::db::library::normalize_and_serialize_extra_data(&existing_extra)?
             };
             let now = chrono::Utc::now().timestamp_millis();
             let title = input.title.trim();

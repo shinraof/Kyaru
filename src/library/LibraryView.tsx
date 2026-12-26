@@ -148,6 +148,7 @@ interface LibraryViewProps {
   externalOpenWorkUid?: string | null;
   onExternalWorkHandled?: () => void;
   refreshNonce?: number;
+  resetSelectionNonce?: number;
   embeddedInStats?: boolean;
 }
 
@@ -157,6 +158,7 @@ export function LibraryView({
   externalOpenWorkUid = null,
   onExternalWorkHandled,
   refreshNonce = 0,
+  resetSelectionNonce = 0,
   embeddedInStats = false,
 }: LibraryViewProps) {
   const [works, setWorks] = useState<WorkSummary[]>([]);
@@ -293,6 +295,8 @@ export function LibraryView({
     void refreshLibrary();
   }, [refreshLibrary, refreshNonce]);
 
+  const lastResetSelectionNonceRef = useRef(resetSelectionNonce);
+
   useEffect(() => {
     if (externalOpenWorkUid) {
       setLatestEditedDetail(null);
@@ -300,6 +304,14 @@ export function LibraryView({
       onExternalWorkHandled?.();
     }
   }, [externalOpenWorkUid, onExternalWorkHandled]);
+
+  useEffect(() => {
+    if (resetSelectionNonce > lastResetSelectionNonceRef.current) {
+      lastResetSelectionNonceRef.current = resetSelectionNonce;
+      setSelectedWorkUid(null);
+      setLatestEditedDetail(null);
+    }
+  }, [resetSelectionNonce]);
 
   useEffect(() => {
     if (!selectedWorkUid) {

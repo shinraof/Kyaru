@@ -7738,6 +7738,238 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kechimochi_merge_works_preserves_gsm_sync_aliases_and_prevents_recreation() {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("gsm_merge_alias.db")).unwrap();
+        let app = build_router(db);
+
+        let gsm_1 = r#"{"key":"k1","source":"s1"}"#;
+        let gsm_2 = r#"{"key":"k2","source":"s2"}"#;
+        let gsm_2_reordered = r#" { "source" : "s2" , "key" : "k2" } "#;
+        let gsm_3 = r#"{"key":"k3","source":"s3"}"#;
+
+        // 1. Create two distinct GSM-synced works via POST /api/media.
+        let create_1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media")
+                    .header("x-kechimochi-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "title": "White Album 2",
+                            "content_type": "Visual Novel",
+                            "extra_data": { "gsm_sync": gsm_1 }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_1.status(), StatusCode::CREATED);
+        let work1_id: i64 =
+            serde_json::from_slice(&create_1.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+
+        let create_2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media")
+                    .header("x-kechimochi-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "title": "WHITE ALBUM2 (OBS Window)",
+                            "content_type": "Visual Novel",
+                            "extra_data": { "gsm_sync": gsm_2 }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_2.status(), StatusCode::CREATED);
+        let work2_id: i64 =
+            serde_json::from_slice(&create_2.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_ne!(work1_id, work2_id);
+
+        let fetch_uid = |id: i64| {
+            let app = app.clone();
+            async move {
+                let r = app
+                    .oneshot(
+                        Request::builder()
+                            .method("GET")
+                            .uri(format!("/api/media/{id}"))
+                            .header("x-kechimochi-api", "1")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+                let v: serde_json::Value =
+                    serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                v["uid"].as_str().unwrap().to_string()
+            }
+        };
+        let work1_uid = fetch_uid(work1_id).await;
+        let work2_uid = fetch_uid(work2_id).await;
+
+        // 2. Merge work 2 into work 1 via POST /api/v1/works/merge.
+        let merge_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/works/merge")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sourceWorkUid": work2_uid,
+                            "targetWorkUid": work1_uid,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(merge_resp.status(), StatusCode::OK);
+
+        // 3. Re-upsert work 2's title with canonically equivalent gsm_sync (reordered keys + whitespace).
+        //    Must match work 1 via gsm_sync_aliases, return work 1's ID, and create zero new works.
+        let alias_upsert = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/media")
+                    .header("x-kechimochi-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "title": "WHITE ALBUM2 (OBS Window)",
+                            "content_type": "Visual Novel",
+                            "extra_data": {
+                                "gsm_sync": gsm_2_reordered,
+                                "VNDB ID": "v7771"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alias_upsert.status(), StatusCode::CREATED);
+        let returned_id: i64 =
+            serde_json::from_slice(&alias_upsert.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(returned_id, work1_id);
+
+        // Confirm zero duplicate works were created and work 1 retains primary gsm_sync + alias.
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/media")
+                    .header("x-kechimochi-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let works: Vec<serde_json::Value> =
+            serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(works.len(), 1);
+        assert_eq!(works[0]["id"].as_i64(), Some(work1_id));
+        assert_eq!(works[0]["title"], "White Album 2");
+        let extra_after_post: serde_json::Value =
+            serde_json::from_str(works[0]["extra_data"].as_str().unwrap()).unwrap();
+        assert_eq!(extra_after_post["gsm_sync"], gsm_1);
+        assert_eq!(extra_after_post["VNDB ID"], "v7771");
+        let aliases_after_post: Vec<String> =
+            serde_json::from_str(extra_after_post["gsm_sync_aliases"].as_str().unwrap()).unwrap();
+        assert_eq!(aliases_after_post, vec![gsm_2]);
+
+        // 4. PUT /api/media/{work1_id} without gsm_sync or gsm_sync_aliases must preserve both.
+        let put_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/media/{work1_id}"))
+                    .header("x-kechimochi-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "title": "White Album 2",
+                            "content_type": "Visual Novel",
+                            "extra_data": { "Score": "9.5" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let put_dto: serde_json::Value =
+            serde_json::from_slice(&put_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let extra_after_put: serde_json::Value =
+            serde_json::from_str(put_dto["extra_data"].as_str().unwrap()).unwrap();
+        assert_eq!(extra_after_put["Score"], "9.5");
+        assert_eq!(extra_after_put["gsm_sync"], gsm_1);
+        let aliases_after_put: Vec<String> =
+            serde_json::from_str(extra_after_put["gsm_sync_aliases"].as_str().unwrap()).unwrap();
+        assert_eq!(aliases_after_put, vec![gsm_2]);
+
+        // 5. PUT /api/media/{work1_id} with a different incoming gsm_sync keeps primary and appends alias.
+        let put_new_gsm = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/media/{work1_id}"))
+                    .header("x-kechimochi-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "title": "White Album 2",
+                            "content_type": "Visual Novel",
+                            "extra_data": { "gsm_sync": gsm_3 }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_new_gsm.status(), StatusCode::OK);
+        let put_new_dto: serde_json::Value =
+            serde_json::from_slice(&put_new_gsm.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let extra_after_put2: serde_json::Value =
+            serde_json::from_str(put_new_dto["extra_data"].as_str().unwrap()).unwrap();
+        assert_eq!(extra_after_put2["gsm_sync"], gsm_1);
+        let aliases_after_put2: Vec<String> =
+            serde_json::from_str(extra_after_put2["gsm_sync_aliases"].as_str().unwrap()).unwrap();
+        assert_eq!(aliases_after_put2, vec![gsm_2, gsm_3]);
+    }
+
+    #[tokio::test]
     async fn video_folder_scan_and_import_http_roundtrip_and_lan_guard() {
         let dir = tempfile::tempdir().unwrap();
         let db = DbHandle::open(dir.path().join("video_folder_http.db")).unwrap();
