@@ -398,17 +398,22 @@ jobs:
           original_text = manifest.read_text(encoding="utf-8")
           text = original_text
 
-          # 1. Ensure CAMERA permission (for Kyaru Connect QR code pairing scanner).
-          has_camera_attr = re.search(
-              r'<uses-permission\b[^>]*android:name\s*=\s*["\']android\.permission\.CAMERA["\']',
-              text,
-          )
-          if has_camera_attr is None:
-              manifest_open = re.search(r"<manifest\b[^>]*>", text)
-              if manifest_open is None:
-                  raise SystemExit(f"Could not locate <manifest> opening tag in {manifest}")
-              camera_perm = '\n    <uses-permission android:name="android.permission.CAMERA" />'
-              text = text[:manifest_open.end()] + camera_perm + text[manifest_open.end():]
+          # 1. Ensure required Kyaru Connect permissions (camera for QR + network/multicast for mDNS/LAN).
+          for perm in (
+              "android.permission.CAMERA",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+          ):
+              has_perm = re.search(
+                  rf'<uses-permission\b[^>]*android:name\s*=\s*["\']{re.escape(perm)}["\']',
+                  text,
+              )
+              if has_perm is None:
+                  manifest_open = re.search(r"<manifest\b[^>]*>", text)
+                  if manifest_open is None:
+                      raise SystemExit(f"Could not locate <manifest> opening tag in {manifest}")
+                  perm_tag = f'\n    <uses-permission android:name="{perm}" />'
+                  text = text[:manifest_open.end()] + perm_tag + text[manifest_open.end():]
 
           # 2. Locate <activity ... MainActivity> and ensure kyaru://pair deep-link intent-filter.
           main_activity_matches = [
@@ -475,15 +480,20 @@ jobs:
           if root.tag != "manifest":
               raise SystemExit(f"Expected <manifest> root element in {manifest}, got <{root.tag}>")
 
-          has_camera_perm = any(
-              elem.attrib.get(f"{ANDROID_NS}name") == "android.permission.CAMERA"
+          declared_perms = {
+              elem.attrib.get(f"{ANDROID_NS}name")
               for elem in root.findall("uses-permission")
-          )
-          if not has_camera_perm:
-              raise SystemExit(
-                  f"Post-patch verification failed in {manifest}: "
-                  'missing <uses-permission android:name="android.permission.CAMERA" />'
-              )
+          }
+          for perm in (
+              "android.permission.CAMERA",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+          ):
+              if perm not in declared_perms:
+                  raise SystemExit(
+                      f"Post-patch verification failed in {manifest}: "
+                      f'missing <uses-permission android:name="{perm}" />'
+                  )
 
           def is_main_activity_name(name):
               return bool(name) and (name == "MainActivity" or name.endswith(".MainActivity"))
@@ -533,10 +543,47 @@ jobs:
           KYARU_GOOGLE_CLIENT_SECRET: ${{ secrets.KYARU_GOOGLE_CLIENT_SECRET }}
           HOSHI_GOOGLE_CLIENT_ID: ${{ secrets.HOSHI_GOOGLE_CLIENT_ID }}
           HOSHI_GOOGLE_CLIENT_SECRET: ${{ secrets.HOSHI_GOOGLE_CLIENT_SECRET }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           mkdir -p "${LINDERA_BUILD_DICTIONARY_CACHE_DIR}"
-          npx tauri android build --apk --target aarch64 --ci
+          TAURI_ANDROID_CONFIG="$(python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          conf = json.loads(Path("src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+          base_ver = str(conf.get("version", "0.1.0")).strip()
+          m = re.match(r"^(\d+)\.(\d+)\.(\d+)", base_ver)
+          if not m:
+              raise SystemExit(f"Unsupported base version in tauri.conf.json: {base_ver}")
+          major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+          run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
+          # Strictly monotonic versionCode > 1000 across prereleases and patch releases.
+          version_code = major * 100_000_000 + minor * 1_000_000 + patch * 10_000 + run_num
+          if version_code <= 1000 or version_code > 2_100_000_000:
+              raise SystemExit(f"Computed Android versionCode out of bounds: {version_code}")
+
+          raw_tag = os.environ.get("INPUT_TAG_NAME", "").strip()
+          if not raw_tag and os.environ.get("EVENT_NAME") == "push":
+              raw_tag = os.environ.get("REF_NAME", "").strip()
+          candidate_ver = raw_tag.lstrip("v") if raw_tag else base_ver
+          # Tauri expects SemVer for `version`.
+          if not re.match(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$", candidate_ver):
+              candidate_ver = base_ver
+
+          print(json.dumps({
+              "version": candidate_ver,
+              "bundle": {"android": {"versionCode": version_code}},
+          }))
+          PY
+          )"
+          echo "Using Android version override: ${TAURI_ANDROID_CONFIG}"
+          npx tauri android build --apk --target aarch64 --ci --config "${TAURI_ANDROID_CONFIG}"
 
       - name: Zipalign, sign, and verify APK
         id: sign

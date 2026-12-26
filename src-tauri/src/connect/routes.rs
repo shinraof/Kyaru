@@ -12,7 +12,7 @@ use super::config::{
 };
 use super::tls::build_pinned_http_client;
 
-pub const ROUTE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const ROUTE_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 pub const ROUTE_PRIORITY_GRACE: Duration = Duration::from_millis(300);
 pub const ROUTE_CACHE_TTL: Duration = Duration::from_secs(30);
 
@@ -91,6 +91,28 @@ fn is_overlay_interface_name(name: &str) -> bool {
         || lower.starts_with("nebula")
 }
 
+/// Returns true for local container/VM bridge interfaces whose private IPs are not
+/// reachable from other devices on the LAN (e.g. `docker0`, `br-*`, `virbr0`, `veth*`).
+pub fn is_virtual_bridge_interface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("veth")
+        || lower.starts_with("virbr")
+        || lower.starts_with("podman")
+        || lower.starts_with("cni")
+        || lower.starts_with("flannel")
+        || lower.starts_with("cali")
+        || lower.starts_with("lxc")
+        || lower.starts_with("lxdbr")
+        || lower.starts_with("incusbr")
+        || lower.starts_with("vboxnet")
+        || lower.starts_with("vmnet")
+        || lower.starts_with("kube")
+        || lower.starts_with("waydroid")
+        || lower.starts_with("anbox")
+}
+
 pub fn format_https_host_url(ip: IpAddr, port: u16) -> String {
     match normalize_ip(ip) {
         IpAddr::V4(v4) => format!("https://{v4}:{port}"),
@@ -106,6 +128,9 @@ pub fn enumerate_host_addresses(port: u16, public_urls: &[String]) -> Vec<Connec
 
     if let Ok(ifaces) = NetworkInterface::show() {
         for iface in ifaces {
+            if is_virtual_bridge_interface_name(&iface.name) {
+                continue;
+            }
             let iface_overlay = is_overlay_interface_name(&iface.name);
             for addr in iface.addr {
                 let raw_ip = normalize_ip(addr.ip());
@@ -154,6 +179,40 @@ pub fn enumerate_host_addresses(port: u16, public_urls: &[String]) -> Vec<Connec
     });
 
     candidates
+}
+
+fn summarize_probe_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        return "timed out".to_string();
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    let mut parts: Vec<String> = Vec::new();
+    while let Some(e) = cur {
+        let s = e.to_string();
+        if !s.is_empty() && !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+        cur = e.source();
+    }
+    let joined = parts.join(": ");
+    let lower = joined.to_ascii_lowercase();
+    if lower.contains("fingerprint mismatch") {
+        return "TLS certificate fingerprint mismatch (Host cert changed — re-pair)".to_string();
+    }
+    if lower.contains("connection refused") {
+        return "connection refused".to_string();
+    }
+    if lower.contains("network is unreachable") || lower.contains("no route to host") {
+        return "network unreachable".to_string();
+    }
+    if lower.contains("timed out") || lower.contains("deadline has elapsed") {
+        return "timed out".to_string();
+    }
+    if let Some(last) = parts.last() {
+        last.chars().take(120).collect()
+    } else {
+        "connection error".to_string()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -262,22 +321,38 @@ impl RouteRacer {
             futs.push(async move {
                 let tier = cand.tier;
                 let url = format!("{}/connect/v1/ping", cand.url.trim_end_matches('/'));
-                let ok = match tokio::time::timeout(probe_timeout, cli.get(&url).send()).await {
-                    Ok(Ok(resp)) if resp.status().is_success() => {
-                        match resp.bytes().await {
-                            Ok(bytes) => serde_json::from_slice::<PingResponse>(&bytes)
-                                .is_ok_and(|p| p.ok && p.host_id == expected_host_id),
-                            Err(_) => false,
-                        }
+                let probe_result: Result<(), String> = tokio::time::timeout(probe_timeout, async {
+                    let resp = cli
+                        .get(&url)
+                        .send()
+                        .await
+                        .map_err(|e| summarize_probe_error(&e))?;
+                    if !resp.status().is_success() {
+                        return Err(format!("HTTP {}", resp.status().as_u16()));
                     }
-                    _ => false,
-                };
-                (cand, tier, ok)
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| summarize_probe_error(&e))?;
+                    let ping = serde_json::from_slice::<PingResponse>(&bytes)
+                        .map_err(|_| "invalid ping response".to_string())?;
+                    if !ping.ok {
+                        return Err("host ping returned ok=false".to_string());
+                    }
+                    if ping.host_id != expected_host_id {
+                        return Err("different Kyaru Host ID".to_string());
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap_or_else(|_| Err("timed out".to_string()));
+                (cand, tier, probe_result)
             });
         }
 
         let mut best: Option<ConnectAddressCandidate> = None;
         let mut grace_deadline: Option<tokio::time::Instant> = None;
+        let mut failure_details: Vec<String> = Vec::new();
 
         loop {
             let next_item = if let Some(deadline) = grace_deadline {
@@ -289,7 +364,7 @@ impl RouteRacer {
                 futs.next().await
             };
 
-            let Some((cand, tier, ok)) = next_item else {
+            let Some((cand, tier, probe_res)) = next_item else {
                 break;
             };
 
@@ -301,7 +376,7 @@ impl RouteRacer {
                 ConnectRouteTier::Public => {}
             }
 
-            if ok {
+            if probe_res.is_ok() {
                 let is_better = match &best {
                     None => true,
                     Some(cur) => cand.tier < cur.tier,
@@ -322,22 +397,32 @@ impl RouteRacer {
                         grace_deadline = Some(tokio::time::Instant::now() + priority_grace);
                     }
                 }
-            } else if let Some(ref winner) = best {
-                // If all higher-priority probes failed while waiting in grace window, finish early!
-                let higher_in_flight = match winner.tier {
-                    ConnectRouteTier::Lan => false,
-                    ConnectRouteTier::Overlay => remaining_lan > 0,
-                    ConnectRouteTier::Public => remaining_lan > 0 || remaining_overlay > 0,
-                };
-                if !higher_in_flight {
-                    break;
+            } else {
+                if let Err(reason) = probe_res {
+                    failure_details.push(format!("{} ({reason})", cand.url));
+                }
+                if let Some(ref winner) = best {
+                    // If all higher-priority probes failed while waiting in grace window, finish early!
+                    let higher_in_flight = match winner.tier {
+                        ConnectRouteTier::Lan => false,
+                        ConnectRouteTier::Overlay => remaining_lan > 0,
+                        ConnectRouteTier::Public => remaining_lan > 0 || remaining_overlay > 0,
+                    };
+                    if !higher_in_flight {
+                        break;
+                    }
                 }
             }
         }
 
         best.ok_or_else(|| {
+            let detail_str = if failure_details.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", failure_details.join("; "))
+            };
             format!(
-                "Unable to reach paired Kyaru Host across {} candidate route(s)",
+                "Unable to reach paired Kyaru Host across {} candidate route(s){detail_str}. Ensure the Host is running in 'Host This Device' mode and its firewall allows incoming TCP traffic on the Connect port.",
                 candidates.len()
             )
         })

@@ -1549,3 +1549,51 @@ async fn remote_hachidori_dictionary_bridge_relay_embedded_and_client_modes() {
 
     host.connect.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_virtual_bridge_filtering_and_route_failure_diagnostics() {
+    use super::routes::is_virtual_bridge_interface_name;
+
+    assert!(is_virtual_bridge_interface_name("docker0"));
+    assert!(is_virtual_bridge_interface_name("br-a1b2c3d4"));
+    assert!(is_virtual_bridge_interface_name("virbr0"));
+    assert!(is_virtual_bridge_interface_name("veth1234"));
+    assert!(is_virtual_bridge_interface_name("waydroid0"));
+    assert!(!is_virtual_bridge_interface_name("wlan0"));
+    assert!(!is_virtual_bridge_interface_name("enp4s0"));
+    assert!(!is_virtual_bridge_interface_name("tailscale0"));
+
+    // Closed local port produces actionable per-route error diagnostics with URL + reason + firewall hint.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let racer = RouteRacer::new();
+    let fp = "a".repeat(64);
+    let url = format!("https://127.0.0.1:{closed_port}");
+    let err = racer
+        .race_candidates_with_config(
+            "host-1",
+            &fp,
+            &[ConnectAddressCandidate {
+                url: url.clone(),
+                tier: ConnectRouteTier::Lan,
+                label: "LAN".into(),
+            }],
+            Duration::from_millis(800),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(err.contains(&url), "error should include tried URL: {err}");
+    assert!(
+        err.contains("connection refused") || err.contains("timed out"),
+        "error should include compact failure reason: {err}"
+    );
+    assert!(
+        err.contains("firewall"),
+        "error should include firewall hint: {err}"
+    );
+}
+

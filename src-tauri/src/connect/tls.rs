@@ -282,7 +282,9 @@ pub fn build_pinned_tls_client_config(expected_fingerprint: &str) -> Result<Clie
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // reqwest is built without the `http2` feature; advertise HTTP/1.1 only so
+    // TLS peers and reverse proxies never negotiate h2 over an HTTP/1.1 client.
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(cfg)
 }
 
@@ -329,7 +331,7 @@ pub fn build_tofu_http_client(
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     let client = reqwest::Client::builder()
         .use_preconfigured_tls(tls_cfg)

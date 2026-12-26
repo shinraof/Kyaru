@@ -914,8 +914,13 @@ export function KyaruConnectPanel({
 
             {/* Detected LAN / Overlay Addresses */}
             <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
-              <div className="text-[11px] font-medium text-[var(--m3-on-surface-variant)]">
-                Detected Addresses
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div className="text-[11px] font-medium text-[var(--m3-on-surface-variant)]">
+                  Detected Addresses
+                </div>
+                <span className="font-mono text-[10px] tabular-nums text-[var(--m3-on-surface-variant)]">
+                  Allow TCP {config.hostPort} in firewall (e.g. ufw allow {config.hostPort}/tcp)
+                </span>
               </div>
               {status.hostAddresses.length === 0 ? (
                 <p className="text-[11px] text-[var(--m3-on-surface-variant)]">
