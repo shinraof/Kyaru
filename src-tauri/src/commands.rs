@@ -1824,6 +1824,154 @@ pub async fn pick_local_folder(
     }
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFileFilter {
+    pub name: String,
+    pub extensions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickLocalFileOptions {
+    pub title: Option<String>,
+    #[serde(default)]
+    pub filters: Vec<LocalFileFilter>,
+}
+
+#[tauri::command]
+pub async fn pick_local_file(
+    app: tauri::AppHandle,
+    options: Option<PickLocalFileOptions>,
+) -> Result<Option<String>, DbError> {
+    let opts = options.unwrap_or_default();
+    let dialog_title = opts
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Select File")
+        .to_string();
+    let filters = opts.filters;
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gtk::prelude::{FileChooserExt, NativeDialogExt};
+        use tauri::Manager;
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        let app_for_main = app.clone();
+        app.run_on_main_thread(move || {
+            let parent = app_for_main
+                .get_webview_window("main")
+                .and_then(|w| w.gtk_window().ok());
+            let chooser = gtk::FileChooserNative::new(
+                Some(&dialog_title),
+                parent.as_ref(),
+                gtk::FileChooserAction::Open,
+                Some("Open"),
+                Some("Cancel"),
+            );
+            chooser.set_modal(true);
+            chooser.set_select_multiple(false);
+
+            let mut added_any_filter = false;
+            for f in &filters {
+                let mut patterns = Vec::new();
+                for ext in &f.extensions {
+                    let cleaned = ext.trim().trim_start_matches('.');
+                    if cleaned.is_empty() {
+                        continue;
+                    }
+                    if cleaned == "*" {
+                        patterns.push("*".to_string());
+                    } else {
+                        let lower = cleaned.to_lowercase();
+                        let upper = cleaned.to_uppercase();
+                        patterns.push(format!("*.{lower}"));
+                        if upper != lower {
+                            patterns.push(format!("*.{upper}"));
+                        }
+                        if cleaned != lower && cleaned != upper {
+                            patterns.push(format!("*.{cleaned}"));
+                        }
+                    }
+                }
+                if patterns.is_empty() {
+                    continue;
+                }
+                let gtk_filter = gtk::FileFilter::new();
+                let name = f.name.trim();
+                if !name.is_empty() {
+                    gtk_filter.set_name(Some(name));
+                }
+                for pattern in patterns {
+                    gtk_filter.add_pattern(&pattern);
+                }
+                chooser.add_filter(gtk_filter);
+                added_any_filter = true;
+            }
+            if added_any_filter {
+                let all_filter = gtk::FileFilter::new();
+                all_filter.set_name(Some("All Files"));
+                all_filter.add_pattern("*");
+                chooser.add_filter(all_filter);
+            }
+
+            let tx_cell = RefCell::new(Some(tx));
+            let holder: Rc<RefCell<Option<gtk::FileChooserNative>>> =
+                Rc::new(RefCell::new(Some(chooser.clone())));
+            let holder_cb = Rc::clone(&holder);
+
+            chooser.connect_response(move |dlg, resp| {
+                let picked = if resp == gtk::ResponseType::Accept {
+                    dlg.filename().map(|p| p.to_string_lossy().to_string())
+                } else {
+                    None
+                };
+                if let Some(sender) = tx_cell.borrow_mut().take() {
+                    let _ = sender.send(picked);
+                }
+                dlg.destroy();
+                holder_cb.borrow_mut().take();
+            });
+            chooser.show();
+        })
+        .map_err(|e| DbError::Validation(format!("Failed to open file picker: {e}")))?;
+
+        rx.await
+            .map_err(|_| DbError::Validation("File picker channel closed".into()))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let _ = app;
+        let mut dialog = rfd::AsyncFileDialog::new().set_title(&dialog_title);
+        for f in &filters {
+            let ext_refs: Vec<&str> = f
+                .extensions
+                .iter()
+                .map(|e| e.trim().trim_start_matches('.'))
+                .filter(|e| !e.is_empty())
+                .collect();
+            if !ext_refs.is_empty() {
+                dialog = dialog.add_filter(&f.name, &ext_refs);
+            }
+        }
+        let handle = dialog.pick_file().await;
+        Ok(handle.map(|h| h.path().to_string_lossy().to_string()))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, dialog_title, filters);
+        Ok(None)
+    }
+}
+
 #[tauri::command]
 pub async fn scan_local_video_folder(
     db: State<'_, DbHandle>,

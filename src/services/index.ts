@@ -450,6 +450,11 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.pickLocalFolder(title);
       }),
+    pickLocalFile: (options) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.pickLocalFile(options);
+      }),
     scanLocalVideoFolder: (input) =>
       resolveBackend().then((s) => {
         rememberAutoBackend(s);
@@ -480,6 +485,9 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.resolveUnitVideoStream(unitUid, quality, startSeconds);
       }),
+    get kind() {
+      return resolvedBackend?.kind ?? "web";
+    },
     // Delegate to the resolved backend: false for live web_server, true for standalone mock preview.
     get torrentsSupported() {
       return resolvedBackend?.torrentsSupported ?? false;

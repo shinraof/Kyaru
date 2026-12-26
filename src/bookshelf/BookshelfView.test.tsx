@@ -710,6 +710,88 @@ describe("BookshelfView", () => {
       expect(onOpenReader).toHaveBeenCalledWith("work-series-cloud", "u-series-2");
     });
   });
+
+  it("relinks a series folder directly via native pickLocalFolder on desktop and links local files in-place via pickLocalFile in MediaAssetBindModal", async () => {
+    const services = createMockServices();
+    const pickFolderSpy = vi
+      .spyOn(services, "pickLocalFolder")
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce("/mnt/books/bookworm");
+    const relinkSpy = vi
+      .spyOn(services, "relinkWorkMediaFolder")
+      .mockResolvedValue({
+        workUid: "work-bookworm",
+        folderPath: "/mnt/books/bookworm",
+        matchedCount: 2,
+        skippedCount: 0,
+        unmatchedUnitUids: [],
+        matches: [],
+      });
+    const pickFileSpy = vi
+      .spyOn(services, "pickLocalFile")
+      .mockResolvedValue("/mnt/books/bookworm/vol2.epub");
+    const bindLocalSpy = vi.spyOn(services, "bindUnitLocalMedia");
+
+    render(
+      <BookshelfView
+        services={services}
+        onTitleChange={vi.fn()}
+        onOpenReader={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(await screen.findByText("本好きの下剋上"));
+    const relinkBtn = await screen.findByRole("button", {
+      name: "Relink Folder",
+    });
+
+    // Cancel picker -> no manual input shown and no relink invoked
+    fireEvent.click(relinkBtn);
+    await waitFor(() => {
+      expect(pickFolderSpy).toHaveBeenCalledWith(
+        "Select Bookshelf Folder to Relink",
+      );
+    });
+    expect(
+      screen.queryByPlaceholderText(/\/path\/to\/bookshelf\/folder/i),
+    ).toBeNull();
+    expect(relinkSpy).not.toHaveBeenCalled();
+
+    // Pick folder -> relinks immediately and shows status banner
+    fireEvent.click(relinkBtn);
+    await waitFor(() => {
+      expect(relinkSpy).toHaveBeenCalledWith(
+        "work-bookworm",
+        "/mnt/books/bookworm",
+      );
+      expect(
+        screen.getByText(/Matched 2 unit\(s\), skipped 0, unmatched 0\./i),
+      ).toBeTruthy();
+    });
+
+    // Open Bind File modal -> Link Local File In-Place uses pickLocalFile with Reading filters
+    fireEvent.click(screen.getAllByRole("button", { name: "Bind File" })[0]);
+    const linkLocalBtn = await screen.findByRole("button", {
+      name: /Link Local File In-Place/i,
+    });
+    fireEvent.click(linkLocalBtn);
+
+    await waitFor(() => {
+      expect(pickFileSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          filters: expect.arrayContaining([
+            expect.objectContaining({
+              extensions: expect.arrayContaining(["epub", "cbz", "zip"]),
+            }),
+          ]),
+        }),
+      );
+      expect(bindLocalSpy).toHaveBeenCalledWith(
+        expect.any(String),
+        "/mnt/books/bookworm/vol2.epub",
+      );
+    });
+  });
 });
 
 describe("EpubImportModal Bookshelf grouping", () => {

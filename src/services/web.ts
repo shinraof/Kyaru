@@ -1060,6 +1060,9 @@ export function createWebServices(baseUrl = ""): AppServices {
     pickLocalFolder() {
       return Promise.resolve(null);
     },
+    async pickLocalFile() {
+      return null;
+    },
     scanLocalVideoFolder(input) {
       return requestJson<ScannedVideoFolderResult>(api("/video/folder/scan"), {
         method: "POST",
@@ -1105,6 +1108,7 @@ export function createWebServices(baseUrl = ""): AppServices {
       }
       return res;
     },
+    kind: "web",
     torrentsSupported: false,
     searchNyaa: () => Promise.reject(new Error(TORRENTS_DESKTOP_ONLY)),
     inspectTorrent: () => Promise.reject(new Error(TORRENTS_DESKTOP_ONLY)),

@@ -141,7 +141,9 @@ describe("SyncSettingsPanel", () => {
   it("supports Shared Folder browsing, auto-save on folder pick, and Test Connection", async () => {
     const services = createMockServices();
     await resetMockSync(services);
-    vi.spyOn(services, "pickLocalFolder").mockResolvedValue("/mnt/syncthing/kyaru");
+    const pickSpy = vi
+      .spyOn(services, "pickLocalFolder")
+      .mockResolvedValue("/mnt/syncthing/kyaru");
     const updateSpy = vi.spyOn(services, "updateSyncConfig");
     const testSpy = vi.spyOn(services, "testSyncConnection");
 
@@ -153,11 +155,18 @@ describe("SyncSettingsPanel", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Shared Folder" }));
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Browse Folder/i })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Choose Folder/i })).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /Browse Folder/i }));
+    // Desktop never shows a manual text input for the sync folder path
+    expect(
+      screen.queryByPlaceholderText("/path/to/syncthing/kyaru-sync"),
+    ).toBeNull();
+    expect(screen.getByText("No sync folder selected")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Choose Folder/i }));
     await waitFor(() => {
+      expect(pickSpy).toHaveBeenCalledWith("Select Sync Folder");
       expect(updateSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({
           transportKind: "local_folder",
@@ -166,6 +175,7 @@ describe("SyncSettingsPanel", () => {
         }),
       );
     });
+    expect(screen.getByText("/mnt/syncthing/kyaru")).toBeTruthy();
 
     const testBtn = screen.getByRole("button", { name: /Test Connection/i }) as HTMLButtonElement;
     expect(testBtn.disabled).toBe(false);

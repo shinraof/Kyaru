@@ -210,7 +210,7 @@ export function VideoImportModal({
     setError(null);
     try {
       const picked = await services.pickLocalFolder(
-        "Select video library or show folder",
+        "Select Video Folder to Scan",
       );
       if (picked && picked.trim()) {
         setFolderPath(picked);
@@ -712,11 +712,11 @@ export function VideoImportModal({
           ) : (
             <div className="space-y-4">
               {/* Step 1: Select & Scan Folder */}
-              <form
-                onSubmit={(e) => void handleScanFolderSubmit(e)}
-                className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-4"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              {services.kind === "web" ? (
+                <form
+                  onSubmit={(e) => void handleScanFolderSubmit(e)}
+                  className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-4"
+                >
                   <div>
                     <div className="text-xs font-semibold text-[var(--m3-on-surface)]">
                       1. Select &amp; Scan Folder
@@ -726,44 +726,98 @@ export function VideoImportModal({
                       and auto-pairs matching .srt/.ass/.vtt subtitles.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={browsingFolder || scanningFolder || importing}
-                    onClick={() => void handleBrowseFolder()}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--m3-primary-container)] px-4 py-2 text-xs font-semibold text-[var(--m3-on-primary-container)] transition hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                  >
-                    {browsingFolder ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <FolderOpen className="h-3.5 w-3.5" />
-                    )}
-                    Browse Folder...
-                  </button>
-                </div>
 
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    aria-label="Local video folder path"
-                    value={folderPath}
-                    onChange={(e) => setFolderPath(e.target.value)}
-                    placeholder="/path/to/Videos/Anime"
-                    className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-2 font-mono text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)]/70"
-                  />
-                  <button
-                    type="submit"
-                    disabled={scanningFolder || importing || !folderPath.trim()}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-high)] px-3.5 py-2 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] disabled:opacity-50 cursor-pointer"
-                  >
-                    {scanningFolder ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <FolderSearch className="h-3.5 w-3.5" />
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      aria-label="Local video folder path"
+                      value={folderPath}
+                      onChange={(e) => setFolderPath(e.target.value)}
+                      placeholder="/path/to/Videos/Anime"
+                      className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-2 font-mono text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)]/70"
+                    />
+                    <button
+                      type="submit"
+                      disabled={scanningFolder || importing || !folderPath.trim()}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-high)] px-3.5 py-2 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] disabled:opacity-50 cursor-pointer"
+                    >
+                      {scanningFolder ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <FolderSearch className="h-3.5 w-3.5" />
+                      )}
+                      Scan Folder
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-[var(--m3-on-surface)]">
+                        1. Select &amp; Scan Folder
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-[var(--m3-on-surface-variant)]">
+                        Recursively scans subfolders for videos (.mkv, .mp4, .webm, etc.)
+                        and auto-pairs matching .srt/.ass/.vtt subtitles.
+                      </p>
+                    </div>
+                    {!folderPath.trim() && (
+                      <button
+                        type="button"
+                        disabled={browsingFolder || scanningFolder || importing}
+                        onClick={() => void handleBrowseFolder()}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--m3-primary-container)] px-4 py-2 text-xs font-semibold text-[var(--m3-on-primary-container)] transition hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                      >
+                        {browsingFolder ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <FolderOpen className="h-3.5 w-3.5" />
+                        )}
+                        Choose Video Folder…
+                      </button>
                     )}
-                    Scan Folder
-                  </button>
+                  </div>
+
+                  {folderPath.trim() && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div
+                        aria-label="Selected video folder path"
+                        title={folderPath}
+                        className="flex min-w-[200px] flex-1 items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-2 font-mono text-xs text-[var(--m3-on-surface)]"
+                      >
+                        <span className="truncate">{folderPath}</span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={browsingFolder || scanningFolder || importing}
+                        onClick={() => void handleBrowseFolder()}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3.5 py-2 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
+                      >
+                        {browsingFolder ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <FolderOpen className="h-3.5 w-3.5" />
+                        )}
+                        Change Folder…
+                      </button>
+                      <button
+                        type="button"
+                        disabled={scanningFolder || importing}
+                        onClick={() => void runFolderScan(folderPath)}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-high)] px-3.5 py-2 text-xs font-semibold text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-highest)] disabled:opacity-50 cursor-pointer"
+                      >
+                        {scanningFolder ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <FolderSearch className="h-3.5 w-3.5" />
+                        )}
+                        Rescan
+                      </button>
+                    </div>
+                  )}
                 </div>
-              </form>
+              )}
 
               {/* Scanning state */}
               {scanningFolder && (

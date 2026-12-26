@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Database,
   FileUp,
+  FolderOpen,
   Loader2,
   X,
 } from "lucide-react";
@@ -58,6 +59,7 @@ export function GsmImportModal({
   onClose,
   onImported,
 }: GsmImportModalProps) {
+  const isWeb = services.kind === "web";
   const [dbPath, setDbPath] = useState("");
   const [dbBase64, setDbBase64] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
@@ -106,6 +108,36 @@ export function GsmImportModal({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleBrowseGsmDb = async () => {
+    setError(null);
+    try {
+      const picked = await services.pickLocalFile({
+        title: "Select GameSentenceMiner Database (gsm.db)",
+        filters: [
+          {
+            name: "SQLite Database",
+            extensions: ["db", "sqlite", "sqlite3"],
+          },
+        ],
+      });
+      if (!picked?.trim()) return;
+      const trimmed = picked.trim();
+      setDbPath(trimmed);
+      setDbBase64(null);
+      setFileName(null);
+      await inspectDatabase({ path: trimmed, b64: null });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleUseDefaultDb = async () => {
+    setDbPath("");
+    setDbBase64(null);
+    setFileName(null);
+    await inspectDatabase({ path: "", b64: null });
   };
 
   const handleApplyImport = async () => {
@@ -233,32 +265,77 @@ export function GsmImportModal({
                   />
                 </label>
 
-                <div className="flex flex-col justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--text-primary)]">
-                      Or enter local gsm.db path (Desktop)
-                    </label>
-                    <input
-                      type="text"
-                      value={dbPath}
-                      onChange={(e) => {
-                        setDbPath(e.target.value);
-                        setDbBase64(null);
-                        setFileName(null);
-                      }}
-                      placeholder="/home/user/.config/GameSentenceMiner/gsm.db"
-                      className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)]"
-                    />
+                <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
+                  {isWeb ? (
+                    <div>
+                      <label className="block text-xs font-medium text-[var(--text-primary)]">
+                        Or enter local gsm.db path
+                      </label>
+                      <input
+                        type="text"
+                        value={dbPath}
+                        onChange={(e) => {
+                          setDbPath(e.target.value);
+                          setDbBase64(null);
+                          setFileName(null);
+                        }}
+                        placeholder="/home/user/.config/GameSentenceMiner/gsm.db"
+                        className="mt-1.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)]"
+                      />
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <span className="block text-xs font-medium text-[var(--text-primary)]">
+                        Local gsm.db Database
+                      </span>
+                      <div
+                        aria-label="Selected gsm.db path"
+                        title={dbPath.trim() || "Auto-detected default gsm.db"}
+                        className={`flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs ${
+                          dbPath.trim()
+                            ? "text-[var(--text-primary)]"
+                            : "text-[var(--text-muted)]"
+                        }`}
+                      >
+                        <span className="truncate">
+                          {dbPath.trim() || "Auto-detected default gsm.db"}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!isWeb && (
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() => void handleBrowseGsmDb()}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        Browse gsm.db…
+                      </button>
+                    )}
+                    {!isWeb && dbPath.trim().length > 0 && (
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() => void handleUseDefaultDb()}
+                        className="inline-flex items-center justify-center rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                      >
+                        Use Default
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => void inspectDatabase({ path: dbPath, b64: dbBase64 })}
+                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                    >
+                      {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      Inspect Database
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => void inspectDatabase({ path: dbPath, b64: dbBase64 })}
-                    className="mt-2.5 inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50"
-                  >
-                    {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    Inspect Database
-                  </button>
                 </div>
               </div>
 

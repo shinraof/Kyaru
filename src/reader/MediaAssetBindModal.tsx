@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
+  FolderOpen,
   Link2,
   Trash2,
   Upload,
@@ -11,6 +12,7 @@ import {
 import type {
   AppServices,
   EpubBookManifest,
+  LocalFileFilter,
   MediaAssetInfo,
   Unit,
   Work,
@@ -18,7 +20,7 @@ import type {
 
 export interface MediaAssetBindModalProps {
   services: AppServices;
-  work: Pick<Work, "uid" | "title">;
+  work: Pick<Work, "uid" | "title"> & Partial<Pick<Work, "category">>;
   unit: Pick<
     Unit,
     "uid" | "unitKind" | "numberLabel" | "title" | "mediaAssetUri" | "mediaAssetSha256"
@@ -32,6 +34,67 @@ export interface MediaAssetBindModalProps {
 }
 
 type BindTab = "upload" | "stream";
+
+function buildLocalFileFilters(
+  category?: Work["category"],
+): LocalFileFilter[] {
+  if (category === "Reading") {
+    return [
+      {
+        name: "Books & Manga",
+        extensions: ["epub", "cbz", "cbr", "zip", "pdf", "mokuro"],
+      },
+      { name: "EPUB Novels", extensions: ["epub"] },
+      {
+        name: "Manga Archives",
+        extensions: ["cbz", "cbr", "zip", "pdf", "mokuro"],
+      },
+    ];
+  }
+  if (category === "Watching") {
+    return [
+      {
+        name: "Video Files",
+        extensions: ["mkv", "mp4", "webm", "m4v", "mov", "avi", "ts", "m2ts"],
+      },
+    ];
+  }
+  if (category === "Listening") {
+    return [
+      {
+        name: "Audio Files",
+        extensions: ["mp3", "m4b", "m4a", "flac", "opus", "ogg", "wav", "aac"],
+      },
+    ];
+  }
+  return [
+    {
+      name: "Supported Media",
+      extensions: [
+        "epub",
+        "cbz",
+        "cbr",
+        "zip",
+        "pdf",
+        "mokuro",
+        "mkv",
+        "mp4",
+        "webm",
+        "m4v",
+        "mov",
+        "avi",
+        "mp3",
+        "m4b",
+        "m4a",
+        "flac",
+        "opus",
+        "ogg",
+        "wav",
+        "aac",
+      ],
+    },
+  ];
+}
 
 function formatByteSize(bytes: number | null | undefined): string {
   if (bytes == null || bytes < 0) return "—";
@@ -176,6 +239,24 @@ export function MediaAssetBindModal({
         file.name,
         new Uint8Array(buffer),
       );
+      applyUpdatedInfo(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePickLocalFile = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const picked = await services.pickLocalFile({
+        title: "Select Local Media File to Link In-Place",
+        filters: buildLocalFileFilters(work.category),
+      });
+      if (!picked?.trim()) return;
+      const next = await services.bindUnitLocalMedia(unit.uid, picked.trim());
       applyUpdatedInfo(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -407,17 +488,32 @@ export function MediaAssetBindModal({
                   : "Drop an EPUB, Manga CBZ/PDF, Video, or Audio file here"}
               </p>
               <p className="mt-1 text-xs text-[var(--m3-on-surface-variant)]">
-                Stored under media/&lt;sha256&gt;.&lt;ext&gt; (drag from file manager on Desktop to link in-place)
+                {services.kind !== "web"
+                  ? "Copy into managed vault (media/<sha256>.<ext>) or link a local file in-place."
+                  : "Stored under media/<sha256>.<ext>."}
               </p>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => fileInputRef.current?.click()}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
-              >
-                <Upload className="h-3.5 w-3.5" />
-                Choose File
-              </button>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Choose File
+                </button>
+                {services.kind !== "web" && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handlePickLocalFile()}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-4 py-1.5 text-xs font-semibold text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Link Local File In-Place…
+                  </button>
+                )}
+              </div>
               <input
                 ref={fileInputRef}
                 type="file"

@@ -981,6 +981,7 @@ pub fn run() {
             commands::attach_unit_subtitle_bytes_cmd,
             commands::import_local_video_cmd,
             commands::pick_local_folder,
+            commands::pick_local_file,
             commands::scan_local_video_folder,
             commands::import_scanned_video_shows,
             commands::check_ytdlp_status_cmd,

@@ -670,6 +670,7 @@ export interface AppServices {
   importLocalVideo(req: LocalVideoImportRequest): Promise<YoutubeImportResult>;
   openExternalUrl(url: string): Promise<void>;
   pickLocalFolder(title?: string): Promise<string | null>;
+  pickLocalFile(options?: PickLocalFileOptions): Promise<string | null>;
   scanLocalVideoFolder(
     input: ScanLocalVideoFolderInput,
   ): Promise<ScannedVideoFolderResult>;
@@ -684,6 +685,8 @@ export interface AppServices {
     quality?: ConnectVideoQuality,
     startSeconds?: number,
   ): Promise<ResolvedVideoStream>;
+  /** Runtime adapter discriminator (`"desktop"` Tauri IPC, `"web"` HTTP API, `"mock"` in-memory). */
+  kind: "desktop" | "web" | "mock";
   /** Torrent downloads are desktop-only; the web adapter reports `torrentsSupported = false`. */
   torrentsSupported: boolean;
   searchNyaa(input: NyaaSearchInput): Promise<NyaaSearchResult[]>;
@@ -2423,6 +2426,16 @@ export interface LocalVideoImportRequest {
   numberLabel?: string | null;
   unitTitle?: string | null;
   subcategory?: string | null;
+}
+
+export interface LocalFileFilter {
+  name: string;
+  extensions: string[];
+}
+
+export interface PickLocalFileOptions {
+  title?: string;
+  filters?: LocalFileFilter[];
 }
 
 export interface ScanLocalVideoFolderInput {

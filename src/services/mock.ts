@@ -6865,6 +6865,9 @@ export function createMockServices(): AppServices {
     async pickLocalFolder() {
       return "/Users/demo/Videos/Anime";
     },
+    async pickLocalFile() {
+      return null;
+    },
     async scanLocalVideoFolder(input) {
       const rootFolderPath = input.folderPath.trim().replace(/[\\/]+$/, "");
       if (!rootFolderPath) {
@@ -7285,6 +7288,7 @@ export function createMockServices(): AppServices {
         isExternal: /^https?:\/\//i.test(streamUrl),
       };
     },
+    kind: "mock",
     torrentsSupported: true,
     async searchNyaa(input) {
       const q = input.query.trim();

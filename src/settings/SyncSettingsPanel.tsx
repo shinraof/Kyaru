@@ -760,31 +760,49 @@ export function SyncSettingsPanel({
 
         {isSharedFolder && (
           <div className="space-y-3 pt-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                aria-label="Sync folder path"
-                value={folderPathDraft}
-                onChange={(e) => setFolderPathDraft(e.target.value)}
-                onBlur={() => void commitFolderPath(folderPathDraft)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void commitFolderPath(folderPathDraft);
-                  }
-                }}
-                placeholder="/path/to/syncthing/kyaru-sync"
-                className="h-9 min-w-[220px] flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 font-mono text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:border-[var(--m3-primary)] focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => void handleBrowseFolder()}
-                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                <span>Browse Folder…</span>
-              </button>
-            </div>
+            {services.kind === "web" ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  aria-label="Sync folder path"
+                  value={folderPathDraft}
+                  onChange={(e) => setFolderPathDraft(e.target.value)}
+                  onBlur={() => void commitFolderPath(folderPathDraft)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void commitFolderPath(folderPathDraft);
+                    }
+                  }}
+                  placeholder="/path/to/syncthing/kyaru-sync"
+                  className="h-9 min-w-[220px] flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 font-mono text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:border-[var(--m3-primary)] focus:outline-none"
+                />
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  aria-label="Sync folder path"
+                  title={folderPathDraft || "No sync folder selected"}
+                  className={`flex h-9 min-w-[220px] flex-1 items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 font-mono text-xs ${
+                    folderPathDraft
+                      ? "text-[var(--m3-on-surface)]"
+                      : "text-[var(--m3-on-surface-variant)]"
+                  }`}
+                >
+                  <span className="truncate">
+                    {folderPathDraft || "No sync folder selected"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleBrowseFolder()}
+                  className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>Choose Folder…</span>
+                </button>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-2">
               <button

@@ -398,12 +398,16 @@ export function WatchView({
   };
 
   const handleRelinkShowFolder = async (workUid: string) => {
-    const folder = window.prompt(
-      "Enter folder path containing episode video files to relink:",
-    );
+    setError(null);
+    let folder: string | null = null;
+    try {
+      folder = await services.pickLocalFolder("Select Video Folder to Relink");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return;
+    }
     if (!folder?.trim()) return;
     setRelinking(true);
-    setError(null);
     try {
       const report = await services.relinkWorkMediaFolder(
         workUid,

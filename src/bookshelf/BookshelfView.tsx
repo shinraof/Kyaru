@@ -531,16 +531,17 @@ export function BookshelfView({
     setImportModalMode(mode);
   };
 
-  const handleRelinkSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!selectedSeries || !relinkFolder.trim()) return;
+  const isWeb = services.kind === "web";
+
+  const runRelinkFolder = async (folderPath: string) => {
+    if (!selectedSeries || !folderPath.trim()) return;
     setRelinkBusy(true);
     setRelinkNotice(null);
     setError(null);
     try {
       const res = await services.relinkWorkMediaFolder(
         selectedSeries.uid,
-        relinkFolder.trim(),
+        folderPath.trim(),
       );
       setRelinkNotice(
         `Matched ${res.matchedCount} unit(s), skipped ${res.skippedCount}, unmatched ${res.unmatchedUnitUids.length}.`,
@@ -552,6 +553,31 @@ export function BookshelfView({
     } finally {
       setRelinkBusy(false);
     }
+  };
+
+  const handleRelinkButtonClick = async () => {
+    if (!selectedSeries) return;
+    if (isWeb) {
+      setShowRelinkBar((v) => !v);
+      setRelinkNotice(null);
+      return;
+    }
+    setRelinkNotice(null);
+    setError(null);
+    let picked: string | null = null;
+    try {
+      picked = await services.pickLocalFolder("Select Bookshelf Folder to Relink");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (!picked?.trim()) return;
+    await runRelinkFolder(picked);
+  };
+
+  const handleRelinkSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    await runRelinkFolder(relinkFolder);
   };
 
   const hasRemoteBooks = useMemo(
@@ -694,13 +720,15 @@ export function BookshelfView({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                setShowRelinkBar((v) => !v);
-                setRelinkNotice(null);
-              }}
-              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              disabled={relinkBusy}
+              onClick={() => void handleRelinkButtonClick()}
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
             >
-              <FolderSync className="h-3.5 w-3.5" />
+              {relinkBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FolderSync className="h-3.5 w-3.5" />
+              )}
               <span>Relink Folder</span>
             </button>
             <button
@@ -728,7 +756,23 @@ export function BookshelfView({
           </div>
         )}
 
-        {showRelinkBar && (
+        {relinkNotice && (
+          <div
+            role="status"
+            className="flex items-center justify-between gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-4 py-2.5 text-xs text-[var(--m3-on-surface)]"
+          >
+            <span>{relinkNotice}</span>
+            <button
+              type="button"
+              onClick={() => setRelinkNotice(null)}
+              className="text-[11px] font-medium text-[var(--m3-primary)] hover:underline cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {isWeb && showRelinkBar && (
           <form
             onSubmit={(e) => void handleRelinkSubmit(e)}
             className="m3-card-20 flex flex-wrap items-center gap-2.5 p-4"
@@ -747,11 +791,6 @@ export function BookshelfView({
             >
               {relinkBusy ? "Scanning..." : "Scan & Relink"}
             </button>
-            {relinkNotice && (
-              <span className="w-full text-xs font-medium text-[var(--m3-primary)]">
-                {relinkNotice}
-              </span>
-            )}
           </form>
         )}
 
@@ -1006,7 +1045,7 @@ export function BookshelfView({
         {bindTarget && (
           <MediaAssetBindModal
             services={services}
-            work={bindTarget.work}
+            work={{ ...bindTarget.work, category: "Reading" }}
             unit={bindTarget.unit}
             onClose={() => setBindTarget(null)}
             onUnitUpdated={() => {
@@ -1726,7 +1765,7 @@ export function BookshelfView({
       {bindTarget && (
         <MediaAssetBindModal
           services={services}
-          work={bindTarget.work}
+          work={{ ...bindTarget.work, category: "Reading" }}
           unit={bindTarget.unit}
           onClose={() => setBindTarget(null)}
           onUnitUpdated={() => {

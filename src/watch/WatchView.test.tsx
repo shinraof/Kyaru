@@ -61,14 +61,24 @@ describe("WatchView (Watch tab & YouTube yt-dlp import)", () => {
     fireEvent.click(screen.getAllByRole("button", { name: /Import Video/i })[0]);
     fireEvent.click(screen.getByRole("button", { name: /Local Folder/i }));
 
-    // Browse folder -> automatically populates path and scans recursively
-    fireEvent.click(screen.getByRole("button", { name: /Browse Folder/i }));
+    // Desktop never shows a manual folder path text input
+    expect(screen.queryByPlaceholderText("/path/to/Videos/Anime")).toBeNull();
+
+    // Choose Video Folder -> automatically populates path and scans recursively
+    const pickSpy = vi.spyOn(services, "pickLocalFolder");
+    fireEvent.click(screen.getByRole("button", { name: /Choose Video Folder/i }));
 
     await waitFor(() => {
+      expect(pickSpy).toHaveBeenCalledWith("Select Video Folder to Scan");
       expect(screen.getByText(/^2 shows$/i)).toBeTruthy();
       expect(screen.getByText(/^5 videos$/i)).toBeTruthy();
       expect(screen.getByText(/^4 paired subtitles$/i)).toBeTruthy();
     });
+
+    // Chosen folder displayed read-only with Change Folder and Rescan buttons
+    expect(screen.getByText("/Users/demo/Videos/Anime")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Change Folder/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Rescan$/i })).toBeTruthy();
 
     // Verify paired subtitle filenames, "No subtitle", and auto-match badge are visible
     expect(
@@ -112,8 +122,8 @@ describe("WatchView (Watch tab & YouTube yt-dlp import)", () => {
     expect(screen.getByText(/2\/2 subtitles paired/i)).toBeTruthy();
   });
 
-  it("scans a typed folder path and links a detected show into an existing Watch show", async () => {
-    const services = createMockServices();
+  it("scans a typed folder path on web fallback and links a detected show into an existing Watch show", async () => {
+    const services = { ...createMockServices(), kind: "web" as const };
     const existing = await services.importLocalVideo({
       videoPath: "/Users/demo/Videos/Existing/Existing_00.mkv",
       workTitle: "My Existing Anime",
@@ -128,7 +138,7 @@ describe("WatchView (Watch tab & YouTube yt-dlp import)", () => {
       expect(screen.getByText("My Existing Anime")).toBeTruthy();
     });
 
-    // Open Import Video -> Local Folder -> enter path manually and click Scan Folder
+    // Open Import Video -> Local Folder -> enter path manually on Web and click Scan Folder
     fireEvent.click(screen.getAllByRole("button", { name: /Import Video/i })[0]);
     fireEvent.click(screen.getByRole("button", { name: /Local Folder/i }));
 
@@ -157,6 +167,65 @@ describe("WatchView (Watch tab & YouTube yt-dlp import)", () => {
     await waitFor(() => {
       expect(screen.getByText(/3\/4 subtitles paired/i)).toBeTruthy();
     });
+  });
+
+  it("relinks a show folder via native pickLocalFolder without calling window.prompt and handles cancel cleanly", async () => {
+    const services = createMockServices();
+    await services.importLocalVideo({
+      videoPath: "/Users/demo/Videos/RelinkShow/ep01.mkv",
+      workTitle: "Relinkable Show",
+      numberLabel: "Ep. 1",
+      unitTitle: "Episode 1",
+      subcategory: "Anime",
+    });
+
+    const promptSpy = vi.spyOn(window, "prompt").mockImplementation(() => {
+      throw new Error("window.prompt must never be called");
+    });
+    const pickSpy = vi
+      .spyOn(services, "pickLocalFolder")
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce("/mnt/media/RelinkShow");
+    const relinkSpy = vi
+      .spyOn(services, "relinkWorkMediaFolder")
+      .mockResolvedValue({
+        workUid: "work-relink",
+        folderPath: "/mnt/media/RelinkShow",
+        matchedCount: 1,
+        skippedCount: 0,
+        unmatchedUnitUids: [],
+        matches: [],
+      });
+
+    try {
+      render(<WatchView services={services} onOpenPlayer={vi.fn()} />);
+
+      fireEvent.click(await screen.findByText("Relinkable Show"));
+      const relinkBtn = await screen.findByRole("button", {
+        name: /Relink Folder/i,
+      });
+
+      // Canceled picker returns cleanly without error or backend call
+      fireEvent.click(relinkBtn);
+      await waitFor(() => {
+        expect(pickSpy).toHaveBeenCalledWith("Select Video Folder to Relink");
+      });
+      expect(relinkSpy).not.toHaveBeenCalled();
+      expect(promptSpy).not.toHaveBeenCalled();
+
+      // Selected folder calls relinkWorkMediaFolder and displays toast
+      fireEvent.click(relinkBtn);
+      await waitFor(() => {
+        expect(relinkSpy).toHaveBeenCalledWith(
+          expect.any(String),
+          "/mnt/media/RelinkShow",
+        );
+        expect(screen.getByText(/Relinked 1 episode \(0 skipped\)\./i)).toBeTruthy();
+      });
+      expect(promptSpy).not.toHaveBeenCalled();
+    } finally {
+      promptSpy.mockRestore();
+    }
   });
 
   it("filters Host-streamed episodes via All / On Device chip, renders Host · Name label, and downloads episode to device", async () => {
@@ -306,6 +375,7 @@ describe("WatchView (Watch tab & YouTube yt-dlp import)", () => {
       };
     });
 
+    vi.spyOn(services, "pickLocalFolder").mockResolvedValue("/mnt/Anime");
     vi.spyOn(services, "scanLocalVideoFolder").mockResolvedValue({
       rootFolderPath: "/mnt/Anime",
       shows,
@@ -324,10 +394,7 @@ describe("WatchView (Watch tab & YouTube yt-dlp import)", () => {
 
     fireEvent.click(screen.getAllByRole("button", { name: /Import Video/i })[0]);
     fireEvent.click(screen.getByRole("button", { name: /Local Folder/i }));
-
-    const pathInput = screen.getByLabelText("Local video folder path");
-    fireEvent.change(pathInput, { target: { value: "/mnt/Anime" } });
-    fireEvent.click(screen.getByRole("button", { name: /Scan Folder/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Choose Video Folder/i }));
 
     await waitFor(() => {
       expect(screen.getByText(/^25 shows$/i)).toBeTruthy();

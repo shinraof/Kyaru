@@ -783,6 +783,11 @@ export function createDesktopServices(): AppServices {
         title: title ?? null,
       });
     },
+    pickLocalFile(options) {
+      return invoke<string | null>("pick_local_file", {
+        options: options ?? null,
+      });
+    },
     scanLocalVideoFolder(input) {
       return invoke<ScannedVideoFolderResult>("scan_local_video_folder", {
         input,
@@ -809,6 +814,7 @@ export function createDesktopServices(): AppServices {
       if (startSeconds !== undefined) args.startSeconds = startSeconds;
       return invoke("resolve_unit_video_stream_cmd", args);
     },
+    kind: "desktop",
     torrentsSupported: true,
     searchNyaa(input) {
       return invoke("search_nyaa_cmd", { input });

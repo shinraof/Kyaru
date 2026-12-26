@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Cloud,
   Download,
+  FolderOpen,
   FolderSync,
   Loader2,
   RefreshCw,
@@ -70,6 +71,7 @@ export function HoshiAndroidSyncPanel({
   googleDriveStatus,
   onDataChanged,
 }: HoshiAndroidSyncPanelProps) {
+  const isWeb = services.kind === "web";
   const archiveInputRef = useRef<HTMLInputElement | null>(null);
   const [cfg, setCfg] = useState<HoshiAndroidConfig | null>(null);
   const [folderDraft, setFolderDraft] = useState("");
@@ -127,6 +129,21 @@ export function HoshiAndroidSyncPanel({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleChooseFolder = async () => {
+    setError(null);
+    setNotice(null);
+    try {
+      const picked = await services.pickLocalFolder(
+        "Select Hoshi Reader Sync Folder",
+      );
+      if (picked && picked.trim().length > 0) {
+        await persistConfig({ localFolderPath: picked.trim() });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -383,18 +400,54 @@ export function HoshiAndroidSyncPanel({
 
       {cfg.targetKind === "local_folder" && (
         <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] p-3">
-          <label className="block">
-            <span className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-              Folder path
-            </span>
-            <input
-              type="text"
-              value={folderDraft}
-              onChange={(e) => setFolderDraft(e.target.value)}
-              placeholder="/home/user/Sync/Hoshi Reader"
-              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-            />
-          </label>
+          {isWeb ? (
+            <label className="block">
+              <span className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                Folder path
+              </span>
+              <input
+                type="text"
+                value={folderDraft}
+                onChange={(e) => setFolderDraft(e.target.value)}
+                placeholder="/home/user/Sync/Hoshi Reader"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+              />
+            </label>
+          ) : (
+            <div className="space-y-1">
+              <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                Folder path
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  aria-label="Hoshi sync folder path"
+                  title={folderDraft || "No folder selected"}
+                  className={`flex min-w-[200px] flex-1 items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 font-mono text-xs ${
+                    folderDraft
+                      ? "text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)]"
+                  }`}
+                >
+                  <span className="truncate">
+                    {folderDraft || "No folder selected"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleChooseFolder()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                >
+                  {saving ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <FolderOpen className="h-3.5 w-3.5" />
+                  )}
+                  Choose Folder…
+                </button>
+              </div>
+            </div>
+          )}
           <div className="flex flex-wrap gap-2">
             <button
               type="button"

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Loader2 } from "lucide-react";
+import { FolderOpen, Loader2 } from "lucide-react";
 import type { AppServices, TorrentSettings } from "../services/types";
 
 export interface TorrentSettingsPanelProps {
@@ -8,6 +8,7 @@ export interface TorrentSettingsPanelProps {
 
 /** Device-local BitTorrent settings (desktop only). Seeding is always off. */
 export function TorrentSettingsPanel({ services }: TorrentSettingsPanelProps) {
+  const isWeb = services.kind === "web";
   const [settings, setSettings] = useState<TorrentSettings | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -31,6 +32,20 @@ export function TorrentSettingsPanel({ services }: TorrentSettingsPanelProps) {
   const update = (patch: Partial<TorrentSettings>) => {
     setSaved(false);
     setSettings((prev) => (prev ? { ...prev, ...patch } : prev));
+  };
+
+  const handleChooseDownloadFolder = async () => {
+    setError(null);
+    try {
+      const picked = await services.pickLocalFolder(
+        "Select Torrent Download Folder",
+      );
+      if (picked && picked.trim().length > 0) {
+        update({ downloadDir: picked.trim() });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleSave = async (e: FormEvent) => {
@@ -64,16 +79,61 @@ export function TorrentSettingsPanel({ services }: TorrentSettingsPanelProps) {
 
   return (
     <form onSubmit={(e) => void handleSave(e)} className="space-y-4 text-xs">
-      <label className="block space-y-1">
-        <span className="font-medium text-[var(--m3-on-surface-variant)]">Download folder</span>
-        <input
-          type="text"
-          value={settings.downloadDir ?? ""}
-          onChange={(e) => update({ downloadDir: e.target.value || null })}
-          placeholder="Default (app data/torrents/downloads)"
-          className={`${inputCls} font-mono`}
-        />
-      </label>
+      {isWeb ? (
+        <label className="block space-y-1">
+          <span className="font-medium text-[var(--m3-on-surface-variant)]">
+            Download folder
+          </span>
+          <input
+            type="text"
+            value={settings.downloadDir ?? ""}
+            onChange={(e) => update({ downloadDir: e.target.value || null })}
+            placeholder="Default (app data/torrents/downloads)"
+            className={`${inputCls} font-mono`}
+          />
+        </label>
+      ) : (
+        <div className="space-y-1.5">
+          <span className="block font-medium text-[var(--m3-on-surface-variant)]">
+            Download folder
+          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <div
+              aria-label="Download folder"
+              title={
+                settings.downloadDir || "Default (app data/torrents/downloads)"
+              }
+              className={`flex min-w-[200px] flex-1 items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3 py-2 font-mono text-xs ${
+                settings.downloadDir
+                  ? "text-[var(--m3-on-surface)]"
+                  : "text-[var(--m3-on-surface-variant)]"
+              }`}
+            >
+              <span className="truncate">
+                {settings.downloadDir ||
+                  "Default (app data/torrents/downloads)"}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleChooseDownloadFolder()}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-3.5 py-2 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              <span>Choose Folder…</span>
+            </button>
+            {settings.downloadDir && (
+              <button
+                type="button"
+                onClick={() => update({ downloadDir: null })}
+                className="inline-flex shrink-0 items-center rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-xs font-medium text-[var(--m3-on-surface-variant)] transition hover:bg-[var(--m3-surface-high)] hover:text-[var(--m3-on-surface)] cursor-pointer"
+              >
+                Reset to Default
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <label className="block space-y-1">

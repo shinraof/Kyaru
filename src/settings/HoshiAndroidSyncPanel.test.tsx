@@ -61,17 +61,25 @@ describe("HoshiAndroidSyncPanel", () => {
     });
 
     // Switch to Folder
+    const pickFolderSpy = vi
+      .spyOn(services, "pickLocalFolder")
+      .mockResolvedValue("/home/user/Sync/Hoshi Reader");
     fireEvent.click(
       screen.getByRole("button", { name: /^Folder$/i }),
     );
-    fireEvent.change(
-      screen.getByPlaceholderText("/home/user/Sync/Hoshi Reader"),
-      { target: { value: "/home/user/Sync/Hoshi Reader" } },
-    );
-    fireEvent.click(screen.getByRole("button", { name: /^Save$/i }));
+    expect(
+      screen.queryByPlaceholderText("/home/user/Sync/Hoshi Reader"),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Choose Folder/i }));
+    await waitFor(() => {
+      expect(pickFolderSpy).toHaveBeenCalledWith(
+        "Select Hoshi Reader Sync Folder",
+      );
+    });
     expect(
       await screen.findByText(/Hoshi settings saved/i),
     ).toBeTruthy();
+    expect(screen.getByText("/home/user/Sync/Hoshi Reader")).toBeTruthy();
 
     // Switch to Backup (.hoshi / .zip)
     fireEvent.click(

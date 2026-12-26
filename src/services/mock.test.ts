@@ -1049,4 +1049,30 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
     expect(dl.mediaAssetUri).toContain("managed://connect-unit-connect-ep1");
     expect(progressEvents.length).toBeGreaterThanOrEqual(2);
   });
+
+  it("exposes kind and pickLocalFile and resolves cleanly with or without options", async () => {
+    const services = createMockServices();
+    expect(services.kind).toBe("mock");
+    expect(typeof services.pickLocalFile).toBe("function");
+    await expect(services.pickLocalFile()).resolves.toBeNull();
+    await expect(
+      services.pickLocalFile({
+        title: "Select EPUB",
+        filters: [{ name: "EPUB Books", extensions: ["epub"] }],
+      }),
+    ).resolves.toBeNull();
+
+    const fetchMock = vi.fn().mockRejectedValue(new Error("ECONNREFUSED"));
+    const autoServices = createAutoWebServices({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(autoServices.kind).toBe("web");
+    await expect(
+      autoServices.pickLocalFile({
+        title: "Select Subtitle",
+        filters: [{ name: "Subtitles", extensions: ["srt", "ass", "vtt"] }],
+      }),
+    ).resolves.toBeNull();
+    expect(autoServices.kind).toBe("mock");
+  });
 });
