@@ -1775,7 +1775,7 @@ pub async fn pick_local_folder(
             .map_err(|_| DbError::Validation("Folder picker channel closed".into()))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let _ = app;
         let handle = rfd::AsyncFileDialog::new()
@@ -1783,6 +1783,12 @@ pub async fn pick_local_folder(
             .pick_folder()
             .await;
         Ok(handle.map(|h| h.path().to_string_lossy().to_string()))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, dialog_title);
+        Ok(None)
     }
 }
 
@@ -2915,7 +2921,7 @@ pub(crate) fn open_external_url_with_app(
             ))
         })?;
         tauri_plugin_opener::OpenerExt::opener(handle)
-            .open_url(&url, None::<&str>)
+            .open_url(url, None::<&str>)
             .map_err(|e| {
                 DbError::Io(std::io::Error::other(format!(
                     "Failed to launch Android browser via opener: {e}"
