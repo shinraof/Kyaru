@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import {
   BarChart3,
   Brain,
@@ -93,6 +94,13 @@ export function StatsView({
     }
   };
 
+  const handleLibraryTitleChange = useCallback(
+    (label: string) => {
+      onTitleChange?.(label);
+    },
+    [onTitleChange],
+  );
+
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Sticky M3 Header (zero global Log or Reader controls) */}
@@ -150,7 +158,7 @@ export function StatsView({
         <div className="min-h-0 flex-1 overflow-hidden">
           <LibraryView
             services={services}
-            onTitleChange={(label) => onTitleChange?.(label)}
+            onTitleChange={handleLibraryTitleChange}
             externalOpenWorkUid={externalOpenWorkUid}
             onExternalWorkHandled={onExternalWorkHandled}
             refreshNonce={refreshNonce}

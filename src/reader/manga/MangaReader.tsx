@@ -327,6 +327,11 @@ export function MangaReader({
     }
   }, [manifest, currentSpread, currentPageIndex]);
 
+  const onUpdateMangaProgressRef = useRef(onUpdateMangaProgress);
+  onUpdateMangaProgressRef.current = onUpdateMangaProgress;
+  const onLiveStatsRef = useRef(onLiveStats);
+  onLiveStatsRef.current = onLiveStats;
+
   const persistProgress = useCallback(
     (
       pageIdx: number,
@@ -337,7 +342,7 @@ export function MangaReader({
       const clampedIdx = total > 0 ? Math.max(0, Math.min(total - 1, pageIdx)) : 0;
       const currentPage = clampedIdx + 1;
       const pct = total > 0 ? (currentPage / total) * 100 : 0;
-      onUpdateMangaProgress(
+      onUpdateMangaProgressRef.current(
         (prev) => ({
           ...prev,
           currentPage,
@@ -354,7 +359,7 @@ export function MangaReader({
         pct,
       );
     },
-    [manifest?.pageCount, onUpdateMangaProgress],
+    [manifest?.pageCount],
   );
 
   const emitHighWaterTelemetry = useCallback(
@@ -396,12 +401,11 @@ export function MangaReader({
       setLocalSessionChars((c) => c + addedChars);
       void services
         .ingestReadingEvents(events)
-        .then(onLiveStats)
+        .then((snap) => onLiveStatsRef.current(snap))
         .catch(() => {});
     },
     [
       manifest,
-      onLiveStats,
       services,
       unit.uid,
       workCategory,
@@ -561,11 +565,10 @@ export function MangaReader({
           externalLineId: `${unit.uid}:p${lookupBanner.pageIndex}:b${lookupBanner.blockIndex}:manual`,
         },
       ])
-      .then(onLiveStats)
+      .then((snap) => onLiveStatsRef.current(snap))
       .catch(() => {});
   }, [
     lookupBanner,
-    onLiveStats,
     services,
     unit.uid,
     workCategory,

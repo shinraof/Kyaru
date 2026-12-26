@@ -178,6 +178,8 @@ export function WorkDetailView({
   const [clearingMeta, setClearingMeta] = useState(false);
 
   const unitsScrollRef = useRef<HTMLDivElement>(null);
+  const onTitleChangeRef = useRef(onTitleChange);
+  onTitleChangeRef.current = onTitleChange;
 
   const loadDetail = useCallback(async () => {
     setLoading(true);
@@ -191,13 +193,13 @@ export function WorkDetailView({
       setDetail(data);
       setTelemetry(tel);
       setWorkSessions(sess);
-      onTitleChange(data.work.title);
+      onTitleChangeRef.current(data.work.title);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [services, workUid, onTitleChange]);
+  }, [services, workUid]);
 
   useEffect(() => {
     void loadDetail();
@@ -225,9 +227,9 @@ export function WorkDetailView({
   useEffect(() => {
     if (latestDetail && latestDetail.work.uid === workUid) {
       setDetail(latestDetail);
-      onTitleChange(latestDetail.work.title);
+      onTitleChangeRef.current(latestDetail.work.title);
     }
-  }, [latestDetail, workUid, onTitleChange]);
+  }, [latestDetail, workUid]);
 
   const units = detail?.units ?? [];
   const unitVirtualizer = useVirtualizer({

@@ -1,7 +1,9 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { HachidoriRuntimeProvider } from "../dictionary/embeddedRuntime";
 import { createMockServices } from "../services/mock";
 import type { AppServices, NativeVideoState } from "../services/types";
+import { ThemeProvider } from "../theme/ThemeContext";
 import { ReaderShell } from "./ReaderShell";
 
 function createDeferred<T>() {
@@ -194,5 +196,42 @@ describe("ReaderShell audio stream resolution", () => {
       expect(nativeVideoLoad).toHaveBeenCalledWith("unit-fr-2");
     });
     expect(resolveUnitVideoStream).not.toHaveBeenCalled();
+  });
+
+  it("opens the seeded EPUB in HoshiEpubReader without triggering Maximum update depth exceeded", async () => {
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    try {
+      const services = createMockServices();
+      render(
+        <ThemeProvider services={services}>
+          <HachidoriRuntimeProvider services={services}>
+            <ReaderShell
+              services={services}
+              workUid="work-bookworm"
+              unitUid="unit-bw-3"
+              onClose={vi.fn()}
+              onSelectUnit={vi.fn()}
+            />
+          </HachidoriRuntimeProvider>
+        </ThemeProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText(/本好きの下剋上/)).toBeTruthy();
+      });
+
+      const depthErrors = consoleErrorSpy.mock.calls.filter((args) =>
+        args.some(
+          (arg) =>
+            typeof arg === "string" &&
+            arg.includes("Maximum update depth exceeded"),
+        ),
+      );
+      expect(depthErrors).toHaveLength(0);
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });

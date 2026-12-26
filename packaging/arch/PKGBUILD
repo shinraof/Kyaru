@@ -1,0 +1,67 @@
+# Maintainer: Kyaru Contributors
+pkgname=kyaru
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Local-first Japanese immersion tracker, linguistic engine, and media player"
+arch=('x86_64')
+url="https://github.com/kyaru-app/kyaru"
+license=('MIT')
+depends=(
+  'webkit2gtk-4.1'
+  'gtk3'
+  'openssl'
+  'hicolor-icon-theme'
+)
+makedepends=(
+  'rust'
+  'nodejs'
+  'npm'
+  'pkgconf'
+)
+optdepends=(
+  'mpv: native libmpv GPU video underlay and MPV plugins'
+  'ffmpeg: Watch cue audio/AVIF mining and Videoclip plugin'
+  'yt-dlp: YouTube import and streaming'
+  'python: SponsorBlock MPV plugin'
+)
+options=('!lto' '!debug')
+source=('kyaru.desktop')
+sha256sums=('SKIP')
+
+_kyaru_src() {
+  if [ -n "${KYARU_SRC_DIR:-}" ]; then
+    printf '%s\n' "${KYARU_SRC_DIR}"
+  else
+    realpath "${startdir}/../.."
+  fi
+}
+
+build() {
+  local src_root
+  src_root="$(_kyaru_src)"
+  cd "${src_root}"
+
+  if [ -f package-lock.json ]; then
+    npm ci --no-audit --no-fund
+  else
+    npm install --no-audit --no-fund
+  fi
+
+  export CARGO_HOME="${CARGO_HOME:-${srcdir}/cargo-home}"
+  npx tauri build --no-bundle
+}
+
+package() {
+  local src_root
+  src_root="$(_kyaru_src)"
+
+  install -Dm755 "${src_root}/src-tauri/target/release/kyaru" "${pkgdir}/usr/bin/kyaru"
+  install -Dm644 "${srcdir}/kyaru.desktop" "${pkgdir}/usr/share/applications/kyaru.desktop"
+
+  install -Dm644 "${src_root}/src-tauri/icons/32x32.png" "${pkgdir}/usr/share/icons/hicolor/32x32/apps/kyaru.png"
+  install -Dm644 "${src_root}/src-tauri/icons/64x64.png" "${pkgdir}/usr/share/icons/hicolor/64x64/apps/kyaru.png"
+  install -Dm644 "${src_root}/src-tauri/icons/128x128.png" "${pkgdir}/usr/share/icons/hicolor/128x128/apps/kyaru.png"
+  install -Dm644 "${src_root}/src-tauri/icons/128x128@2x.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/kyaru.png"
+  install -Dm644 "${src_root}/src-tauri/icons/icon.png" "${pkgdir}/usr/share/icons/hicolor/512x512/apps/kyaru.png"
+  install -Dm644 "${src_root}/src-tauri/icons/kyaru-badge.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/kyaru.svg"
+}

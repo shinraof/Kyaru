@@ -150,6 +150,7 @@ export function VirtualizedTranscriptSidebar({
   }, [filteredCues, activeCueIndex]);
 
   const virtualizer = useVirtualizer({
+    enabled: open,
     count: filteredCues.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 56,
@@ -162,7 +163,7 @@ export function VirtualizedTranscriptSidebar({
 
   // Smooth auto-follow active cue when not manually scrolled away
   useEffect(() => {
-    if (!autoFollow || activeListIndex < 0) return;
+    if (!open || !autoFollow || activeListIndex < 0) return;
     programmaticScrollRef.current = true;
     try {
       virtualizer.scrollToIndex(activeListIndex, { align: "center" });
@@ -173,7 +174,7 @@ export function VirtualizedTranscriptSidebar({
       programmaticScrollRef.current = false;
     }, 180);
     return () => window.clearTimeout(id);
-  }, [activeListIndex, autoFollow, virtualizer]);
+  }, [activeListIndex, autoFollow, open, virtualizer]);
 
   const handleScroll = useCallback(() => {
     if (programmaticScrollRef.current) return;

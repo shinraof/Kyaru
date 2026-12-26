@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Kyaru
+Comment=Local-first Japanese immersion tracker, linguistic engine, and media player
+Exec=kyaru %U
+Icon=kyaru
+Terminal=false
+Type=Application
+Categories=Education;AudioVideo;Utility;
+StartupWMClass=kyaru
+StartupNotify=true

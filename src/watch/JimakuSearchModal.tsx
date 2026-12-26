@@ -151,6 +151,9 @@ export function JimakuSearchModal({
     [includeAnime, includeMovies, includeTv, query, services],
   );
 
+  const runSearchRef = useRef(runSearch);
+  runSearchRef.current = runSearch;
+
   useEffect(() => {
     let active = true;
     setLoadingConfig(true);
@@ -164,7 +167,7 @@ export function JimakuSearchModal({
           setEditingKey(true);
         } else if (!initialSearchDoneRef.current && (workTitle.trim() || initialAnilistId)) {
           initialSearchDoneRef.current = true;
-          void runSearch({
+          void runSearchRef.current({
             queryText: workTitle.trim(),
             anilistId: initialAnilistId ?? null,
           });
@@ -180,7 +183,7 @@ export function JimakuSearchModal({
     return () => {
       active = false;
     };
-  }, [initialAnilistId, runSearch, services, workTitle]);
+  }, [initialAnilistId, services, workTitle]);
 
   const loadEntryFiles = useCallback(
     async (entry: JimakuEntry, epText: string) => {

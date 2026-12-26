@@ -25,6 +25,91 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build-arch-package:
+    name: Build Arch Linux Package (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Arch Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/arch-cargo-cache
+          key: arch-cargo-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}
+          restore-keys: |
+            arch-cargo-
+
+      - name: Cache Lindera IPADIC dictionary
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lindera-cache
+          key: lindera-ipadic-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}
+          restore-keys: |
+            lindera-ipadic-
+
+      - name: Build Arch Linux package (.pkg.tar.zst)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG_NAME="${INPUT_TAG_NAME}"
+          else
+            TAG_NAME="${REF_NAME}"
+          fi
+          APP_VERSION="$(jq -r '.version' src-tauri/tauri.conf.json)"
+          RAW_VER="${TAG_NAME#v}"
+          if [ -z "${RAW_VER}" ] || [ "${RAW_VER}" = "main" ] || [ "${RAW_VER}" = "master" ]; then
+            RAW_VER="${APP_VERSION}"
+          fi
+          ARCH_PKGVER="$(printf '%s' "${RAW_VER}" | sed 's/[^A-Za-z0-9._+]/./g')"
+
+          mkdir -p "${RUNNER_TEMP}/lindera-cache" "${RUNNER_TEMP}/arch-cargo-cache" release-artifacts
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+
+          docker run --rm \
+            -e ARCH_PKGVER="${ARCH_PKGVER}" \
+            -e HOST_UID="${HOST_UID}" \
+            -e HOST_GID="${HOST_GID}" \
+            -v "${PWD}:/repo:ro" \
+            -v "${RUNNER_TEMP}/lindera-cache:/cache/lindera" \
+            -v "${RUNNER_TEMP}/arch-cargo-cache:/cache/cargo" \
+            -v "${PWD}/release-artifacts:/out" \
+            archlinux:base-devel \
+            bash -euo pipefail -c '
+              pacman -Syu --noconfirm --needed \
+                rust nodejs npm webkit2gtk-4.1 gtk3 openssl hicolor-icon-theme librsvg pkgconf git zstd
+              groupadd -f -g "${HOST_GID}" builder
+              useradd -m -u "${HOST_UID}" -g "${HOST_GID}" builder
+              mkdir -p /build/kyaru /build/pkg /cache/lindera /cache/cargo /out
+              cp -a /repo/. /build/kyaru/
+              cp -a /repo/packaging/arch/. /build/pkg/
+              sed -i "s/^pkgver=.*/pkgver=${ARCH_PKGVER}/" /build/pkg/PKGBUILD
+              chown -R builder:builder /build /cache /out
+              su - builder -c "cd /build/pkg && KYARU_SRC_DIR=/build/kyaru CARGO_HOME=/cache/cargo LINDERA_BUILD_DICTIONARY_CACHE_DIR=/cache/lindera PKGEXT=.pkg.tar.zst PKGDEST=/out makepkg --noconfirm"
+              ls -lh /out/kyaru-*.pkg.tar.zst
+            '
+
+          PKG_PATH="$(find release-artifacts -maxdepth 1 -name 'kyaru-*.pkg.tar.zst' | head -n 1)"
+          if [ -z "${PKG_PATH}" ]; then
+            echo "No Arch Linux package produced" >&2
+            exit 1
+          fi
+          file "${PKG_PATH}"
+          ls -lh "${PKG_PATH}"
+
+      - name: Upload Arch Linux package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-package
+          path: release-artifacts/kyaru-*.pkg.tar.zst
+          if-no-files-found: error
+
   build-linux-appimage:
     name: Build Linux AppImage (x86_64)
     runs-on: ubuntu-24.04
@@ -37,7 +122,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -52,7 +136,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/lindera-cache
-          key: lindera-ipadic-${{ hashFiles('src-tauri/Cargo.lock') }}
+          key: lindera-ipadic-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}
+          restore-keys: |
+            lindera-ipadic-
 
       - name: Install Linux and AppImage dependencies
         run: |
@@ -73,7 +159,12 @@ jobs:
             jq
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: Build Linux AppImage
         env:
@@ -117,7 +208,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Setup Java 21
         uses: actions/setup-java@v4
@@ -140,7 +230,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/lindera-cache
-          key: lindera-ipadic-${{ hashFiles('src-tauri/Cargo.lock') }}
+          key: lindera-ipadic-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}
+          restore-keys: |
+            lindera-ipadic-
 
       - name: Cache Gradle packages
         uses: actions/cache@v4
@@ -148,7 +240,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock', 'package-lock.json') }}
+          key: gradle-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml', 'package-lock.json', 'package.json') }}
           restore-keys: |
             gradle-${{ runner.os }}-
 
@@ -167,7 +259,12 @@ jobs:
           echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/28.2.13676358" >> "${GITHUB_ENV}"
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: Initialize Android project, app icons, and loopback network config
         run: |
@@ -284,7 +381,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-linux-appimage, build-android-apk]
+    needs: [build-arch-package, build-linux-appimage, build-android-apk]
     runs-on: ubuntu-24.04
     steps:
       - name: Download build artifacts
@@ -323,11 +420,13 @@ jobs:
 
           (
             cd release-artifacts
-            sha256sum Kyaru_* > SHA256SUMS.txt
+            sha256sum kyaru-*.pkg.tar.zst Kyaru_* > SHA256SUMS.txt
           )
 
+          ARCH_PKG_FILE="$(ls release-artifacts/kyaru-*.pkg.tar.zst | head -n 1)"
           APPIMAGE_FILE="$(ls release-artifacts/Kyaru_*_amd64.AppImage | head -n 1)"
           APK_FILE="$(ls release-artifacts/Kyaru_*_arm64-v8a.apk | head -n 1)"
+          ARCH_PKG_NAME="$(basename "${ARCH_PKG_FILE}")"
           APPIMAGE_NAME="$(basename "${APPIMAGE_FILE}")"
           APK_NAME="$(basename "${APK_FILE}")"
 
@@ -341,18 +440,24 @@ jobs:
           cat <<EOF > "${NOTES_FILE}"
           Built natively by GitHub Actions from \`${GITHUB_SHA:0:7}\`.
 
-          ### Linux (\`${APPIMAGE_NAME}\` — x86_64)
+          ### Arch Linux (\`${ARCH_PKG_NAME}\` — x86_64)
+          - Install with pacman:
+            \`\`\`bash
+            sudo pacman -U ${ARCH_PKG_NAME}
+            \`\`\`
+          - Dynamically detects system \`libmpv\` (\`libmpv.so.2\`) for the native GPU underlay and MPV plugins, falling back to HTML5 \`<video>\` when unavailable (or with \`KYARU_DISABLE_LIBMPV=1\`).
+          - Optional packages for full Watch functionality: \`mpv\`, \`ffmpeg\`, \`yt-dlp\`, \`python\`.
+
+          ### Android (\`${APK_NAME}\` — arm64-v8a, minSdk 24, 16 KiB aligned)
+          - ${SIGNING_NOTE}
+          - Uses a loopback-only \`network_security_config.xml\` (\`127.0.0.1\`, \`localhost\`, and \`*.localhost\`) while keeping global external cleartext HTTP disabled (\`usesCleartextTraffic="false"\`).
+
+          ### Linux AppImage (\`${APPIMAGE_NAME}\` — x86_64)
           - Make executable and run:
             \`\`\`bash
             chmod +x ${APPIMAGE_NAME}
             ./${APPIMAGE_NAME}
             \`\`\`
-          - Dynamically detects system \`libmpv\` (\`libmpv.so.2\`) for the native GPU underlay and falls back to HTML5 \`<video>\` over Kyaru's loopback media stream server when unavailable (or with \`KYARU_DISABLE_LIBMPV=1\`).
-          - Optional system tools for full Watch functionality: \`mpv\`/\`libmpv2\`, \`ffmpeg\`, \`yt-dlp\`.
-
-          ### Android (\`${APK_NAME}\` — arm64-v8a, minSdk 24, 16 KiB aligned)
-          - ${SIGNING_NOTE}
-          - Uses a loopback-only \`network_security_config.xml\` (\`127.0.0.1\`, \`localhost\`, and \`*.localhost\`) while keeping global external cleartext HTTP disabled (\`usesCleartextTraffic="false"\`).
 
           ### SHA-256 Checksums
           \`\`\`text
@@ -360,12 +465,13 @@ jobs:
           \`\`\`
           EOF
 
-          RELEASE_TITLE="Kyaru ${TAG_NAME} (Linux AppImage + Android arm64 APK)"
+          RELEASE_TITLE="Kyaru ${TAG_NAME} (Arch Package + Android APK + Linux AppImage)"
           if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" \
               --repo "${GITHUB_REPOSITORY}" \
-              "${APPIMAGE_FILE}" \
+              "${ARCH_PKG_FILE}" \
               "${APK_FILE}" \
+              "${APPIMAGE_FILE}" \
               release-artifacts/SHA256SUMS.txt \
               --clobber
             EDIT_ARGS=(--repo "${GITHUB_REPOSITORY}" --title "${RELEASE_TITLE}" --notes-file "${NOTES_FILE}")
@@ -386,8 +492,9 @@ jobs:
               CREATE_ARGS+=(--prerelease)
             fi
             gh release create "${TAG_NAME}" \
-              "${APPIMAGE_FILE}" \
+              "${ARCH_PKG_FILE}" \
               "${APK_FILE}" \
+              "${APPIMAGE_FILE}" \
               release-artifacts/SHA256SUMS.txt \
               "${CREATE_ARGS[@]}"
           fi

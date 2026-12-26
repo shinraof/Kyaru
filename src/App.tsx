@@ -128,6 +128,10 @@ function AppShell({ services }: { services: AppServices }) {
     setActiveTab("dashboard");
   };
 
+  const handleExternalWorkHandled = useCallback(() => {
+    setExternalOpenWorkUid(null);
+  }, []);
+
   if (activeReaderTarget) {
     return (
       <div
@@ -296,7 +300,7 @@ function AppShell({ services }: { services: AppServices }) {
               onJumpToActiveWork={handleJumpToActiveWork}
               onTitleChange={handleWindowTitle}
               externalOpenWorkUid={externalOpenWorkUid}
-              onExternalWorkHandled={() => setExternalOpenWorkUid(null)}
+              onExternalWorkHandled={handleExternalWorkHandled}
             />
           )}
         </main>

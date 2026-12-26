@@ -675,6 +675,13 @@ export function HoshiEpubReader({
     chromePrefs.avoidPageBreak,
   ]);
 
+  const onUpdateEpubProgressRef = useRef(onUpdateEpubProgress);
+  onUpdateEpubProgressRef.current = onUpdateEpubProgress;
+  const onFlushProgressRef = useRef(onFlushProgress);
+  onFlushProgressRef.current = onFlushProgress;
+  const onLiveStatsRef = useRef(onLiveStats);
+  onLiveStatsRef.current = onLiveStats;
+
   const commitChapterRange = useCallback(
     (
       targetChapter: EpubChapterContent,
@@ -755,10 +762,10 @@ export function HoshiEpubReader({
       setLocalSessionChars((prev) => prev + addedChars);
       void services
         .ingestReadingEvents(events)
-        .then(onLiveStats)
+        .then((snap) => onLiveStatsRef.current(snap))
         .catch(() => {});
     },
-    [onLiveStats, services, unit.uid, workCategory, workSubcategory, workUid],
+    [services, unit.uid, workCategory, workSubcategory, workUid],
   );
 
   const commitChapterRangeRef = useRef(commitChapterRange);
@@ -795,7 +802,7 @@ export function HoshiEpubReader({
         ? Math.min(100, (globalCharOffset / manifest.totalChars) * 100)
         : 0;
 
-    onUpdateEpubProgress(
+    onUpdateEpubProgressRef.current(
       (prev) => ({
         ...prev,
         bookId: manifest.bookId,
@@ -834,7 +841,6 @@ export function HoshiEpubReader({
     chapterFrac,
     commitChapterRange,
     manifest,
-    onUpdateEpubProgress,
     pageCount,
     pageIndex,
     prefs,
@@ -857,7 +863,7 @@ export function HoshiEpubReader({
             },
           );
         }
-        void onFlushProgress();
+        void onFlushProgressRef.current();
       } else if (hiddenSinceRef.current !== null) {
         const now = Date.now();
         const awayMs = now - hiddenSinceRef.current;
@@ -866,7 +872,7 @@ export function HoshiEpubReader({
           spanStartMsRef.current = now;
           void services
             .ingestBreakEvent({ kind: "window_unfocus", workUid })
-            .then(onLiveStats)
+            .then((snap) => onLiveStatsRef.current(snap))
             .catch(() => {});
         }
       }
@@ -874,7 +880,7 @@ export function HoshiEpubReader({
     document.addEventListener("visibilitychange", handleVisibility);
     return () =>
       document.removeEventListener("visibilitychange", handleVisibility);
-  }, [onFlushProgress, onLiveStats, services, workUid]);
+  }, [services, workUid]);
 
   // 8. Flush final visible page/sentences and close trailing session span on unmount
   useEffect(() => {
@@ -899,11 +905,11 @@ export function HoshiEpubReader({
         hasEmittedEventsRef.current = false;
         void services
           .ingestBreakEvent({ kind: "pause", workUid, timestampMs: now })
-          .then(onLiveStats)
+          .then((snap) => onLiveStatsRef.current(snap))
           .catch(() => {});
       }
     };
-  }, [onLiveStats, services, unit.uid, workUid]);
+  }, [services, unit.uid, workUid]);
 
   const bookCharPos = chapter
     ? chapter.cumulativeCharStart +

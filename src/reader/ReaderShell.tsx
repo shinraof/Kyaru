@@ -458,16 +458,119 @@ export function ReaderShell({
     return () => window.clearInterval(timer);
   }, [isPlaying, detail, surface, services, workUid, unitUid]);
 
-  const handleCloseShell = async () => {
-    await flushProgress(unitUid, { autoSetOngoing: true });
-    onClose();
-  };
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onSelectUnitRef = useRef(onSelectUnit);
+  onSelectUnitRef.current = onSelectUnit;
 
-  const handleSwitchUnit = async (targetUnitUid: string) => {
-    if (targetUnitUid === unitUid) return;
+  const handleCloseShell = useCallback(async () => {
     await flushProgress(unitUid, { autoSetOngoing: true });
-    onSelectUnit(targetUnitUid);
-  };
+    onCloseRef.current();
+  }, [flushProgress, unitUid]);
+
+  const handleSwitchUnit = useCallback(
+    async (targetUnitUid: string) => {
+      if (targetUnitUid === unitUid) return;
+      await flushProgress(unitUid, { autoSetOngoing: true });
+      onSelectUnitRef.current(targetUnitUid);
+    },
+    [flushProgress, unitUid],
+  );
+
+  const handleFlushCurrentProgress = useCallback(
+    () => flushProgress(unitUid, { autoSetOngoing: true }),
+    [flushProgress, unitUid],
+  );
+
+  const handleOpenBindModal = useCallback(() => {
+    setShowBindModal(true);
+  }, []);
+
+  const handleBackFromChild = useCallback(() => {
+    void handleCloseShell();
+  }, [handleCloseShell]);
+
+  const handleSelectUnitFromChild = useCallback(
+    (nextUid: string) => {
+      void handleSwitchUnit(nextUid);
+    },
+    [handleSwitchUnit],
+  );
+
+  const handleUpdateEpubProgress = useCallback(
+    (
+      epubUpdater: (
+        prev: NonNullable<UnitReaderProgress["epub"]>,
+      ) => NonNullable<UnitReaderProgress["epub"]>,
+      bookPct?: number,
+    ) => {
+      scheduleProgressUpdate(
+        (prev) => ({
+          ...prev,
+          epub: epubUpdater(prev.epub ?? { highlights: [] }),
+        }),
+        bookPct,
+      );
+    },
+    [scheduleProgressUpdate],
+  );
+
+  const fallbackUnitPages = unit?.pageCount || 1;
+  const handleUpdateMangaProgress = useCallback(
+    (
+      mangaUpdater: (
+        prev: NonNullable<UnitReaderProgress["manga"]>,
+      ) => NonNullable<UnitReaderProgress["manga"]>,
+      volPct?: number,
+    ) => {
+      scheduleProgressUpdate(
+        (prev) => ({
+          ...prev,
+          manga: mangaUpdater(
+            prev.manga ?? {
+              currentPage: 1,
+              totalPages: fallbackUnitPages,
+              pageMode: "spread",
+              readingDirection: "rtl",
+            },
+          ),
+        }),
+        volPct,
+      );
+    },
+    [fallbackUnitPages, scheduleProgressUpdate],
+  );
+
+  const handleSavePlayback = useCallback(
+    (
+      playback: NonNullable<UnitReaderProgress["playback"]>,
+      pctValue?: number,
+    ) => {
+      scheduleProgressUpdate(
+        (prev) => ({
+          ...prev,
+          activeSurface: "video",
+          playback,
+        }),
+        pctValue,
+      );
+    },
+    [scheduleProgressUpdate],
+  );
+
+  const handleCloseVideoPlayer = useCallback(() => {
+    void flushProgress(unitUid, { autoSetOngoing: true }).finally(() =>
+      onCloseRef.current(),
+    );
+  }, [flushProgress, unitUid]);
+
+  const handleSelectVideoUnit = useCallback(
+    (nextUid: string) => {
+      void flushProgress(unitUid, { autoSetOngoing: true });
+      onSelectUnitRef.current(nextUid);
+    },
+    [flushProgress, unitUid],
+  );
 
   const handleAddHighlight = (e: React.FormEvent) => {
     e.preventDefault();
@@ -562,25 +665,15 @@ export function ReaderShell({
           workSubcategory={detail.work.subcategory}
           unit={unit}
           epubProgress={progress.epub}
-          onUpdateEpubProgress={(epubUpdater, bookPct) =>
-            scheduleProgressUpdate(
-              (prev) => ({
-                ...prev,
-                epub: epubUpdater(prev.epub ?? { highlights: [] }),
-              }),
-              bookPct,
-            )
-          }
-          onFlushProgress={() =>
-            flushProgress(unitUid, { autoSetOngoing: true })
-          }
+          onUpdateEpubProgress={handleUpdateEpubProgress}
+          onFlushProgress={handleFlushCurrentProgress}
           onLiveStats={setLiveStats}
-          onBack={() => void handleCloseShell()}
+          onBack={handleBackFromChild}
           liveStats={liveStats}
           assetInfo={assetInfo}
           sortedUnits={sortedUnits}
-          onSelectUnit={(nextUid) => void handleSwitchUnit(nextUid)}
-          onOpenBindModal={() => setShowBindModal(true)}
+          onSelectUnit={handleSelectUnitFromChild}
+          onOpenBindModal={handleOpenBindModal}
         />
         {showBindModal && (
           <MediaAssetBindModal
@@ -627,32 +720,15 @@ export function ReaderShell({
           workSubcategory={detail.work.subcategory}
           unit={unit}
           mangaProgress={progress.manga}
-          onUpdateMangaProgress={(mangaUpdater, volPct) =>
-            scheduleProgressUpdate(
-              (prev) => ({
-                ...prev,
-                manga: mangaUpdater(
-                  prev.manga ?? {
-                    currentPage: 1,
-                    totalPages: unit.pageCount || 1,
-                    pageMode: "spread",
-                    readingDirection: "rtl",
-                  },
-                ),
-              }),
-              volPct,
-            )
-          }
-          onFlushProgress={() =>
-            flushProgress(unitUid, { autoSetOngoing: true })
-          }
+          onUpdateMangaProgress={handleUpdateMangaProgress}
+          onFlushProgress={handleFlushCurrentProgress}
           onLiveStats={setLiveStats}
-          onBack={() => void handleCloseShell()}
+          onBack={handleBackFromChild}
           liveStats={liveStats}
           assetInfo={assetInfo}
           sortedUnits={sortedUnits}
-          onSelectUnit={(nextUid) => void handleSwitchUnit(nextUid)}
-          onOpenBindModal={() => setShowBindModal(true)}
+          onSelectUnit={handleSelectUnitFromChild}
+          onOpenBindModal={handleOpenBindModal}
           reloadNonce={reloadNonce}
         />
         {showBindModal && (
@@ -706,24 +782,10 @@ export function ReaderShell({
           initialPlayback={progress.playback}
           prevUnit={prevUnit}
           nextUnit={nextUnit}
-          onSelectUnit={(nextUid) => {
-            void flushProgress(unitUid, { autoSetOngoing: true });
-            onSelectUnit(nextUid);
-          }}
-          onSavePlayback={(playback, pctValue) =>
-            scheduleProgressUpdate(
-              (prev) => ({
-                ...prev,
-                activeSurface: "video",
-                playback,
-              }),
-              pctValue,
-            )
-          }
+          onSelectUnit={handleSelectVideoUnit}
+          onSavePlayback={handleSavePlayback}
           onLiveStats={setLiveStats}
-          onClose={() => {
-            void flushProgress(unitUid, { autoSetOngoing: true }).finally(onClose);
-          }}
+          onClose={handleCloseVideoPlayer}
         />
       </div>
     );

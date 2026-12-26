@@ -216,6 +216,11 @@ export function VideoPlayer({
     error?: boolean;
   } | null>(null);
 
+  const onSavePlaybackRef = useRef(onSavePlayback);
+  onSavePlaybackRef.current = onSavePlayback;
+  const onLiveStatsRef = useRef(onLiveStats);
+  onLiveStatsRef.current = onLiveStats;
+
   const persistProgress = useCallback(
     (
       pos: number,
@@ -225,7 +230,7 @@ export function VideoPlayer({
       audioTrack?: string | null,
     ) => {
       const pct = dur > 0 ? Math.min(100, (pos / dur) * 100) : 0;
-      onSavePlayback(
+      onSavePlaybackRef.current(
         {
           positionSeconds: pos,
           durationSeconds: dur,
@@ -243,7 +248,6 @@ export function VideoPlayer({
       initialPlayback?.audioTrack,
       initialPlayback?.subtitleAssetUri,
       initialPlayback?.subtitleTrack,
-      onSavePlayback,
       subTrack?.fileName,
       subTrack?.subtitleAssetUri,
     ],
@@ -632,7 +636,7 @@ export function VideoPlayer({
         for (const item of pending) {
           seenCuesRef.current.add(item.key);
         }
-        onLiveStats?.(snap);
+        onLiveStatsRef.current?.(snap);
       })
       .catch(() => {
         // Leave out of seenCuesRef so transient failures can retry.
@@ -648,7 +652,6 @@ export function VideoPlayer({
     isPlaying,
     liveSubStart,
     liveSubText,
-    onLiveStats,
     services,
     unit.uid,
     workCategory,
@@ -677,7 +680,7 @@ export function VideoPlayer({
           paused: false,
           focused: true,
         })
-        .then((snap) => onLiveStats?.(snap))
+        .then((snap) => onLiveStatsRef.current?.(snap))
         .catch(() => {});
     };
 
@@ -698,7 +701,6 @@ export function VideoPlayer({
     };
   }, [
     isPlaying,
-    onLiveStats,
     playbackRate,
     services,
     unit.uid,
@@ -1226,6 +1228,7 @@ export function VideoPlayer({
   );
 
   const applyFullscreenUiState = useCallback((next: boolean) => {
+    isFullscreenRef.current = next;
     setIsFullscreen(next);
     if (oscHideTimerRef.current !== null) {
       window.clearTimeout(oscHideTimerRef.current);
