@@ -1034,6 +1034,7 @@ pub fn run() {
             commands::uninstall_mpv_plugin_cmd,
             commands::get_mpv_script_opt_cmd,
             commands::save_mpv_script_opt_cmd,
+            commands::open_external_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Kyaru")

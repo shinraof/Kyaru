@@ -10,18 +10,127 @@ use tokio::sync::{oneshot, Semaphore};
 use uuid::Uuid;
 
 use super::error::DbError;
-use super::schema::{initialize_or_migrate, inspect_user_version_readonly, CURRENT_SCHEMA_VERSION};
+use super::schema::{
+    ensure_performance_indexes, initialize_or_migrate, inspect_user_version_readonly,
+    CURRENT_SCHEMA_VERSION,
+};
 
 const HIGH_LANE_CAP: usize = 1024;
 const NORMAL_LANE_CAP: usize = 1024;
 const LOW_LANE_CAP: usize = 4096;
 const READER_POOL_SIZE: usize = 4;
 const STMT_CACHE_CAP: usize = 64;
+const ANALYTICS_CACHE_MAX_ENTRIES: usize = 32;
 const SETTINGS_SYNC_DIRTY: &str = "__sync_dirty";
 
 /// Fairness budgets: guarantee progress for Normal/Low even under continuous High ingress.
 const HIGH_BURST_BUDGET: u32 = 8;
 const NON_LOW_BURST_BUDGET: u32 = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AnalyticsCacheKey {
+    Linguistics {
+        work_uid: String,
+        min_lookups: i64,
+        kanji_sort: String,
+        bucket_size: i64,
+        section_mask: u8,
+    },
+    Comprehension {
+        work_uid: String,
+        familiarity_min_occurrences: i64,
+    },
+}
+
+enum AnalyticsCacheValue {
+    Linguistics(Box<crate::nlp::LinguisticsSnapshot>),
+    Comprehension(crate::nlp::ComprehensionSummary),
+}
+
+#[derive(Default)]
+struct AnalyticsCacheState {
+    epoch: u64,
+    entries: VecDeque<(AnalyticsCacheKey, AnalyticsCacheValue)>,
+}
+
+impl AnalyticsCacheState {
+    fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.entries.clear();
+            self.epoch = epoch;
+        }
+    }
+
+    fn get_linguistics(
+        &mut self,
+        epoch: u64,
+        key: &AnalyticsCacheKey,
+    ) -> Option<crate::nlp::LinguisticsSnapshot> {
+        self.sync_epoch(epoch);
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let snap = match &entry.1 {
+            AnalyticsCacheValue::Linguistics(s) => (**s).clone(),
+            AnalyticsCacheValue::Comprehension(_) => {
+                self.entries.push_back(entry);
+                return None;
+            }
+        };
+        self.entries.push_back(entry);
+        Some(snap)
+    }
+
+    fn put_linguistics(
+        &mut self,
+        epoch: u64,
+        key: AnalyticsCacheKey,
+        val: crate::nlp::LinguisticsSnapshot,
+    ) {
+        self.sync_epoch(epoch);
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= ANALYTICS_CACHE_MAX_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries
+            .push_back((key, AnalyticsCacheValue::Linguistics(Box::new(val))));
+    }
+
+    fn get_comprehension(
+        &mut self,
+        epoch: u64,
+        key: &AnalyticsCacheKey,
+    ) -> Option<crate::nlp::ComprehensionSummary> {
+        self.sync_epoch(epoch);
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let summary = match &entry.1 {
+            AnalyticsCacheValue::Comprehension(c) => c.clone(),
+            AnalyticsCacheValue::Linguistics(_) => {
+                self.entries.push_back(entry);
+                return None;
+            }
+        };
+        self.entries.push_back(entry);
+        Some(summary)
+    }
+
+    fn put_comprehension(
+        &mut self,
+        epoch: u64,
+        key: AnalyticsCacheKey,
+        val: crate::nlp::ComprehensionSummary,
+    ) {
+        self.sync_epoch(epoch);
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= ANALYTICS_CACHE_MAX_ENTRIES {
+            self.entries.pop_front();
+        }
+        self.entries
+            .push_back((key, AnalyticsCacheValue::Comprehension(val)));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DbPriority {
@@ -92,6 +201,10 @@ struct DbInner {
     device_id: String,
     sync_dirty: AtomicBool,
     write_generation: AtomicU64,
+    analytics_epoch: AtomicU64,
+    analytics_cache: Mutex<AnalyticsCacheState>,
+    #[cfg(test)]
+    analytics_cache_hits: AtomicU64,
     closed: AtomicBool,
     queue: Mutex<QueueState>,
     condvar: Condvar,
@@ -128,8 +241,11 @@ impl DbInner {
         conn.execute_batch(
             "PRAGMA query_only = ON;
              PRAGMA busy_timeout = 30000;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = -65536;
+             PRAGMA temp_store = MEMORY;",
         )?;
+        let _ = conn.execute_batch("PRAGMA mmap_size = 268435456;");
         conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAP);
         Ok(conn)
     }
@@ -245,8 +361,11 @@ impl DbHandle {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 30000;
              PRAGMA wal_autocheckpoint = 1000;
-             PRAGMA journal_size_limit = 67108864;",
+             PRAGMA journal_size_limit = 67108864;
+             PRAGMA cache_size = -65536;
+             PRAGMA temp_store = MEMORY;",
         )?;
+        let _ = writer_conn.execute_batch("PRAGMA mmap_size = 268435456;");
         writer_conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAP);
 
         if let Some(v) = found_version {
@@ -265,6 +384,7 @@ impl DbHandle {
         }
 
         initialize_or_migrate(&mut writer_conn)?;
+        let _ = writer_conn.execute_batch("PRAGMA optimize;");
         let device_id = ensure_device_id(&writer_conn)?;
         let initial_dirty = read_persisted_sync_dirty(&writer_conn);
 
@@ -273,6 +393,10 @@ impl DbHandle {
             device_id,
             sync_dirty: AtomicBool::new(initial_dirty),
             write_generation: AtomicU64::new(if initial_dirty { 1 } else { 0 }),
+            analytics_epoch: AtomicU64::new(0),
+            analytics_cache: Mutex::new(AnalyticsCacheState::default()),
+            #[cfg(test)]
+            analytics_cache_hits: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             queue: Mutex::new(QueueState::default()),
             condvar: Condvar::new(),
@@ -344,6 +468,112 @@ impl DbHandle {
         self.inner.write_generation.load(AtomicOrdering::Acquire)
     }
 
+    pub fn analytics_epoch(&self) -> u64 {
+        self.inner.analytics_epoch.load(AtomicOrdering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn analytics_cache_hits(&self) -> u64 {
+        self.inner.analytics_cache_hits.load(AtomicOrdering::Acquire)
+    }
+
+    pub async fn get_linguistics_snapshot_cached(
+        &self,
+        req: crate::nlp::LinguisticsQueryRequest,
+    ) -> Result<crate::nlp::LinguisticsSnapshot, DbError> {
+        let bucket_size = match req.novelty_bucket_chars.unwrap_or(10_000) {
+            25_000 => 25_000,
+            50_000 => 50_000,
+            100_000 => 100_000,
+            _ => 10_000,
+        };
+        let section_mask = (u8::from(req.include_kanji.unwrap_or(true)))
+            | (u8::from(req.include_novelty.unwrap_or(true)) << 1)
+            | (u8::from(req.include_mining.unwrap_or(true)) << 2)
+            | (u8::from(req.include_anki.unwrap_or(true)) << 3)
+            | (u8::from(req.include_lookup_density.unwrap_or(true)) << 4);
+        let key = AnalyticsCacheKey::Linguistics {
+            work_uid: req
+                .work_uid
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string(),
+            min_lookups: req.min_lookups.unwrap_or(1).max(1),
+            kanji_sort: req
+                .kanji_sort
+                .as_deref()
+                .unwrap_or("frequency")
+                .to_string(),
+            bucket_size,
+            section_mask,
+        };
+
+        let epoch_before = self.analytics_epoch();
+        if let Ok(mut cache) = self.inner.analytics_cache.lock() {
+            if let Some(hit) = cache.get_linguistics(epoch_before, &key) {
+                #[cfg(test)]
+                self.inner
+                    .analytics_cache_hits
+                    .fetch_add(1, AtomicOrdering::AcqRel);
+                return Ok(hit);
+            }
+        }
+
+        let snap = self
+            .read(move |conn| crate::nlp::get_linguistics_snapshot(conn, &req))
+            .await?;
+
+        let epoch_after = self.analytics_epoch();
+        if epoch_before == epoch_after {
+            if let Ok(mut cache) = self.inner.analytics_cache.lock() {
+                cache.put_linguistics(epoch_after, key, snap.clone());
+            }
+        }
+        Ok(snap)
+    }
+
+    pub async fn get_comprehension_summary_cached(
+        &self,
+        req: crate::nlp::ComprehensionQueryRequest,
+    ) -> Result<crate::nlp::ComprehensionSummary, DbError> {
+        let key = AnalyticsCacheKey::Comprehension {
+            work_uid: req
+                .work_uid
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string(),
+            familiarity_min_occurrences: req
+                .familiarity_min_occurrences
+                .filter(|&n| n > 0)
+                .unwrap_or(0),
+        };
+
+        let epoch_before = self.analytics_epoch();
+        if let Ok(mut cache) = self.inner.analytics_cache.lock() {
+            if let Some(hit) = cache.get_comprehension(epoch_before, &key) {
+                #[cfg(test)]
+                self.inner
+                    .analytics_cache_hits
+                    .fetch_add(1, AtomicOrdering::AcqRel);
+                return Ok(hit);
+            }
+        }
+
+        let summary = self
+            .read(move |conn| crate::nlp::get_comprehension_summary(conn, &req))
+            .await?;
+
+        let epoch_after = self.analytics_epoch();
+        if epoch_before == epoch_after {
+            if let Ok(mut cache) = self.inner.analytics_cache.lock() {
+                cache.put_comprehension(epoch_after, key, summary.clone());
+            }
+        }
+        Ok(summary)
+    }
+
     pub fn mark_sync_dirty(&self) {
         self.inner
             .write_generation
@@ -412,6 +642,8 @@ impl DbHandle {
             }
             conn.flush_prepared_statement_cache();
             conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(TRUNCATE);")?;
+            let _ = ensure_performance_indexes(conn);
+            let _ = conn.execute_batch("PRAGMA optimize;");
 
             let now_ms = chrono::Utc::now().timestamp_millis();
             conn.execute(
@@ -492,6 +724,9 @@ impl DbHandle {
             }
             let result = match outcome {
                 Ok(Ok(val)) => {
+                    inner_ref
+                        .analytics_epoch
+                        .fetch_add(1, AtomicOrdering::AcqRel);
                     if marks_sync_dirty {
                         inner_ref
                             .write_generation
@@ -847,5 +1082,103 @@ mod tests {
 
         let reopened_clean = DbHandle::open(&db_path).expect("reopen clean");
         assert!(!reopened_clean.is_sync_dirty());
+    }
+
+    #[tokio::test]
+    async fn analytics_cache_hits_on_same_epoch_and_invalidates_after_write() {
+        let dir = tempdir().expect("tempdir");
+        let db = DbHandle::open(dir.path().join("analytics_cache.db")).expect("open db");
+
+        // Verify reader performance PRAGMAs
+        let (cache_size, temp_store): (i64, i64) = db
+            .read(|conn| {
+                let cs: i64 = conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?;
+                let ts: i64 = conn.query_row("PRAGMA temp_store;", [], |r| r.get(0))?;
+                Ok((cs, ts))
+            })
+            .await
+            .expect("read pragmas");
+        assert_eq!(cache_size, -65536);
+        assert_eq!(temp_store, 2); // MEMORY
+
+        let e0 = db.analytics_epoch();
+        assert_eq!(db.analytics_cache_hits(), 0);
+
+        // First linguistics call: cache miss -> populates cache
+        let snap1 = db
+            .get_linguistics_snapshot_cached(crate::nlp::LinguisticsQueryRequest::default())
+            .await
+            .expect("first linguistics");
+        assert_eq!(snap1.total_unique_words, 0);
+        assert_eq!(db.analytics_cache_hits(), 0);
+
+        // Second linguistics call with same canonical request: cache hit
+        let snap2 = db
+            .get_linguistics_snapshot_cached(crate::nlp::LinguisticsQueryRequest {
+                include_kanji: Some(true),
+                include_novelty: Some(true),
+                include_mining: Some(true),
+                include_anki: Some(true),
+                include_lookup_density: Some(true),
+                ..Default::default()
+            })
+            .await
+            .expect("second linguistics");
+        assert_eq!(snap2.total_unique_words, 0);
+        assert_eq!(db.analytics_cache_hits(), 1);
+
+        // Comprehension summary miss then hit
+        let comp1 = db
+            .get_comprehension_summary_cached(crate::nlp::ComprehensionQueryRequest::default())
+            .await
+            .expect("first comprehension");
+        assert_eq!(comp1.total_sentences, 0);
+        assert_eq!(db.analytics_cache_hits(), 1);
+
+        let _comp2 = db
+            .get_comprehension_summary_cached(crate::nlp::ComprehensionQueryRequest::default())
+            .await
+            .expect("second comprehension");
+        assert_eq!(db.analytics_cache_hits(), 2);
+
+        // write_internal bumps analytics_epoch and invalidates cached entries
+        db.write_internal(DbPriority::Low, |conn| {
+            conn.execute(
+                "INSERT INTO words (headword, reading) VALUES ('猫', 'ねこ')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("write_internal succeeds");
+        let e1 = db.analytics_epoch();
+        assert!(e1 > e0, "write_internal must bump analytics_epoch");
+
+        let snap3 = db
+            .get_linguistics_snapshot_cached(crate::nlp::LinguisticsQueryRequest::default())
+            .await
+            .expect("linguistics after write_internal");
+        assert_eq!(snap3.total_unique_words, 1);
+        assert_eq!(db.analytics_cache_hits(), 2, "must recompute after epoch bump");
+
+        // Regular write also bumps analytics_epoch
+        db.write(DbPriority::High, |conn| {
+            conn.execute(
+                "INSERT INTO words (headword, reading) VALUES ('犬', 'いぬ')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("write succeeds");
+        let e2 = db.analytics_epoch();
+        assert!(e2 > e1, "write must bump analytics_epoch");
+
+        let snap4 = db
+            .get_linguistics_snapshot_cached(crate::nlp::LinguisticsQueryRequest::default())
+            .await
+            .expect("linguistics after write");
+        assert_eq!(snap4.total_unique_words, 2);
+        assert_eq!(db.analytics_cache_hits(), 2);
     }
 }

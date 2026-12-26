@@ -389,7 +389,13 @@ export function JimakuSearchModal({
                       href="https://jimaku.cc/account"
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)]"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        void services.openExternalUrl("https://jimaku.cc/account").catch((err) => {
+                          setError(err instanceof Error ? err.message : String(err));
+                        });
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
                     >
                       <ExternalLink className="h-3 w-3" />
                       jimaku.cc/account

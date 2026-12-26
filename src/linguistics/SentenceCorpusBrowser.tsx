@@ -151,30 +151,50 @@ export function SentenceCorpusBrowser({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const requestSeqRef = useRef(0);
   const exportMenuRef = useRef<HTMLDivElement>(null);
+  const lastAppliedDeepLinkNonceRef = useRef<number | null>(
+    deepLink?.nonce ?? null,
+  );
 
-  // Instant search state
-  const [queryInput, setQueryInput] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
+  // Instant search state (initialized from deepLink on mount to avoid double-fetch)
+  const [queryInput, setQueryInput] = useState(() => deepLink?.query ?? "");
+  const [debouncedQuery, setDebouncedQuery] = useState(() =>
+    (deepLink?.query ?? "").trim(),
+  );
 
   // Media filter state
-  const [categoryFilter, setCategoryFilter] = useState<MediaCategory | "all">("all");
-  const [subcategoryFilter, setSubcategoryFilter] = useState<string>("all");
-  const [localWorkUid, setLocalWorkUid] = useState<string>("");
-  const [unitFilter, setUnitFilter] = useState<string>("");
+  const [categoryFilter, setCategoryFilter] = useState<MediaCategory | "all">(
+    () => deepLink?.category ?? "all",
+  );
+  const [subcategoryFilter, setSubcategoryFilter] = useState<string>(
+    () => deepLink?.subcategory || "all",
+  );
+  const [localWorkUid, setLocalWorkUid] = useState<string>(
+    () => deepLink?.workUid ?? "",
+  );
+  const [unitFilter, setUnitFilter] = useState<string>(
+    () => deepLink?.unitUid ?? "",
+  );
   const [availableUnits, setAvailableUnits] = useState<Unit[]>([]);
   const [sourceFilter, setSourceFilter] = useState<SentenceSourceFilter>("all");
 
   // Linguistic & date filter state
-  const [kanjiFilter, setKanjiFilter] = useState<string | null>(null);
-  const [wordFilter, setWordFilter] = useState<{ headword: string; reading?: string } | null>(
-    null,
+  const [kanjiFilter, setKanjiFilter] = useState<string | null>(
+    () => deepLink?.kanjiChar || null,
+  );
+  const [wordFilter, setWordFilter] = useState<{
+    headword: string;
+    reading?: string;
+  } | null>(() =>
+    !deepLink?.kanjiChar && deepLink?.wordHeadword
+      ? { headword: deepLink.wordHeadword, reading: deepLink.wordReading }
+      : null,
   );
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
   const [minedFilter, setMinedFilter] = useState<"all" | "mined" | "unmined">("all");
-  const [readabilityBucket, setReadabilityBucket] = useState<"all" | SentenceReadabilityBucket>(
-    "all",
-  );
+  const [readabilityBucket, setReadabilityBucket] = useState<
+    "all" | SentenceReadabilityBucket
+  >(() => deepLink?.readabilityBucket ?? "all");
   const [sortBy, setSortBy] = useState<SentenceSortBy>("newest");
 
   // Results & pagination state
@@ -233,7 +253,9 @@ export function SentenceCorpusBrowser({
   }, [works, categoryFilter, subcategoryFilter]);
 
   // Reset subcategory/work when parent media category narrows them out
+  // (skip while works list is still loading so initial/deep-link filters stay intact)
   useEffect(() => {
+    if (works.length === 0) return;
     if (
       subcategoryFilter !== "all" &&
       !availableSubcategories.some(
@@ -242,16 +264,17 @@ export function SentenceCorpusBrowser({
     ) {
       setSubcategoryFilter("all");
     }
-  }, [availableSubcategories, subcategoryFilter]);
+  }, [works.length, availableSubcategories, subcategoryFilter]);
 
   useEffect(() => {
+    if (works.length === 0) return;
     if (
       effectiveWorkUid &&
       !filteredWorks.some((w) => w.uid === effectiveWorkUid)
     ) {
       updateWorkUid("");
     }
-  }, [effectiveWorkUid, filteredWorks, updateWorkUid]);
+  }, [works.length, effectiveWorkUid, filteredWorks, updateWorkUid]);
 
   // Load units whenever a specific work is selected
   useEffect(() => {
@@ -315,12 +338,16 @@ export function SentenceCorpusBrowser({
     return () => document.removeEventListener("mousedown", onPointerDown);
   }, [exportMenuOpen]);
 
-  // Apply deep links from ComprehensionPanel or SentenceContextDrawer
+  // Apply subsequent deep links from ComprehensionPanel or SentenceContextDrawer
+  // (initial deepLink on mount was already applied directly in useState initializers)
   useEffect(() => {
-    if (!deepLink) return;
+    if (!deepLink || lastAppliedDeepLinkNonceRef.current === deepLink.nonce) {
+      return;
+    }
+    lastAppliedDeepLinkNonceRef.current = deepLink.nonce;
     if (deepLink.query !== undefined) {
       setQueryInput(deepLink.query);
-      setDebouncedQuery(deepLink.query);
+      setDebouncedQuery(deepLink.query.trim());
     }
     if (deepLink.category !== undefined) {
       setCategoryFilter(deepLink.category);
@@ -353,12 +380,14 @@ export function SentenceCorpusBrowser({
 
   // Fast 120ms instant search debounce
   useEffect(() => {
-    const id = setTimeout(() => setDebouncedQuery(queryInput.trim()), 120);
+    const trimmed = queryInput.trim();
+    if (trimmed === debouncedQuery) return;
+    const id = setTimeout(() => setDebouncedQuery(trimmed), 120);
     return () => clearTimeout(id);
-  }, [queryInput]);
+  }, [queryInput, debouncedQuery]);
 
   const buildFilter = useCallback(
-    (offset = 0): SentenceSearchRequest => ({
+    (offset = 0, includeSummary = offset === 0): SentenceSearchRequest => ({
       query: debouncedQuery || null,
       category: categoryFilter !== "all" ? categoryFilter : null,
       subcategory: subcategoryFilter !== "all" ? subcategoryFilter : null,
@@ -376,6 +405,7 @@ export function SentenceCorpusBrowser({
       sortBy,
       limit: PAGE_SIZE,
       offset,
+      includeSummary,
     }),
     [
       debouncedQuery,
@@ -400,7 +430,7 @@ export function SentenceCorpusBrowser({
     setLoading(true);
     setError(null);
     try {
-      const res = await services.searchSentences(buildFilter(0));
+      const res = await services.searchSentences(buildFilter(0, true));
       if (requestSeqRef.current !== seq) return;
       setResponse(res);
       setItems(res.items);
@@ -426,9 +456,22 @@ export function SentenceCorpusBrowser({
     setLoadingMore(true);
     setError(null);
     try {
-      const res = await services.searchSentences(buildFilter(items.length));
+      const res = await services.searchSentences(buildFilter(items.length, false));
       if (requestSeqRef.current !== seq) return;
-      setResponse(res);
+      // Preserve page-0 summary strip totals since includeSummary: false skips summary_sql.
+      setResponse((prev) =>
+        prev
+          ? {
+              ...prev,
+              totalCount:
+                res.items.length === 0
+                  ? Math.min(prev.totalCount, items.length)
+                  : prev.totalCount,
+              searchMode: res.searchMode ?? prev.searchMode,
+              items: res.items,
+            }
+          : res,
+      );
       setItems((prev) => {
         const seen = new Set(prev.map((i) => i.uid));
         const next = res.items.filter((i) => !seen.has(i.uid));
@@ -513,8 +556,8 @@ export function SentenceCorpusBrowser({
       });
       setSelectedUids(new Set());
       setConfirmingDelete(false);
+      // onCorpusChanged bumps refreshTick, which triggers loadSentences once.
       onCorpusChanged();
-      await loadSentences();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -534,8 +577,8 @@ export function SentenceCorpusBrowser({
       });
       setSelectedUids(new Set());
       setReassignWorkUid("");
+      // onCorpusChanged bumps refreshTick, which triggers loadSentences once.
       onCorpusChanged();
-      await loadSentences();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -548,7 +591,7 @@ export function SentenceCorpusBrowser({
     setExportStatus(null);
     try {
       const res = await services.exportSentences({
-        filter: buildFilter(0),
+        filter: buildFilter(0, false),
         selectedUids: selectedUids.size > 0 ? Array.from(selectedUids) : null,
         format,
       });

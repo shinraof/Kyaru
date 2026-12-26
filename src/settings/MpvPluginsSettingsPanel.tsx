@@ -409,7 +409,14 @@ export function MpvPluginsSettingsPanel({
                           href={plugin.homepageUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="mt-0.5 inline-flex items-center gap-1 text-[11px] text-[var(--m3-primary)] hover:underline"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            if (!plugin.homepageUrl) return;
+                            void services.openExternalUrl(plugin.homepageUrl).catch((err) => {
+                              setError(err instanceof Error ? err.message : String(err));
+                            });
+                          }}
+                          className="mt-0.5 inline-flex items-center gap-1 text-[11px] text-[var(--m3-primary)] hover:underline cursor-pointer"
                         >
                           {plugin.repo}
                           <ExternalLink className="h-3 w-3" />

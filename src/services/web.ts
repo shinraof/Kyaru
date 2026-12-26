@@ -1029,6 +1029,18 @@ export function createWebServices(baseUrl = ""): AppServices {
         body: JSON.stringify(req),
       });
     },
+    openExternalUrl(url) {
+      const parsed = new URL(url.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return Promise.reject(
+          new Error(`Unsupported external URL protocol: ${parsed.protocol}`),
+        );
+      }
+      if (typeof window !== "undefined") {
+        window.open(parsed.toString(), "_blank", "noopener,noreferrer");
+      }
+      return Promise.resolve();
+    },
     pickLocalFolder() {
       return Promise.resolve(null);
     },

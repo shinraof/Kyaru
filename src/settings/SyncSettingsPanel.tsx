@@ -327,8 +327,8 @@ export function SyncSettingsPanel({
         }
       } else {
         setGdriveAuthStart(started);
-        if (!started.openedBrowser && typeof window !== "undefined") {
-          window.open(started.authUrl, "_blank", "noopener,noreferrer");
+        if (!started.openedBrowser) {
+          void services.openExternalUrl(started.authUrl).catch(() => {});
         }
       }
     } catch (err) {
@@ -1009,7 +1009,13 @@ export function SyncSettingsPanel({
                         href={gdriveAuthStart.authUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--m3-primary)] hover:underline"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          void services.openExternalUrl(gdriveAuthStart.authUrl).catch((err) => {
+                            setError(err instanceof Error ? err.message : String(err));
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--m3-primary)] hover:underline cursor-pointer"
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
                         Open Google Sign-In Page

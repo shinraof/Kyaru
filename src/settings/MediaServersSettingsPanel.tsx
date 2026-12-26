@@ -879,7 +879,13 @@ export function MediaServersSettingsPanel({
                             href={plexPin.authUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-2 text-xs font-semibold text-[var(--m3-on-primary)]"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              void services.openExternalUrl(plexPin.authUrl).catch((err) => {
+                                setError(err instanceof Error ? err.message : String(err));
+                              });
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-2 text-xs font-semibold text-[var(--m3-on-primary)] cursor-pointer"
                           >
                             <ExternalLink className="h-3.5 w-3.5" />
                             Open plex.tv

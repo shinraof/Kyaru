@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, types::Value, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,8 @@ pub struct SentenceSearchRequest {
     pub limit: Option<usize>,
     #[serde(default)]
     pub offset: Option<usize>,
+    #[serde(default)]
+    pub include_summary: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +253,15 @@ fn known_word_predicate(familiarity_min_occurrences: Option<i64>) -> String {
     }
 }
 
+fn known_word_predicate_with_joined_wsc(familiarity_min_occurrences: Option<i64>) -> String {
+    match familiarity_min_occurrences.filter(|&n| n > 0) {
+        Some(n) => format!(
+            "(w.in_anki = 1 OR (COALESCE(wsc.occurrence_count, 0) >= {n} AND COALESCE(wsc.lookup_count, 0) = 0))"
+        ),
+        None => "w.in_anki = 1".to_string(),
+    }
+}
+
 pub fn classify_readability_bucket(tokenized: bool, unknown_words: i64) -> &'static str {
     if !tokenized {
         "untokenized"
@@ -318,7 +329,7 @@ fn load_unknown_words_for_uids(
     if uids.is_empty() {
         return Ok(map);
     }
-    let known_pred = known_word_predicate(familiarity_min_occurrences);
+    let known_pred = known_word_predicate_with_joined_wsc(familiarity_min_occurrences);
     let placeholders = (1..=uids.len())
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
@@ -443,8 +454,8 @@ pub fn search_sentences(
 
     // Hybrid multi-term Japanese full-text query:
     // - 3+ chars -> SQLite FTS5 trigram index match
-    // - 1 char CJK kanji -> kanji_occurrences index match
-    // - 1–2 chars other -> INSTR fallback + word_occurrences lemma match
+    // - 1 char CJK kanji -> indexed kanji_occurrences UNION partial-indexed untokenized INSTR
+    // - 1–2 chars other -> kanji-prefiltered UNION / word_occurrences lemma match / INSTR fallback
     let mut used_fts5 = false;
     let mut used_kanji = false;
     let mut used_substring = false;
@@ -472,15 +483,26 @@ pub fn search_sentences(
                 let p1 = next_param(Value::Text(term.to_string()));
                 let p2 = next_param(Value::Text(term.to_string()));
                 where_clauses.push(format!(
-                    "(EXISTS (SELECT 1 FROM kanji_occurrences ko JOIN kanji k ON k.id = ko.kanji_id WHERE ko.reading_event_uid = re.uid AND k.character = {p1}) OR INSTR(re.raw_text, {p2}) > 0)"
+                    "re.uid IN (SELECT ko.reading_event_uid FROM kanji k JOIN kanji_occurrences ko ON ko.kanji_id = k.id WHERE k.character = {p1} UNION SELECT re_u.uid FROM reading_events re_u WHERE re_u.tokenized = 0 AND INSTR(re_u.raw_text, {p2}) > 0)"
                 ));
             } else {
                 used_substring = true;
-                let p1 = next_param(Value::Text(term.to_string()));
-                let p2 = next_param(Value::Text(term.to_string()));
-                where_clauses.push(format!(
-                    "(INSTR(re.raw_text, {p1}) > 0 OR EXISTS (SELECT 1 FROM word_occurrences wo JOIN words w ON w.id = wo.word_id WHERE wo.reading_event_uid = re.uid AND (w.headword = {p2} OR w.reading = {p2})))"
-                ));
+                if let Some(first_kanji) = term.chars().find(|&c| super::tokenizer::is_cjk_kanji(c))
+                {
+                    let pk = next_param(Value::Text(first_kanji.to_string()));
+                    let p1 = next_param(Value::Text(term.to_string()));
+                    let p2 = next_param(Value::Text(term.to_string()));
+                    let p3 = next_param(Value::Text(term.to_string()));
+                    where_clauses.push(format!(
+                        "re.uid IN (SELECT ko.reading_event_uid FROM kanji k JOIN kanji_occurrences ko ON ko.kanji_id = k.id JOIN reading_events re_k ON re_k.uid = ko.reading_event_uid WHERE k.character = {pk} AND INSTR(re_k.raw_text, {p1}) > 0 UNION SELECT wo.reading_event_uid FROM words w JOIN word_occurrences wo ON wo.word_id = w.id WHERE w.headword = {p2} OR w.reading = {p2} UNION SELECT re_u.uid FROM reading_events re_u WHERE re_u.tokenized = 0 AND INSTR(re_u.raw_text, {p3}) > 0)"
+                    ));
+                } else {
+                    let p1 = next_param(Value::Text(term.to_string()));
+                    let p2 = next_param(Value::Text(term.to_string()));
+                    where_clauses.push(format!(
+                        "(INSTR(re.raw_text, {p1}) > 0 OR re.uid IN (SELECT wo.reading_event_uid FROM words w JOIN word_occurrences wo ON wo.word_id = w.id WHERE w.headword = {p2} OR w.reading = {p2}))"
+                    ));
+                }
             }
         }
     }
@@ -496,11 +518,22 @@ pub fn search_sentences(
     if let Some(ref kch) = req.kanji_char {
         let trimmed = kch.trim();
         if !trimmed.is_empty() {
+            let is_single_kanji = trimmed.chars().count() == 1
+                && trimmed
+                    .chars()
+                    .next()
+                    .is_some_and(super::tokenizer::is_cjk_kanji);
             let p1 = next_param(Value::Text(trimmed.to_string()));
             let p2 = next_param(Value::Text(trimmed.to_string()));
-            where_clauses.push(format!(
-                "(EXISTS (SELECT 1 FROM kanji_occurrences ko JOIN kanji k ON k.id = ko.kanji_id WHERE ko.reading_event_uid = re.uid AND k.character = {p1}) OR INSTR(re.raw_text, {p2}) > 0)"
-            ));
+            if is_single_kanji {
+                where_clauses.push(format!(
+                    "re.uid IN (SELECT ko.reading_event_uid FROM kanji k JOIN kanji_occurrences ko ON ko.kanji_id = k.id WHERE k.character = {p1} UNION SELECT re_u.uid FROM reading_events re_u WHERE re_u.tokenized = 0 AND INSTR(re_u.raw_text, {p2}) > 0)"
+                ));
+            } else {
+                where_clauses.push(format!(
+                    "(EXISTS (SELECT 1 FROM kanji_occurrences ko JOIN kanji k ON k.id = ko.kanji_id WHERE ko.reading_event_uid = re.uid AND k.character = {p1}) OR INSTR(re.raw_text, {p2}) > 0)"
+                ));
+            }
         }
     }
 
@@ -537,73 +570,84 @@ pub fn search_sentences(
         _ => {}
     }
 
-    let known_count_expr = format!(
-        "COALESCE((SELECT COUNT(DISTINCT wo.word_id) FROM word_occurrences wo JOIN words w ON w.id = wo.word_id WHERE wo.reading_event_uid = re.uid AND ({known_pred})), 0)"
-    );
-    let unknown_count_expr = format!("MAX(0, re.unique_word_count - ({known_count_expr}))");
-
-    match req.readability_bucket.as_deref() {
+    // Separate readability unknown-count filter from base_where so known_cnt is computed once per row.
+    let readability_unknown_cond: Option<&'static str> = match req.readability_bucket.as_deref() {
         Some("i0") => {
             where_clauses.push("re.tokenized = 1".to_string());
-            where_clauses.push(format!("({unknown_count_expr}) = 0"));
+            Some("unknown_cnt = 0")
         }
         Some("i1") => {
             where_clauses.push("re.tokenized = 1".to_string());
-            where_clauses.push(format!("({unknown_count_expr}) = 1"));
+            Some("unknown_cnt = 1")
         }
         Some("i2_3") => {
             where_clauses.push("re.tokenized = 1".to_string());
-            where_clauses.push(format!("({unknown_count_expr}) BETWEEN 2 AND 3"));
+            Some("unknown_cnt BETWEEN 2 AND 3")
         }
         Some("i4_plus") => {
             where_clauses.push("re.tokenized = 1".to_string());
-            where_clauses.push(format!("({unknown_count_expr}) >= 4"));
+            Some("unknown_cnt >= 4")
         }
         Some("untokenized") => {
             where_clauses.push("re.tokenized = 0".to_string());
+            None
         }
-        _ => {}
-    }
-
-    let where_sql = where_clauses.join(" AND ");
-
-    let summary_sql = format!(
-        "WITH matched AS (
-            SELECT re.uid, re.cleaned_char_count, re.tokenized, re.unique_word_count, re.anki_note_id
-            FROM reading_events re
-            JOIN works wk ON wk.id = re.work_id
-            LEFT JOIN units u ON u.id = re.unit_id
-            WHERE {where_sql}
-         ),
-         known_per_ev AS (
-            SELECT wo.reading_event_uid AS uid, COUNT(DISTINCT wo.word_id) AS known_cnt
-            FROM word_occurrences wo
-            JOIN words w ON w.id = wo.word_id
-            WHERE wo.reading_event_uid IN (SELECT uid FROM matched WHERE tokenized = 1)
-              AND ({known_pred})
-            GROUP BY wo.reading_event_uid
-         )
-         SELECT
-            COUNT(*) AS total_cnt,
-            COALESCE(SUM(m.cleaned_char_count), 0) AS total_chars,
-            COALESCE(SUM(CASE WHEN (m.anki_note_id IS NOT NULL OR EXISTS (SELECT 1 FROM mining_events me WHERE me.reading_event_uid = m.uid)) THEN 1 ELSE 0 END), 0) AS mined_cnt,
-            COALESCE(SUM(CASE WHEN m.tokenized = 1 AND MAX(0, m.unique_word_count - COALESCE(kpe.known_cnt, 0)) = 1 THEN 1 ELSE 0 END), 0) AS i1_cnt
-         FROM matched m
-         LEFT JOIN known_per_ev kpe ON kpe.uid = m.uid"
-    );
-    let (total_count, total_chars, mined_count, i1_count): (i64, i64, i64, i64) = conn.query_row(
-        &summary_sql,
-        rusqlite::params_from_iter(bind_values.clone()),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
-
-    let order_sql = match req.sort_by.as_deref() {
-        Some("oldest") => "re.timestamp_ms ASC, re.id ASC",
-        Some("easiest") => "CASE WHEN re.tokenized = 1 THEN 0 ELSE 1 END ASC, unknown_cnt ASC, re.timestamp_ms DESC",
-        Some("i1_first") => "CASE WHEN re.tokenized = 1 AND unknown_cnt = 1 THEN 0 WHEN re.tokenized = 1 AND unknown_cnt = 0 THEN 1 WHEN re.tokenized = 1 THEN 2 ELSE 3 END ASC, unknown_cnt ASC, re.timestamp_ms DESC",
-        Some("longest") => "re.cleaned_char_count DESC, re.timestamp_ms DESC",
-        _ => "re.timestamp_ms DESC, re.id DESC",
+        _ => None,
     };
+
+    let base_where_sql = where_clauses.join(" AND ");
+    let include_summary = req.include_summary.unwrap_or(true);
+
+    let (total_count, total_chars, mined_count, i1_count): (i64, i64, i64, i64) = if include_summary
+    {
+        let summary_readability_where = readability_unknown_cond
+            .map(|cond| format!("WHERE {cond}"))
+            .unwrap_or_default();
+        let summary_sql = format!(
+            "WITH base_matched AS (
+                SELECT re.uid, re.cleaned_char_count, re.tokenized, re.unique_word_count, re.anki_note_id
+                FROM reading_events re
+                JOIN works wk ON wk.id = re.work_id
+                LEFT JOIN units u ON u.id = re.unit_id
+                WHERE {base_where_sql}
+             ),
+             known_per_ev AS (
+                SELECT wo.reading_event_uid AS uid, COUNT(*) AS known_cnt
+                FROM word_occurrences wo
+                JOIN words w ON w.id = wo.word_id
+                WHERE wo.reading_event_uid IN (SELECT uid FROM base_matched WHERE tokenized = 1)
+                  AND ({known_pred})
+                GROUP BY wo.reading_event_uid
+             ),
+             scored AS (
+                SELECT
+                    m.uid,
+                    m.cleaned_char_count,
+                    m.tokenized,
+                    m.anki_note_id,
+                    MAX(0, m.unique_word_count - COALESCE(kpe.known_cnt, 0)) AS unknown_cnt
+                FROM base_matched m
+                LEFT JOIN known_per_ev kpe ON kpe.uid = m.uid
+             )
+             SELECT
+                COUNT(*) AS total_cnt,
+                COALESCE(SUM(s.cleaned_char_count), 0) AS total_chars,
+                COALESCE(SUM(CASE WHEN (s.anki_note_id IS NOT NULL OR EXISTS (SELECT 1 FROM mining_events me WHERE me.reading_event_uid = s.uid)) THEN 1 ELSE 0 END), 0) AS mined_cnt,
+                COALESCE(SUM(CASE WHEN s.tokenized = 1 AND s.unknown_cnt = 1 THEN 1 ELSE 0 END), 0) AS i1_cnt
+             FROM scored s
+             {summary_readability_where}"
+        );
+        conn.query_row(
+            &summary_sql,
+            rusqlite::params_from_iter(bind_values.clone()),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?
+    } else {
+        (0, 0, 0, 0)
+    };
+
+    let needs_unknown_for_sort = matches!(req.sort_by.as_deref(), Some("easiest") | Some("i1_first"));
+    let needs_pre_limit_scoring = readability_unknown_cond.is_some() || needs_unknown_for_sort;
 
     let limit = req.limit.unwrap_or(100).clamp(1, 500) as i64;
     let offset = req.offset.unwrap_or(0) as i64;
@@ -613,34 +657,133 @@ pub fn search_sentences(
     page_binds.push(Value::Integer(limit));
     page_binds.push(Value::Integer(offset));
 
-    let page_sql = format!(
-        "SELECT
-            re.uid,
-            re.session_uid,
-            wk.uid,
-            wk.title,
-            wk.category,
-            wk.subcategory,
-            u.uid,
-            CASE WHEN u.id IS NOT NULL THEN COALESCE(NULLIF(u.number_label, ''), u.title) ELSE NULL END,
-            re.timestamp_ms,
-            re.logical_date,
-            re.raw_text,
-            re.cleaned_char_count,
-            re.source,
-            re.tokenized,
-            re.unique_word_count,
-            ({known_count_expr}) AS known_cnt,
-            ({unknown_count_expr}) AS unknown_cnt,
-            CASE WHEN {mined_expr} THEN 1 ELSE 0 END AS is_mined,
-            re.anki_note_id
-         FROM reading_events re
-         JOIN works wk ON wk.id = re.work_id
-         LEFT JOIN units u ON u.id = re.unit_id
-         WHERE {where_sql}
-         ORDER BY {order_sql}
-         LIMIT {p_limit} OFFSET {p_offset}"
-    );
+    let page_sql = if !needs_pre_limit_scoring {
+        let (inner_order_sql, outer_order_sql) = match req.sort_by.as_deref() {
+            Some("oldest") => ("re.timestamp_ms ASC, re.id ASC", "p.timestamp_ms ASC, p.re_id ASC"),
+            Some("longest") => (
+                "re.cleaned_char_count DESC, re.timestamp_ms DESC",
+                "p.cleaned_char_count DESC, p.timestamp_ms DESC",
+            ),
+            _ => (
+                "re.timestamp_ms DESC, re.id DESC",
+                "p.timestamp_ms DESC, p.re_id DESC",
+            ),
+        };
+        format!(
+            "WITH page_rows AS MATERIALIZED (
+                SELECT
+                    re.id AS re_id,
+                    re.uid,
+                    re.session_uid,
+                    wk.uid AS work_uid,
+                    wk.title AS work_title,
+                    wk.category AS work_category,
+                    wk.subcategory AS work_subcategory,
+                    u.uid AS unit_uid,
+                    CASE WHEN u.id IS NOT NULL THEN COALESCE(NULLIF(u.number_label, ''), u.title) ELSE NULL END AS unit_label,
+                    re.timestamp_ms,
+                    re.logical_date,
+                    re.raw_text,
+                    re.cleaned_char_count,
+                    re.source,
+                    re.tokenized,
+                    re.unique_word_count,
+                    re.anki_note_id
+                FROM reading_events re
+                JOIN works wk ON wk.id = re.work_id
+                LEFT JOIN units u ON u.id = re.unit_id
+                WHERE {base_where_sql}
+                ORDER BY {inner_order_sql}
+                LIMIT {p_limit} OFFSET {p_offset}
+             )
+             SELECT
+                p.uid,
+                p.session_uid,
+                p.work_uid,
+                p.work_title,
+                p.work_category,
+                p.work_subcategory,
+                p.unit_uid,
+                p.unit_label,
+                p.timestamp_ms,
+                p.logical_date,
+                p.raw_text,
+                p.cleaned_char_count,
+                p.source,
+                p.tokenized,
+                p.unique_word_count,
+                COALESCE((SELECT COUNT(*) FROM word_occurrences wo JOIN words w ON w.id = wo.word_id WHERE wo.reading_event_uid = p.uid AND ({known_pred})), 0) AS known_cnt,
+                CASE WHEN (p.anki_note_id IS NOT NULL OR EXISTS (SELECT 1 FROM mining_events me WHERE me.reading_event_uid = p.uid)) THEN 1 ELSE 0 END AS is_mined,
+                p.anki_note_id
+             FROM page_rows p
+             ORDER BY {outer_order_sql}"
+        )
+    } else {
+        let scored_order_sql = match req.sort_by.as_deref() {
+            Some("oldest") => "s.timestamp_ms ASC, s.re_id ASC",
+            Some("easiest") => "CASE WHEN s.tokenized = 1 THEN 0 ELSE 1 END ASC, s.unknown_cnt ASC, s.timestamp_ms DESC",
+            Some("i1_first") => "CASE WHEN s.tokenized = 1 AND s.unknown_cnt = 1 THEN 0 WHEN s.tokenized = 1 AND s.unknown_cnt = 0 THEN 1 WHEN s.tokenized = 1 THEN 2 ELSE 3 END ASC, s.unknown_cnt ASC, s.timestamp_ms DESC",
+            Some("longest") => "s.cleaned_char_count DESC, s.timestamp_ms DESC",
+            _ => "s.timestamp_ms DESC, s.re_id DESC",
+        };
+        let readability_where = readability_unknown_cond
+            .map(|cond| format!("WHERE {cond}"))
+            .unwrap_or_default();
+        format!(
+            "WITH base AS MATERIALIZED (
+                SELECT
+                    re.id AS re_id,
+                    re.uid,
+                    re.session_uid,
+                    wk.uid AS work_uid,
+                    wk.title AS work_title,
+                    wk.category AS work_category,
+                    wk.subcategory AS work_subcategory,
+                    u.uid AS unit_uid,
+                    CASE WHEN u.id IS NOT NULL THEN COALESCE(NULLIF(u.number_label, ''), u.title) ELSE NULL END AS unit_label,
+                    re.timestamp_ms,
+                    re.logical_date,
+                    re.raw_text,
+                    re.cleaned_char_count,
+                    re.source,
+                    re.tokenized,
+                    re.unique_word_count,
+                    re.anki_note_id,
+                    COALESCE((SELECT COUNT(*) FROM word_occurrences wo JOIN words w ON w.id = wo.word_id WHERE wo.reading_event_uid = re.uid AND ({known_pred})), 0) AS known_cnt
+                FROM reading_events re
+                JOIN works wk ON wk.id = re.work_id
+                LEFT JOIN units u ON u.id = re.unit_id
+                WHERE {base_where_sql}
+             ),
+             scored AS (
+                SELECT b.*, MAX(0, b.unique_word_count - b.known_cnt) AS unknown_cnt
+                FROM base b
+             )
+             SELECT
+                s.uid,
+                s.session_uid,
+                s.work_uid,
+                s.work_title,
+                s.work_category,
+                s.work_subcategory,
+                s.unit_uid,
+                s.unit_label,
+                s.timestamp_ms,
+                s.logical_date,
+                s.raw_text,
+                s.cleaned_char_count,
+                s.source,
+                s.tokenized,
+                s.unique_word_count,
+                s.known_cnt,
+                CASE WHEN (s.anki_note_id IS NOT NULL OR EXISTS (SELECT 1 FROM mining_events me WHERE me.reading_event_uid = s.uid)) THEN 1 ELSE 0 END AS is_mined,
+                s.anki_note_id
+             FROM scored s
+             {readability_where}
+             ORDER BY {scored_order_sql}
+             LIMIT {p_limit} OFFSET {p_offset}"
+        )
+    };
 
     let mut stmt = conn.prepare(&page_sql)?;
     let mut direct_notes: HashMap<String, Option<i64>> = HashMap::new();
@@ -650,9 +793,9 @@ pub fn search_sentences(
         let tokenized = r.get::<_, i64>(13)? == 1;
         let unique_word_count: i64 = r.get(14)?;
         let known_word_count: i64 = r.get(15)?;
-        let unknown_word_count: i64 = r.get(16)?;
-        let is_mined = r.get::<_, i64>(17)? == 1;
-        let direct_anki: Option<i64> = r.get(18)?;
+        let unknown_word_count = (unique_word_count - known_word_count).max(0);
+        let is_mined = r.get::<_, i64>(16)? == 1;
+        let direct_anki: Option<i64> = r.get(17)?;
         Ok((
             SentenceRecord {
                 uid,
@@ -725,9 +868,8 @@ pub fn get_sentence_context(
     let rad = radius.clamp(1, 5) as i64;
     let known_pred = known_word_predicate(familiarity_min_occurrences);
     let known_count_expr = format!(
-        "COALESCE((SELECT COUNT(DISTINCT wo.word_id) FROM word_occurrences wo JOIN words w ON w.id = wo.word_id WHERE wo.reading_event_uid = re.uid AND ({known_pred})), 0)"
+        "COALESCE((SELECT COUNT(*) FROM word_occurrences wo JOIN words w ON w.id = wo.word_id WHERE wo.reading_event_uid = re.uid AND ({known_pred})), 0)"
     );
-    let unknown_count_expr = format!("MAX(0, re.unique_word_count - ({known_count_expr}))");
     let mined_expr = "(re.anki_note_id IS NOT NULL OR EXISTS (SELECT 1 FROM mining_events me WHERE me.reading_event_uid = re.uid))";
 
     let target_sql = format!(
@@ -749,7 +891,6 @@ pub fn get_sentence_context(
             re.tokenized,
             re.unique_word_count,
             ({known_count_expr}),
-            ({unknown_count_expr}),
             CASE WHEN {mined_expr} THEN 1 ELSE 0 END,
             re.anki_note_id
          FROM reading_events re
@@ -761,7 +902,9 @@ pub fn get_sentence_context(
     let target_row: Option<(i64, SentenceRecord, Option<i64>)> = conn
         .query_row(&target_sql, params![uid], |r| {
             let tokenized = r.get::<_, i64>(14)? == 1;
-            let unknown_word_count: i64 = r.get(17)?;
+            let unique_word_count: i64 = r.get(15)?;
+            let known_word_count: i64 = r.get(16)?;
+            let unknown_word_count = (unique_word_count - known_word_count).max(0);
             Ok((
                 r.get(0)?,
                 SentenceRecord {
@@ -779,16 +922,16 @@ pub fn get_sentence_context(
                     cleaned_char_count: r.get(12)?,
                     source: r.get(13)?,
                     tokenized,
-                    unique_word_count: r.get(15)?,
-                    known_word_count: r.get(16)?,
+                    unique_word_count,
+                    known_word_count,
                     unknown_word_count,
                     readability_bucket: classify_readability_bucket(tokenized, unknown_word_count)
                         .to_string(),
-                    is_mined: r.get::<_, i64>(18)? == 1,
+                    is_mined: r.get::<_, i64>(17)? == 1,
                     anki_note_ids: Vec::new(),
                     unknown_words: Vec::new(),
                 },
-                r.get(19)?,
+                r.get(18)?,
             ))
         })
         .optional()?;
@@ -881,52 +1024,74 @@ pub fn get_comprehension_summary(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|uid| {
-            conn.query_row("SELECT id FROM works WHERE uid = ?1", params![uid], |r| r.get(0))
+            conn.prepare_cached("SELECT id FROM works WHERE uid = ?1")
                 .ok()
+                .and_then(|mut s| s.query_row(params![uid], |r| r.get(0)).ok())
         });
 
     let known_pred = known_word_predicate(req.familiarity_min_occurrences);
-    let (known_cte_sql, base_where) = if work_filter_id.is_some() {
+    let pct = |num: i64, den: i64| -> f64 {
+        if den > 0 {
+            (num as f64 / den as f64) * 100.0
+        } else {
+            0.0
+        }
+    };
+
+    // 1. Aggregate per-work counts & global totals directly in SQL (returns O(#works) rows).
+    let (work_known_cte_sql, work_base_where) = if work_filter_id.is_some() {
         (
             format!(
-                "SELECT wo.reading_event_uid AS uid, COUNT(DISTINCT wo.word_id) AS known_cnt
-                 FROM word_occurrences wo
-                 JOIN reading_events re_f ON re_f.uid = wo.reading_event_uid
+                "SELECT wo.reading_event_uid AS uid, COUNT(*) AS known_cnt
+                 FROM reading_events re_f
+                 JOIN word_occurrences wo ON wo.reading_event_uid = re_f.uid
                  JOIN words w ON w.id = wo.word_id
-                 WHERE re_f.work_id = ?1 AND ({known_pred})
+                 WHERE re_f.work_id = ?1 AND re_f.tokenized = 1 AND ({known_pred})
                  GROUP BY wo.reading_event_uid"
             ),
-            "length(trim(re.raw_text)) > 0 AND re.work_id = ?1",
+            "re.raw_text != '' AND length(trim(re.raw_text)) > 0 AND re.work_id = ?1",
         )
     } else {
         (
             format!(
-                "SELECT wo.reading_event_uid AS uid, COUNT(DISTINCT wo.word_id) AS known_cnt
+                "SELECT wo.reading_event_uid AS uid, COUNT(*) AS known_cnt
                  FROM word_occurrences wo
                  JOIN words w ON w.id = wo.word_id
                  WHERE {known_pred}
                  GROUP BY wo.reading_event_uid"
             ),
-            "length(trim(re.raw_text)) > 0",
+            "re.raw_text != '' AND length(trim(re.raw_text)) > 0",
         )
     };
 
-    let sql = format!(
+    let by_work_sql = format!(
         "WITH known_per_ev AS (
-            {known_cte_sql}
+            {work_known_cte_sql}
+         ),
+         scored AS (
+            SELECT
+                re.work_id,
+                re.tokenized,
+                MAX(0, re.unique_word_count - COALESCE(kpe.known_cnt, 0)) AS unk
+            FROM reading_events re
+            LEFT JOIN known_per_ev kpe ON kpe.uid = re.uid
+            WHERE {work_base_where}
          )
          SELECT
-            re.work_id,
             wk.uid,
             wk.title,
             wk.subcategory,
-            re.logical_date,
-            re.tokenized,
-            MAX(0, re.unique_word_count - COALESCE(kpe.known_cnt, 0)) AS unknown_cnt
-         FROM reading_events re
-         JOIN works wk ON wk.id = re.work_id
-         LEFT JOIN known_per_ev kpe ON kpe.uid = re.uid
-         WHERE {base_where}"
+            COALESCE(SUM(CASE WHEN s.tokenized = 1 THEN 1 ELSE 0 END), 0) AS tok_cnt,
+            COALESCE(SUM(CASE WHEN s.tokenized = 0 THEN 1 ELSE 0 END), 0) AS untok_cnt,
+            COALESCE(SUM(CASE WHEN s.tokenized = 1 AND s.unk = 0 THEN 1 ELSE 0 END), 0) AS i0_cnt,
+            COALESCE(SUM(CASE WHEN s.tokenized = 1 AND s.unk = 1 THEN 1 ELSE 0 END), 0) AS i1_cnt,
+            COALESCE(SUM(CASE WHEN s.tokenized = 1 AND s.unk BETWEEN 2 AND 3 THEN 1 ELSE 0 END), 0) AS i2_3_cnt,
+            COALESCE(SUM(CASE WHEN s.tokenized = 1 AND s.unk >= 4 THEN 1 ELSE 0 END), 0) AS i4_plus_cnt,
+            COALESCE(SUM(CASE WHEN s.tokenized = 1 THEN s.unk ELSE 0 END), 0) AS sum_unk
+         FROM scored s
+         JOIN works wk ON wk.id = s.work_id
+         GROUP BY s.work_id
+         ORDER BY tok_cnt DESC, wk.title ASC"
     );
 
     let mut total_sentences = 0i64;
@@ -937,135 +1102,139 @@ pub fn get_comprehension_summary(
     let mut i2_3_count = 0i64;
     let mut i4_plus_count = 0i64;
     let mut sum_unknown = 0i64;
+    let mut by_work: Vec<WorkComprehensionRow> = Vec::new();
 
-    struct WorkCompAccum {
-        title: String,
-        subcategory: String,
-        tok: i64,
-        i0: i64,
-        i1: i64,
-        i2_3: i64,
-        i4p: i64,
-        sum_unk: i64,
-    }
-    let mut by_work_map: HashMap<String, WorkCompAccum> = HashMap::new();
-    // logical_date -> (tok, i0, i1)
-    let mut by_date_map: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare_cached(&by_work_sql)?;
+        let mut process_work_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+            let work_uid: String = r.get(0)?;
+            let work_title: String = r.get(1)?;
+            let subcategory: String = r.get(2)?;
+            let tok: i64 = r.get(3)?;
+            let untok: i64 = r.get(4)?;
+            let i0: i64 = r.get(5)?;
+            let i1: i64 = r.get(6)?;
+            let i2_3: i64 = r.get(7)?;
+            let i4p: i64 = r.get(8)?;
+            let sum_unk: i64 = r.get(9)?;
 
-    let mut stmt = conn.prepare(&sql)?;
-    let mut process_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
-        let wuid: String = r.get(1)?;
-        let wtitle: String = r.get(2)?;
-        let subcat: String = r.get(3)?;
-        let ldate: String = r.get(4)?;
-        let tok: i64 = r.get(5)?;
-        let unk: i64 = r.get(6)?;
+            total_sentences += tok + untok;
+            tokenized_sentences += tok;
+            untokenized_sentences += untok;
+            i0_count += i0;
+            i1_count += i1;
+            i2_3_count += i2_3;
+            i4_plus_count += i4p;
+            sum_unknown += sum_unk;
 
-        total_sentences += 1;
-        if tok == 0 {
-            untokenized_sentences += 1;
-            return Ok(());
-        }
-
-        tokenized_sentences += 1;
-        sum_unknown += unk;
-
-        let w_entry = by_work_map.entry(wuid).or_insert_with(|| WorkCompAccum {
-            title: wtitle,
-            subcategory: subcat,
-            tok: 0,
-            i0: 0,
-            i1: 0,
-            i2_3: 0,
-            i4p: 0,
-            sum_unk: 0,
-        });
-        w_entry.tok += 1;
-        w_entry.sum_unk += unk;
-
-        let d_entry = by_date_map.entry(ldate).or_insert((0, 0, 0));
-        d_entry.0 += 1;
-
-        match unk {
-            0 => {
-                i0_count += 1;
-                w_entry.i0 += 1;
-                d_entry.1 += 1;
+            if tok > 0 {
+                by_work.push(WorkComprehensionRow {
+                    work_uid,
+                    work_title,
+                    subcategory,
+                    tokenized_sentences: tok,
+                    i0_count: i0,
+                    i1_count: i1,
+                    i2_3_count: i2_3,
+                    i4_plus_count: i4p,
+                    comprehensible_pct: pct(i0 + i1, tok),
+                    avg_unknown_words: sum_unk as f64 / tok as f64,
+                });
             }
-            1 => {
-                i1_count += 1;
-                w_entry.i1 += 1;
-                d_entry.2 += 1;
-            }
-            2 | 3 => {
-                i2_3_count += 1;
-                w_entry.i2_3 += 1;
-            }
-            _ => {
-                i4_plus_count += 1;
-                w_entry.i4p += 1;
-            }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
-    if let Some(wid) = work_filter_id {
-        let rows = stmt.query_map(params![wid], &mut process_row)?;
-        for r in rows {
-            r?;
-        }
-    } else {
-        let rows = stmt.query_map([], &mut process_row)?;
-        for r in rows {
-            r?;
-        }
-    }
-
-    let pct = |num: i64, den: i64| -> f64 {
-        if den > 0 {
-            (num as f64 / den as f64) * 100.0
+        if let Some(wid) = work_filter_id {
+            let rows = stmt.query_map(params![wid], &mut process_work_row)?;
+            for r in rows {
+                r?;
+            }
         } else {
-            0.0
+            let rows = stmt.query_map([], &mut process_work_row)?;
+            for r in rows {
+                r?;
+            }
         }
-    };
+    }
 
-    let mut by_work: Vec<WorkComprehensionRow> = by_work_map
-        .into_iter()
-        .map(|(work_uid, acc)| WorkComprehensionRow {
-            work_uid,
-            work_title: acc.title,
-            subcategory: acc.subcategory,
-            tokenized_sentences: acc.tok,
-            i0_count: acc.i0,
-            i1_count: acc.i1,
-            i2_3_count: acc.i2_3,
-            i4_plus_count: acc.i4p,
-            comprehensible_pct: pct(acc.i0 + acc.i1, acc.tok),
-            avg_unknown_words: if acc.tok > 0 {
-                acc.sum_unk as f64 / acc.tok as f64
-            } else {
-                0.0
-            },
-        })
-        .collect();
-    by_work.sort_by(|a, b| {
-        b.tokenized_sentences
-            .cmp(&a.tokenized_sentences)
-            .then_with(|| a.work_title.cmp(&b.work_title))
-    });
+    // 2. Aggregate daily comprehension trend for the 60 most recent tokenized dates directly in SQL.
+    let mut daily_trend: Vec<DailyComprehensionPoint> = Vec::new();
+    if tokenized_sentences > 0 {
+        let (date_work_filter, date_known_filter) = if work_filter_id.is_some() {
+            ("AND re.work_id = ?1", "AND re_f.work_id = ?1")
+        } else {
+            ("", "")
+        };
+        let daily_sql = format!(
+            "WITH recent_dates AS (
+                SELECT DISTINCT re.logical_date AS d
+                FROM reading_events re
+                WHERE re.tokenized = 1
+                  AND re.raw_text != ''
+                  AND length(trim(re.raw_text)) > 0
+                  {date_work_filter}
+                ORDER BY re.logical_date DESC
+                LIMIT 60
+             ),
+             known_per_ev AS (
+                SELECT wo.reading_event_uid AS uid, COUNT(*) AS known_cnt
+                FROM reading_events re_f
+                JOIN word_occurrences wo ON wo.reading_event_uid = re_f.uid
+                JOIN words w ON w.id = wo.word_id
+                WHERE re_f.tokenized = 1
+                  AND re_f.logical_date IN (SELECT d FROM recent_dates)
+                  {date_known_filter}
+                  AND ({known_pred})
+                GROUP BY wo.reading_event_uid
+             ),
+             scored AS (
+                SELECT
+                    re.logical_date,
+                    MAX(0, re.unique_word_count - COALESCE(kpe.known_cnt, 0)) AS unk
+                FROM reading_events re
+                LEFT JOIN known_per_ev kpe ON kpe.uid = re.uid
+                WHERE re.tokenized = 1
+                  AND re.raw_text != ''
+                  AND length(trim(re.raw_text)) > 0
+                  AND re.logical_date IN (SELECT d FROM recent_dates)
+                  {date_work_filter}
+             )
+             SELECT
+                s.logical_date,
+                COUNT(*) AS tok_cnt,
+                COALESCE(SUM(CASE WHEN s.unk = 0 THEN 1 ELSE 0 END), 0) AS i0_cnt,
+                COALESCE(SUM(CASE WHEN s.unk = 1 THEN 1 ELSE 0 END), 0) AS i1_cnt
+             FROM scored s
+             GROUP BY s.logical_date
+             ORDER BY s.logical_date ASC"
+        );
+        let mut d_stmt = conn.prepare_cached(&daily_sql)?;
+        let mut process_date_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+            let logical_date: String = r.get(0)?;
+            let tok: i64 = r.get(1)?;
+            let i0: i64 = r.get(2)?;
+            let i1: i64 = r.get(3)?;
+            daily_trend.push(DailyComprehensionPoint {
+                logical_date,
+                tokenized_sentences: tok,
+                i0_count: i0,
+                i1_count: i1,
+                comprehensible_pct: pct(i0 + i1, tok),
+            });
+            Ok(())
+        };
 
-    let mut daily_trend: Vec<DailyComprehensionPoint> = by_date_map
-        .into_iter()
-        .map(|(logical_date, (tok, i0, i1))| DailyComprehensionPoint {
-            logical_date,
-            tokenized_sentences: tok,
-            i0_count: i0,
-            i1_count: i1,
-            comprehensible_pct: pct(i0 + i1, tok),
-        })
-        .collect();
-    if daily_trend.len() > 60 {
-        daily_trend = daily_trend.split_off(daily_trend.len() - 60);
+        if let Some(wid) = work_filter_id {
+            let rows = d_stmt.query_map(params![wid], &mut process_date_row)?;
+            for r in rows {
+                r?;
+            }
+        } else {
+            let rows = d_stmt.query_map([], &mut process_date_row)?;
+            for r in rows {
+                r?;
+            }
+        }
     }
 
     Ok(ComprehensionSummary {
@@ -1665,6 +1834,7 @@ pub fn export_sentences(
                         familiarity_min_occurrences: req.filter.familiarity_min_occurrences,
                         limit: Some(chunk.len()),
                         offset: Some(0),
+                        include_summary: Some(false),
                         ..Default::default()
                     },
                 )?;
@@ -1676,6 +1846,7 @@ pub fn export_sentences(
         let mut all_req = req.filter.clone();
         all_req.limit = Some(500);
         all_req.offset = Some(0);
+        all_req.include_summary = Some(false);
         let mut collected = Vec::new();
         loop {
             let page = search_sentences(conn, &all_req)?;
@@ -1986,5 +2157,129 @@ mod tests {
             )
             .unwrap();
         assert_eq!(w2_sessions, 0);
+    }
+
+    #[test]
+    fn search_sentences_include_summary_false_kanji_union_and_sql_comprehension() {
+        let conn = setup_db();
+        // Add an untokenized sentence containing 猫 and 魔法
+        conn.execute(
+            "INSERT INTO reading_events (uid, session_uid, work_id, timestamp_ms, logical_date, raw_text, cleaned_char_count, tokenized, source)
+             VALUES ('ev4-untok', 's1', 1, 4000, '2026-12-13', '魔法の猫が眠る。', 8, 0, 'live')",
+            [],
+        )
+        .unwrap();
+        // Mark '猫' and 'が' as known in Anki so ev1 and ev3 are i+1
+        conn.execute(
+            "UPDATE words SET in_anki = 1 WHERE headword IN ('猫', 'が')",
+            [],
+        )
+        .unwrap();
+
+        // 1. include_summary: Some(false) skips summary_sql and zeroes summary fields while returning items
+        let no_summary = search_sentences(
+            &conn,
+            &SentenceSearchRequest {
+                include_summary: Some(false),
+                limit: Some(2),
+                offset: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(no_summary.total_count, 0);
+        assert_eq!(no_summary.total_chars, 0);
+        assert_eq!(no_summary.mined_count, 0);
+        assert_eq!(no_summary.i1_count, 0);
+        assert_eq!(no_summary.items.len(), 2);
+        assert_eq!(no_summary.items[0].uid, "ev4-untok");
+
+        // 2. 1-char kanji query matches BOTH tokenized (kanji_occurrences) and untokenized (partial index) rows
+        let kanji_res = search_sentences(
+            &conn,
+            &SentenceSearchRequest {
+                query: Some("猫".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(kanji_res.total_count, 3);
+        assert_eq!(kanji_res.items.len(), 3);
+        assert_eq!(kanji_res.search_mode, "kanji_index");
+
+        // 3. 2-char kanji-containing query matches both tokenized ev2 and untokenized ev4-untok
+        let two_char_kanji = search_sentences(
+            &conn,
+            &SentenceSearchRequest {
+                query: Some("魔法".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(two_char_kanji.total_count, 2);
+
+        // 4. readability_bucket = i1 + sort_by = i1_first exercises single-evaluation scored CTE path
+        let i1_only = search_sentences(
+            &conn,
+            &SentenceSearchRequest {
+                readability_bucket: Some("i1".into()),
+                sort_by: Some("i1_first".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(i1_only.total_count, 2);
+        assert_eq!(i1_only.i1_count, 2);
+        assert_eq!(i1_only.items.len(), 2);
+        assert!(i1_only.items.iter().all(|i| i.readability_bucket == "i1"));
+
+        // 5. SQL-aggregated comprehension summary accurately separates tokenized vs untokenized and builds daily_trend
+        let comp = get_comprehension_summary(&conn, &ComprehensionQueryRequest::default()).unwrap();
+        assert_eq!(comp.total_sentences, 4);
+        assert_eq!(comp.tokenized_sentences, 3);
+        assert_eq!(comp.untokenized_sentences, 1);
+        assert_eq!(comp.i1_count, 2);
+        assert_eq!(comp.by_work.len(), 1);
+        assert_eq!(comp.by_work[0].tokenized_sentences, 3);
+        assert_eq!(comp.by_work[0].i1_count, 2);
+        assert_eq!(comp.daily_trend.len(), 1);
+        assert_eq!(comp.daily_trend[0].logical_date, "2026-12-12");
+        assert_eq!(comp.daily_trend[0].tokenized_sentences, 3);
+
+        // 6. Work-filtered comprehension summary + familiarity mode (uses joined wsc in load_unknown_words_for_uids)
+        let comp_work = get_comprehension_summary(
+            &conn,
+            &ComprehensionQueryRequest {
+                work_uid: Some("w1".into()),
+                familiarity_min_occurrences: Some(2),
+            },
+        )
+        .unwrap();
+        assert_eq!(comp_work.tokenized_sentences, 3);
+        assert_eq!(comp_work.i0_count, 2); // '走る' occurs twice (ev1 & ev3) with 0 lookups -> familiar!
+
+        let fam_search = search_sentences(
+            &conn,
+            &SentenceSearchRequest {
+                familiarity_min_occurrences: Some(2),
+                readability_bucket: Some("i0".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fam_search.total_count, 2);
+        assert!(fam_search.items.iter().all(|i| i.unknown_words.is_empty()));
+
+        // 7. Export uses include_summary: Some(false) and still exports all rows
+        let exported = export_sentences(
+            &conn,
+            &SentenceExportRequest {
+                filter: SentenceSearchRequest::default(),
+                selected_uids: None,
+                format: "csv".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(exported.row_count, 4);
     }
 }

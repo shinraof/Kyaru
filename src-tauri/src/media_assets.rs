@@ -2055,12 +2055,21 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
             BookshelfSurface::Epub
         };
 
-        let mut pct = progress.percent_complete;
+        let mut pct = if progress.percent_complete.is_finite() {
+            progress.percent_complete.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
         if pct <= 0.0 {
             if let Some(bm) = progress.epub.as_ref().and_then(|e| e.bookmark.as_ref()) {
-                pct = (bm.progress * 100.0).clamp(0.0, 100.0);
-            } else if let Some(m) = progress.manga.as_ref() {
-                if m.total_pages > 0 {
+                if bm.progress.is_finite() && bm.progress > 0.0 {
+                    pct = (bm.progress * 100.0).clamp(0.0, 100.0);
+                }
+            }
+        }
+        if pct <= 0.0 {
+            if let Some(m) = progress.manga.as_ref() {
+                if m.current_page > 0 && m.total_pages > 0 {
                     pct = ((m.current_page as f64 / m.total_pages as f64) * 100.0).clamp(0.0, 100.0);
                 }
             }
@@ -2072,30 +2081,13 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
             pct.clamp(0.0, 100.0)
         };
 
+        let rounded_pct = percent_complete.round() as i64;
         let progress_label = if is_finished {
             "Finished".to_string()
-        } else if !is_bound && percent_complete <= 0.0 {
+        } else if !is_bound {
             "No file".to_string()
-        } else if let Some(m) = progress.manga.as_ref() {
-            if m.total_pages > 0 && m.current_page > 0 {
-                format!("p. {} / {}", m.current_page, m.total_pages)
-            } else if percent_complete > 0.0 {
-                format!("{}%", percent_complete.round() as i64)
-            } else {
-                "Unread".to_string()
-            }
-        } else if let Some(bm) = progress.epub.as_ref().and_then(|e| e.bookmark.as_ref()) {
-            if percent_complete > 0.0 || bm.chapter_index > 0 {
-                format!(
-                    "Ch. {} · {}%",
-                    bm.chapter_index.max(0) + 1,
-                    percent_complete.round() as i64
-                )
-            } else {
-                "Unread".to_string()
-            }
-        } else if percent_complete > 0.0 {
-            format!("{}%", percent_complete.round() as i64)
+        } else if percent_complete > 0.0 || rounded_pct > 0 {
+            format!("{}%", rounded_pct)
         } else {
             "Unread".to_string()
         };
@@ -2201,22 +2193,13 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
         let bookmark_summary = if all_finished {
             "Finished".to_string()
         } else if acc.units.len() <= 1 {
-            if resume_unit.percent_complete > 0.0 || resume_unit.progress_label.starts_with("p. ") {
+            if resume_unit.progress_label != "Unread" && resume_unit.progress_label != "No file" {
                 resume_unit.progress_label.clone()
             } else {
                 "Unread".to_string()
             }
-        } else if resume_unit.progress_label == "Unread" {
-            format!("{resume_unit_label} · Unread")
-        } else if resume_unit.progress_label == "Finished" {
-            format!("{resume_unit_label} · Finished")
-        } else if resume_unit.progress_label.starts_with("p. ") {
-            format!("{resume_unit_label} · {}", resume_unit.progress_label)
         } else {
-            format!(
-                "{resume_unit_label} · {}%",
-                resume_unit.percent_complete.round() as i64
-            )
+            format!("{resume_unit_label} · {}", resume_unit.progress_label)
         };
 
         let extra_map: BTreeMap<String, String> =
@@ -2952,5 +2935,465 @@ mod tests {
         assert!(!serialized.contains("characterCount"));
         assert!(!serialized.contains("sessionCount"));
         assert!(!serialized.contains("\"workId\""));
+    }
+
+    #[tokio::test]
+    async fn bookshelf_progress_labels_are_percentage_only_for_novels_and_manga() {
+        let (db, _default_work_uid, _default_unit_uid, _dir) = setup_db_and_work();
+        let dev = db.device_id().to_string();
+
+        // Create EPUB & Manga works exercising single-volume, multi-volume, manga fallback pct,
+        // unbound, unread, and finished states.
+        db.write(DbPriority::High, move |conn| {
+            // 1. Single-volume EPUB at chapter_index=3, 42% progress -> "42%" (no "Ch.")
+            let epub_single = create_work(
+                conn,
+                &dev,
+                CreateWorkInput {
+                    title: "Single EPUB".to_string(),
+                    variant: String::new(),
+                    category: MediaCategory::Reading,
+                    subcategory: "Light Novel".to_string(),
+                    status: WorkStatus::Active,
+                    tracking_status: TrackingStatus::Ongoing,
+                    language: "Japanese".to_string(),
+                    description: String::new(),
+                    cover_blob_sha256: None,
+                    character_count_target: 0,
+                    unit_count_target: 0,
+                    extra_data: BTreeMap::new(),
+                    tag_uids: Vec::new(),
+                },
+            )?;
+            let epub_single_u = upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: epub_single.work.uid,
+                    unit_kind: UnitKind::Volume,
+                    sort_index: 1,
+                    number_label: "1".to_string(),
+                    title: "Vol 1".to_string(),
+                    character_count: 100_000,
+                    page_count: 0,
+                    duration_seconds: 0,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::Ongoing,
+                },
+            )?;
+            let epub_single_progress = serde_json::to_string(&UnitReaderProgress {
+                active_surface: Some("epub".to_string()),
+                percent_complete: 42.3,
+                last_opened_at: Some(2_000),
+                epub: Some(HoshiEpubProgress {
+                    bookmark: Some(HoshiEpubBookmark {
+                        chapter_index: 3,
+                        progress: 0.423,
+                        character_count: 42_300,
+                    }),
+                    ..HoshiEpubProgress::default()
+                }),
+                ..UnitReaderProgress::default()
+            })
+            .expect("json");
+            conn.execute(
+                "UPDATE units SET media_asset_uri = '/books/single.epub', reader_progress_json = ?2 WHERE uid = ?1",
+                params![epub_single_u.uid, epub_single_progress],
+            )?;
+
+            // 2. Single-volume EPUB with non-zero chapter_index but 0% progress -> "Unread"
+            let epub_unread = create_work(
+                conn,
+                &dev,
+                CreateWorkInput {
+                    title: "Unread Chapter EPUB".to_string(),
+                    variant: String::new(),
+                    category: MediaCategory::Reading,
+                    subcategory: "Light Novel".to_string(),
+                    status: WorkStatus::Active,
+                    tracking_status: TrackingStatus::NotStarted,
+                    language: "Japanese".to_string(),
+                    description: String::new(),
+                    cover_blob_sha256: None,
+                    character_count_target: 0,
+                    unit_count_target: 0,
+                    extra_data: BTreeMap::new(),
+                    tag_uids: Vec::new(),
+                },
+            )?;
+            let epub_unread_u = upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: epub_unread.work.uid,
+                    unit_kind: UnitKind::Volume,
+                    sort_index: 1,
+                    number_label: "1".to_string(),
+                    title: "Vol 1".to_string(),
+                    character_count: 80_000,
+                    page_count: 0,
+                    duration_seconds: 0,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::NotStarted,
+                },
+            )?;
+            let epub_unread_progress = serde_json::to_string(&UnitReaderProgress {
+                active_surface: Some("epub".to_string()),
+                percent_complete: 0.0,
+                epub: Some(HoshiEpubProgress {
+                    bookmark: Some(HoshiEpubBookmark {
+                        chapter_index: 4,
+                        progress: 0.0,
+                        character_count: 0,
+                    }),
+                    ..HoshiEpubProgress::default()
+                }),
+                ..UnitReaderProgress::default()
+            })
+            .expect("json");
+            conn.execute(
+                "UPDATE units SET media_asset_uri = '/books/unread.epub', reader_progress_json = ?2 WHERE uid = ?1",
+                params![epub_unread_u.uid, epub_unread_progress],
+            )?;
+
+            // 3. Multi-volume EPUB: Vol 1 Finished, Vol 2 bound @ 42%, Vol 3 unbound (with old progress)
+            let epub_series = create_work(
+                conn,
+                &dev,
+                CreateWorkInput {
+                    title: "Series EPUB".to_string(),
+                    variant: String::new(),
+                    category: MediaCategory::Reading,
+                    subcategory: "Light Novel".to_string(),
+                    status: WorkStatus::Active,
+                    tracking_status: TrackingStatus::Ongoing,
+                    language: "Japanese".to_string(),
+                    description: String::new(),
+                    cover_blob_sha256: None,
+                    character_count_target: 0,
+                    unit_count_target: 0,
+                    extra_data: BTreeMap::new(),
+                    tag_uids: Vec::new(),
+                },
+            )?;
+            let s_v1 = upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: epub_series.work.uid.clone(),
+                    unit_kind: UnitKind::Volume,
+                    sort_index: 1,
+                    number_label: "1".to_string(),
+                    title: "Vol 1".to_string(),
+                    character_count: 100_000,
+                    page_count: 0,
+                    duration_seconds: 0,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::Complete,
+                },
+            )?;
+            let s_v2 = upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: epub_series.work.uid.clone(),
+                    unit_kind: UnitKind::Volume,
+                    sort_index: 2,
+                    number_label: "2".to_string(),
+                    title: "Vol 2".to_string(),
+                    character_count: 100_000,
+                    page_count: 0,
+                    duration_seconds: 0,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::Ongoing,
+                },
+            )?;
+            let s_v3 = upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: epub_series.work.uid,
+                    unit_kind: UnitKind::Volume,
+                    sort_index: 3,
+                    number_label: "3".to_string(),
+                    title: "Vol 3".to_string(),
+                    character_count: 100_000,
+                    page_count: 0,
+                    duration_seconds: 0,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::NotStarted,
+                },
+            )?;
+            let s_v2_progress = serde_json::to_string(&UnitReaderProgress {
+                active_surface: Some("epub".to_string()),
+                percent_complete: 0.0,
+                last_opened_at: Some(5_000),
+                epub: Some(HoshiEpubProgress {
+                    bookmark: Some(HoshiEpubBookmark {
+                        chapter_index: 6,
+                        progress: 0.424,
+                        character_count: 42_400,
+                    }),
+                    ..HoshiEpubProgress::default()
+                }),
+                ..UnitReaderProgress::default()
+            })
+            .expect("json");
+            let s_v3_progress = serde_json::to_string(&UnitReaderProgress {
+                active_surface: Some("epub".to_string()),
+                percent_complete: 15.0,
+                ..UnitReaderProgress::default()
+            })
+            .expect("json");
+            conn.execute(
+                "UPDATE units SET media_asset_uri = '/books/s_v1.epub' WHERE uid = ?1",
+                params![s_v1.uid],
+            )?;
+            conn.execute(
+                "UPDATE units SET media_asset_uri = '/books/s_v2.epub', reader_progress_json = ?2 WHERE uid = ?1",
+                params![s_v2.uid, s_v2_progress],
+            )?;
+            conn.execute(
+                "UPDATE units SET reader_progress_json = ?2 WHERE uid = ?1",
+                params![s_v3.uid, s_v3_progress],
+            )?;
+
+            // 4. Single-volume Manga with percent_complete == 0.0 and current_page=12 / total_pages=180
+            //    -> effective percentage ~6.67%, label "7%" (never "p. 12 / 180")
+            let manga_single = create_work(
+                conn,
+                &dev,
+                CreateWorkInput {
+                    title: "Single Manga".to_string(),
+                    variant: String::new(),
+                    category: MediaCategory::Reading,
+                    subcategory: "Manga".to_string(),
+                    status: WorkStatus::Active,
+                    tracking_status: TrackingStatus::Ongoing,
+                    language: "Japanese".to_string(),
+                    description: String::new(),
+                    cover_blob_sha256: None,
+                    character_count_target: 0,
+                    unit_count_target: 0,
+                    extra_data: BTreeMap::new(),
+                    tag_uids: Vec::new(),
+                },
+            )?;
+            let manga_single_u = upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: manga_single.work.uid,
+                    unit_kind: UnitKind::Volume,
+                    sort_index: 1,
+                    number_label: "1".to_string(),
+                    title: "Vol 1".to_string(),
+                    character_count: 0,
+                    page_count: 180,
+                    duration_seconds: 0,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::Ongoing,
+                },
+            )?;
+            let manga_single_progress = serde_json::to_string(&UnitReaderProgress {
+                active_surface: Some("manga".to_string()),
+                percent_complete: 0.0,
+                last_opened_at: Some(3_000),
+                manga: Some(MangaReaderProgress {
+                    current_page: 12,
+                    total_pages: 180,
+                    page_mode: None,
+                    reading_direction: None,
+                    zoom_mode: None,
+                    first_page_single: None,
+                    mokuro_visible: None,
+                    mokuro_display_mode: None,
+                    mokuro_font_scale: None,
+                    reader_theme: None,
+                    mokuro_asset_uri: None,
+                }),
+                ..UnitReaderProgress::default()
+            })
+            .expect("json");
+            conn.execute(
+                "UPDATE units SET media_asset_uri = '/manga/single.cbz', reader_progress_json = ?2 WHERE uid = ?1",
+                params![manga_single_u.uid, manga_single_progress],
+            )?;
+
+            // 5. Multi-volume Manga: Vol 1 at p. 90/180 (percent_complete=0.0) and Vol 2 unread
+            let manga_series = create_work(
+                conn,
+                &dev,
+                CreateWorkInput {
+                    title: "Series Manga".to_string(),
+                    variant: String::new(),
+                    category: MediaCategory::Reading,
+                    subcategory: "Manga".to_string(),
+                    status: WorkStatus::Active,
+                    tracking_status: TrackingStatus::Ongoing,
+                    language: "Japanese".to_string(),
+                    description: String::new(),
+                    cover_blob_sha256: None,
+                    character_count_target: 0,
+                    unit_count_target: 0,
+                    extra_data: BTreeMap::new(),
+                    tag_uids: Vec::new(),
+                },
+            )?;
+            let m_v1 = upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: manga_series.work.uid.clone(),
+                    unit_kind: UnitKind::Volume,
+                    sort_index: 1,
+                    number_label: "1".to_string(),
+                    title: "Vol 1".to_string(),
+                    character_count: 0,
+                    page_count: 180,
+                    duration_seconds: 0,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::Ongoing,
+                },
+            )?;
+            let m_v2 = upsert_unit(
+                conn,
+                &dev,
+                UpsertUnitInput {
+                    uid: None,
+                    work_uid: manga_series.work.uid,
+                    unit_kind: UnitKind::Volume,
+                    sort_index: 2,
+                    number_label: "2".to_string(),
+                    title: "Vol 2".to_string(),
+                    character_count: 0,
+                    page_count: 200,
+                    duration_seconds: 0,
+                    cover_blob_sha256: None,
+                    tracking_status: TrackingStatus::NotStarted,
+                },
+            )?;
+            let m_v1_progress = serde_json::to_string(&UnitReaderProgress {
+                active_surface: Some("manga".to_string()),
+                percent_complete: 0.0,
+                last_opened_at: Some(4_000),
+                manga: Some(MangaReaderProgress {
+                    current_page: 90,
+                    total_pages: 180,
+                    page_mode: None,
+                    reading_direction: None,
+                    zoom_mode: None,
+                    first_page_single: None,
+                    mokuro_visible: None,
+                    mokuro_display_mode: None,
+                    mokuro_font_scale: None,
+                    reader_theme: None,
+                    mokuro_asset_uri: None,
+                }),
+                ..UnitReaderProgress::default()
+            })
+            .expect("json");
+            let m_v2_progress = serde_json::to_string(&UnitReaderProgress {
+                active_surface: Some("manga".to_string()),
+                percent_complete: 0.0,
+                manga: Some(MangaReaderProgress {
+                    current_page: 0,
+                    total_pages: 200,
+                    page_mode: None,
+                    reading_direction: None,
+                    zoom_mode: None,
+                    first_page_single: None,
+                    mokuro_visible: None,
+                    mokuro_display_mode: None,
+                    mokuro_font_scale: None,
+                    reader_theme: None,
+                    mokuro_asset_uri: None,
+                }),
+                ..UnitReaderProgress::default()
+            })
+            .expect("json");
+            conn.execute(
+                "UPDATE units SET media_asset_uri = '/manga/m_v1.cbz', reader_progress_json = ?2 WHERE uid = ?1",
+                params![m_v1.uid, m_v1_progress],
+            )?;
+            conn.execute(
+                "UPDATE units SET media_asset_uri = '/manga/m_v2.cbz', reader_progress_json = ?2 WHERE uid = ?1",
+                params![m_v2.uid, m_v2_progress],
+            )?;
+
+            Ok(())
+        })
+        .await
+        .expect("seed bookshelf progress works");
+
+        let shelf = db.read(list_reading_bookshelf).await.expect("list bookshelf");
+
+        // No progress_label or bookmark_summary may ever contain chapter ("Ch.") or page ("p.") markers.
+        for work in &shelf {
+            assert!(
+                !work.bookmark_summary.contains("Ch.") && !work.bookmark_summary.contains("p."),
+                "unexpected bookmark_summary for {}: {}",
+                work.title,
+                work.bookmark_summary
+            );
+            for u in &work.units {
+                assert!(
+                    !u.progress_label.contains("Ch.") && !u.progress_label.contains("p."),
+                    "unexpected progress_label for {} / {}: {}",
+                    work.title,
+                    u.title,
+                    u.progress_label
+                );
+            }
+        }
+
+        let single_epub = shelf
+            .iter()
+            .find(|w| w.title == "Single EPUB")
+            .expect("Single EPUB");
+        assert_eq!(single_epub.units[0].progress_label, "42%");
+        assert_eq!(single_epub.bookmark_summary, "42%");
+
+        let unread_epub = shelf
+            .iter()
+            .find(|w| w.title == "Unread Chapter EPUB")
+            .expect("Unread Chapter EPUB");
+        assert_eq!(unread_epub.units[0].progress_label, "Unread");
+        assert_eq!(unread_epub.bookmark_summary, "Unread");
+
+        let series_epub = shelf
+            .iter()
+            .find(|w| w.title == "Series EPUB")
+            .expect("Series EPUB");
+        assert_eq!(series_epub.units[0].progress_label, "Finished");
+        assert_eq!(series_epub.units[1].progress_label, "42%");
+        assert!((series_epub.units[1].percent_complete - 42.4).abs() < 1e-6);
+        assert_eq!(series_epub.units[2].progress_label, "No file");
+        assert_eq!(series_epub.bookmark_summary, "Vol. 2 · 42%");
+
+        let single_manga = shelf
+            .iter()
+            .find(|w| w.title == "Single Manga")
+            .expect("Single Manga");
+        let expected_single_manga_pct = (12.0_f64 / 180.0_f64) * 100.0;
+        assert!((single_manga.units[0].percent_complete - expected_single_manga_pct).abs() < 1e-6);
+        assert_eq!(single_manga.units[0].progress_label, "7%");
+        assert_eq!(single_manga.bookmark_summary, "7%");
+
+        let series_manga = shelf
+            .iter()
+            .find(|w| w.title == "Series Manga")
+            .expect("Series Manga");
+        assert!((series_manga.units[0].percent_complete - 50.0).abs() < 1e-6);
+        assert_eq!(series_manga.units[0].progress_label, "50%");
+        assert_eq!(series_manga.units[1].progress_label, "Unread");
+        assert_eq!(series_manga.bookmark_summary, "Vol. 1 · 50%");
     }
 }

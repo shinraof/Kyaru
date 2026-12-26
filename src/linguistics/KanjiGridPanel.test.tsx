@@ -255,8 +255,9 @@ describe("KanjiGridPanel virtualization and row spacing", () => {
     assertNoRowOverlap(1120);
 
     fireEvent.click(screen.getByRole("button", { name: "JLPT Level" }));
-    expect(screen.queryByTestId("kanji-virtual-grid")).toBeNull();
+    expect(screen.getByTestId("kanji-virtual-grid")).toBeTruthy();
     expect(screen.getByText("N5")).toBeTruthy();
+    assertNoVirtualItemOverlap(1120);
 
     fireEvent.click(screen.getByRole("button", { name: "Corpus Seen" }));
     assertNoRowOverlap(1120);
@@ -264,4 +265,141 @@ describe("KanjiGridPanel virtualization and row spacing", () => {
     triggerResize(1600);
     assertNoRowOverlap(1600);
   });
+
+  it("sorts kanji cells purely client-side when switching Global Frequency, Corpus Seen, and JLPT Level", () => {
+    const cells: KanjiGridCell[] = [
+      {
+        character: "鬱",
+        frequency: 500,
+        zipfIntensity: 1.0,
+        ankiMaturity: "none",
+        linkedWordsCount: 1,
+        jlptLevel: 1,
+        joyoGrade: 8,
+        globalRank: 2400,
+      },
+      {
+        character: "日",
+        frequency: 40,
+        zipfIntensity: 0.3,
+        ankiMaturity: "mature",
+        linkedWordsCount: 12,
+        jlptLevel: 5,
+        joyoGrade: 1,
+        globalRank: 1,
+      },
+      {
+        character: "魔",
+        frequency: 120,
+        zipfIntensity: 0.6,
+        ankiMaturity: "learning",
+        linkedWordsCount: 4,
+        jlptLevel: 2,
+        joyoGrade: 8,
+        globalRank: 900,
+      },
+      {
+        character: "本",
+        frequency: 80,
+        zipfIntensity: 0.5,
+        ankiMaturity: "mature",
+        linkedWordsCount: 8,
+        jlptLevel: 5,
+        joyoGrade: 1,
+        globalRank: 10,
+      },
+    ];
+    mockContainerWidth = 620;
+
+    render(<ControlledKanjiGrid cells={cells} initialSort="global_frequency" />);
+
+    const getTileOrder = () => {
+      const grid = screen.getByTestId("kanji-virtual-grid");
+      return within(grid)
+        .getAllByRole("button")
+        .map((btn) => btn.textContent?.trim());
+    };
+
+    // Global Frequency: rank 1 -> 10 -> 900 -> 2400
+    expect(getTileOrder()).toEqual(["日", "本", "魔", "鬱"]);
+
+    // Corpus Seen: frequency 500 -> 120 -> 80 -> 40
+    fireEvent.click(screen.getByRole("button", { name: "Corpus Seen" }));
+    expect(getTileOrder()).toEqual(["鬱", "魔", "本", "日"]);
+
+    // JLPT Level: N5 (日, 本) -> N2 (魔) -> N1 (鬱)
+    fireEvent.click(screen.getByRole("button", { name: "JLPT Level" }));
+    expect(getTileOrder()).toEqual(["日", "本", "魔", "鬱"]);
+    const headers = screen
+      .getAllByTestId("kanji-virtual-header")
+      .map((el) => el.textContent);
+    expect(headers[0]).toContain("N5");
+    expect(headers[0]).toContain("2 / 2 known");
+  });
+
+  it("virtualizes JLPT Level mode with 3,000+ kanji and prevents vertical overlap across resizes", () => {
+    const cells = makeKanjiCells(3000);
+    mockContainerWidth = 340;
+
+    render(<ControlledKanjiGrid cells={cells} initialSort="jlpt" />);
+
+    const grid = screen.getByTestId("kanji-virtual-grid");
+    const mountedButtons = within(grid).getAllByRole("button");
+    // Virtualization must keep mounted DOM tile count far below 3,000
+    expect(mountedButtons.length).toBeGreaterThan(0);
+    expect(mountedButtons.length).toBeLessThan(300);
+    expect(screen.getByText("N5")).toBeTruthy();
+
+    assertNoVirtualItemOverlap(340);
+
+    triggerResize(680);
+    assertNoVirtualItemOverlap(680);
+
+    triggerResize(1520);
+    assertNoVirtualItemOverlap(1520);
+  });
 });
+
+function assertNoVirtualItemOverlap(expectedWidth: number) {
+  const expected = computeKanjiGridLayout(expectedWidth);
+  const grid = screen.getByTestId("kanji-virtual-grid");
+  const allItems = Array.from(grid.children)
+    .map((child) => {
+      const el = child as HTMLElement;
+      return {
+        el,
+        testId: el.getAttribute("data-testid"),
+        index: Number(el.getAttribute("data-row-index")),
+        start: parseTranslateY(el.style.transform),
+        height: parsePx(el.style.height),
+      };
+    })
+    .sort((a, b) => a.index - b.index);
+
+  expect(allItems.length).toBeGreaterThanOrEqual(3);
+
+  for (let i = 0; i < allItems.length; i++) {
+    const item = allItems[i];
+    if (item.testId === "kanji-virtual-row") {
+      expect(item.height).toBe(expected.tileSize);
+      expect(item.el.style.gridTemplateColumns).toBe(
+        `repeat(${expected.columns}, minmax(0, 1fr))`,
+      );
+      const tiles = within(item.el).getAllByRole("button");
+      expect(tiles.length).toBeGreaterThan(0);
+      expect(tiles.length).toBeLessThanOrEqual(expected.columns);
+      for (const tile of tiles) {
+        expect(parsePx(tile.style.height)).toBe(item.height);
+      }
+    }
+
+    if (i + 1 < allItems.length) {
+      const next = allItems[i + 1];
+      if (next.index === item.index + 1) {
+        const verticalGap = next.start - (item.start + item.height);
+        expect(verticalGap).toBe(KANJI_TILE_GAP_PX);
+        expect(verticalGap).toBeGreaterThan(0);
+      }
+    }
+  }
+}

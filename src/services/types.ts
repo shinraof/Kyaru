@@ -661,6 +661,7 @@ export interface AppServices {
     bytes: number[],
   ): Promise<VideoSubtitleTrack>;
   importLocalVideo(req: LocalVideoImportRequest): Promise<YoutubeImportResult>;
+  openExternalUrl(url: string): Promise<void>;
   pickLocalFolder(title?: string): Promise<string | null>;
   scanLocalVideoFolder(
     input: ScanLocalVideoFolderInput,
@@ -1281,6 +1282,11 @@ export interface LinguisticsQueryRequest {
   minLookups?: number;
   kanjiSort?: KanjiSortPreset;
   noveltyBucketChars?: 10000 | 25000 | 50000 | 100000;
+  includeKanji?: boolean;
+  includeNovelty?: boolean;
+  includeMining?: boolean;
+  includeAnki?: boolean;
+  includeLookupDensity?: boolean;
 }
 
 export interface MiningCandidateRow {
@@ -1550,6 +1556,7 @@ export interface SentenceSearchRequest {
   sortBy?: SentenceSortBy;
   limit?: number;
   offset?: number;
+  includeSummary?: boolean;
 }
 
 export interface SentenceWordHint {

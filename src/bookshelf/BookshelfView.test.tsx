@@ -1,6 +1,13 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { EpubImportModal } from "../reader/EpubImportModal";
 import { createMockServices } from "../services/mock";
+import type {
+  BookshelfWork,
+  EpubImportPreview,
+  ImportedEpubResult,
+  ImportEpubTargetInput,
+} from "../services/types";
 import { BookshelfView } from "./BookshelfView";
 
 afterEach(() => {
@@ -11,6 +18,111 @@ afterEach(() => {
     // ignore
   }
 });
+
+function makePreview(overrides: Partial<EpubImportPreview>): EpubImportPreview {
+  return {
+    fileName: "book.epub",
+    sizeBytes: 120_000,
+    sha256: "sha-default",
+    rawTitle: "Book 1",
+    cleanedTitle: "Book 1",
+    strippedTags: [],
+    author: "Author",
+    publisher: null,
+    language: "ja",
+    bookId: "book-id",
+    totalChars: 80_000,
+    chapterCount: 10,
+    direction: "rtl",
+    suggestedWorkTitle: "Book",
+    suggestedUnitTitle: "Book 1",
+    suggestedNumberLabel: "1",
+    suggestedUnitKind: "volume",
+    matchedWorkUid: null,
+    matchedWorkTitle: null,
+    coverPreviewDataUrl: null,
+    ...overrides,
+  };
+}
+
+function makeImportedResult(
+  workUid: string,
+  workTitle: string,
+  unitUid: string,
+  numberLabel: string,
+  unitTitle: string,
+): ImportedEpubResult {
+  const now = Date.now();
+  return {
+    work: {
+      work: {
+        uid: workUid,
+        title: workTitle,
+        variant: "",
+        category: "Reading",
+        subcategory: "Light Novel",
+        status: "Active",
+        trackingStatus: "Ongoing",
+        language: "Japanese",
+        description: "",
+        coverBlobSha256: null,
+        characterCountTarget: 0,
+        unitCountTarget: 0,
+        extraData: {},
+        createdAt: now,
+        updatedAt: now,
+        updatedByDeviceId: "test-device",
+      },
+      tags: [],
+      units: [],
+    },
+    unit: {
+      uid: unitUid,
+      workUid,
+      unitKind: "volume",
+      sortIndex: 1,
+      numberLabel,
+      title: unitTitle,
+      characterCount: 80_000,
+      pageCount: 0,
+      durationSeconds: 0,
+      coverBlobSha256: null,
+      trackingStatus: "Ongoing",
+      mediaAssetUri: `managed://${unitUid}.epub`,
+      mediaAssetSha256: unitUid,
+      readerProgressJson: "{}",
+      createdAt: now,
+      updatedAt: now,
+      updatedByDeviceId: "test-device",
+    },
+    mediaAsset: {
+      unitUid,
+      workUid,
+      sourceKind: "managed",
+      mediaAssetUri: `managed://${unitUid}.epub`,
+      mediaAssetSha256: unitUid,
+      assetKind: "epub",
+      mimeType: "application/epub+zip",
+      fileName: `${unitUid}.epub`,
+      sizeBytes: 120_000,
+      exists: true,
+    },
+    manifest: {
+      unitUid,
+      bookId: unitUid,
+      title: unitTitle,
+      rawTitle: unitTitle,
+      strippedTags: [],
+      direction: "rtl",
+      totalChars: 80_000,
+      spine: [],
+      toc: [],
+      stylesheetHrefs: [],
+    },
+    createdWork: false,
+    createdUnit: true,
+  };
+}
 
 describe("BookshelfView", () => {
   it("lists only bound active Reading works without telemetry stats, drills into Volumes, opens Reader, and launches EPUB import", async () => {
@@ -42,6 +154,10 @@ describe("BookshelfView", () => {
     expect(document.body.textContent).not.toMatch(/\b(chars|cph|pph|lookup)\b/i);
     expect(screen.queryByRole("button", { name: /Log Session/i })).toBeNull();
 
+    // Percentage-only progress on grid cards (never Ch. X or p. X / Y)
+    expect(document.body.textContent).not.toMatch(/\bCh\.\s*\d+/i);
+    expect(document.body.textContent).not.toMatch(/\bp\.\s*\d+\s*\/\s*\d+/i);
+
     // Format filter isolates Manga vs Novels
     fireEvent.click(screen.getByRole("button", { name: "Manga" }));
     await waitFor(() => {
@@ -68,6 +184,11 @@ describe("BookshelfView", () => {
     expect(document.body.textContent).not.toMatch(/\b(chars|cph|pph|lookup)\b/i);
     expect(screen.queryByRole("button", { name: /Log Session/i })).toBeNull();
 
+    // Volume rows display percentage-only progress (42%, never Ch. 5 · 42%)
+    expect(screen.getByText("42%")).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/\bCh\.\s*\d+/i);
+    expect(document.body.textContent).not.toMatch(/\bp\.\s*\d+\s*\/\s*\d+/i);
+
     // Launching Read calls onOpenReader with bound unit
     const readBtns = screen
       .getAllByRole("button", { name: /^Read/i })
@@ -82,6 +203,104 @@ describe("BookshelfView", () => {
       expect(screen.getByRole("heading", { name: /Import Novel/i })).toBeTruthy();
     });
     expect(document.body.textContent).not.toMatch(/\b(chars|cph|pph|lookup)\b/i);
+  });
+
+  it("displays percentage-only progress for novels and manga even if legacy Ch. X or p. X / Y labels arrive from storage", async () => {
+    const services = createMockServices();
+    const legacyBookshelf: BookshelfWork[] = [
+      {
+        uid: "work-single-novel",
+        title: "無職転生 1",
+        variant: "",
+        subcategory: "Light Novel",
+        description: "",
+        coverBlobSha256: null,
+        updatedAt: 2000,
+        lastReadAt: 2000,
+        resumeUnitUid: "u-novel-1",
+        resumeUnitLabel: "Vol. 1",
+        overallPercentComplete: 42,
+        bookmarkSummary: "Ch. 4 · 42%",
+        isFinished: false,
+        boundUnitCount: 1,
+        units: [
+          {
+            uid: "u-novel-1",
+            workUid: "work-single-novel",
+            unitKind: "volume",
+            sortIndex: 1,
+            numberLabel: "1",
+            title: "無職転生 1",
+            coverBlobSha256: null,
+            mediaAssetUri: "managed://novel1.epub",
+            mediaAssetSha256: "sha-n1",
+            surface: "epub",
+            assetBadge: "EPUB",
+            percentComplete: 42,
+            progressLabel: "Ch. 4 · 42%",
+            lastOpenedAt: 2000,
+            isBound: true,
+            isFinished: false,
+          },
+        ],
+      },
+      {
+        uid: "work-single-manga",
+        title: "よつばと! 1",
+        variant: "",
+        subcategory: "Manga",
+        description: "",
+        coverBlobSha256: null,
+        updatedAt: 1000,
+        lastReadAt: 1000,
+        resumeUnitUid: "u-manga-1",
+        resumeUnitLabel: "Vol. 1",
+        overallPercentComplete: 0,
+        bookmarkSummary: "p. 45 / 180",
+        isFinished: false,
+        boundUnitCount: 1,
+        units: [
+          {
+            uid: "u-manga-1",
+            workUid: "work-single-manga",
+            unitKind: "volume",
+            sortIndex: 1,
+            numberLabel: "1",
+            title: "よつばと! 1",
+            coverBlobSha256: null,
+            mediaAssetUri: "managed://yotsuba1.cbz",
+            mediaAssetSha256: "sha-m1",
+            surface: "manga",
+            assetBadge: "CBZ",
+            percentComplete: 0,
+            progressLabel: "p. 45 / 180",
+            lastOpenedAt: 1000,
+            isBound: true,
+            isFinished: false,
+          },
+        ],
+      },
+    ];
+
+    vi.spyOn(services, "getReadingBookshelf").mockResolvedValue(legacyBookshelf);
+
+    render(
+      <BookshelfView
+        services={services}
+        onTitleChange={vi.fn()}
+        onOpenReader={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("無職転生 1")).toBeTruthy();
+      expect(screen.getByText("よつばと! 1")).toBeTruthy();
+    });
+
+    expect(screen.getByText("42%")).toBeTruthy();
+    expect(screen.getByText("25%")).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/\bCh\.\s*\d+/i);
+    expect(document.body.textContent).not.toMatch(/\bp\.\s*\d+\s*\/\s*\d+/i);
   });
 
   it("exposes separate Import Novel and Import Manga buttons in the bookshelf toolbar", async () => {
@@ -111,5 +330,186 @@ describe("BookshelfView", () => {
       expect(screen.getByText(/popup dictionary/i)).toBeTruthy();
     });
     expect(document.body.textContent).not.toMatch(/\b(chars|cph|pph|lookup)\b/i);
+  });
+});
+
+describe("EpubImportModal Bookshelf grouping", () => {
+  it("prompts to group similarly-named EPUBs into one named Bookshelf and chains workUid across sequential imports", async () => {
+    const services = createMockServices();
+    const onImported = vi.fn();
+
+    const previewByFile: Record<string, EpubImportPreview> = {
+      "mushoku_1.epub": makePreview({
+        fileName: "mushoku_1.epub",
+        sha256: "sha-mushoku-1",
+        rawTitle: "無職転生 第一巻",
+        cleanedTitle: "無職転生 第一巻",
+        suggestedWorkTitle: "無職転生 第一巻",
+        suggestedUnitTitle: "無職転生 第一巻",
+        suggestedNumberLabel: "1",
+      }),
+      "mushoku_2.epub": makePreview({
+        fileName: "mushoku_2.epub",
+        sha256: "sha-mushoku-2",
+        rawTitle: "無職転生 第二巻",
+        cleanedTitle: "無職転生 第二巻",
+        suggestedWorkTitle: "無職転生 第二巻",
+        suggestedUnitTitle: "無職転生 第二巻",
+        suggestedNumberLabel: "1",
+      }),
+    };
+
+    vi.spyOn(services, "inspectUploadedEpubFile").mockImplementation(
+      async (file: File) => {
+        const preview = previewByFile[file.name];
+        if (!preview) throw new Error(`Unexpected file: ${file.name}`);
+        return preview;
+      },
+    );
+
+    const capturedTargets: Array<{ fileName: string; target: ImportEpubTargetInput }> = [];
+    vi.spyOn(services, "importUploadedEpubFile").mockImplementation(
+      async (file: File, target?: ImportEpubTargetInput) => {
+        capturedTargets.push({ fileName: file.name, target: target ?? {} });
+        const resolvedWorkUid = target?.workUid ?? "work-mushoku-created";
+        const resolvedWorkTitle = target?.workTitle ?? "無職転生";
+        return makeImportedResult(
+          resolvedWorkUid,
+          resolvedWorkTitle,
+          `unit-${capturedTargets.length}`,
+          target?.numberLabel ?? String(capturedTargets.length),
+          target?.unitTitle ?? file.name,
+        );
+      },
+    );
+
+    const { container } = render(
+      <EpubImportModal
+        services={services}
+        existingWorks={[]}
+        mode="novel"
+        onImported={onImported}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const f1 = new File(["epub-1"], "mushoku_1.epub", { type: "application/epub+zip" });
+    const f2 = new File(["epub-2"], "mushoku_2.epub", { type: "application/epub+zip" });
+    fireEvent.change(fileInput, { target: { files: [f1, f2] } });
+
+    // Grouping card auto-detects similar series and pre-checks grouping
+    expect(
+      await screen.findByText(
+        /These 2 books look like part of the same series — Group them into one Bookshelf\?/i,
+      ),
+    ).toBeTruthy();
+
+    const groupToggle = screen.getByLabelText(
+      /Group into one Bookshelf/i,
+    ) as HTMLInputElement;
+    expect(groupToggle.checked).toBe(true);
+
+    // Bookshelf Name is pre-filled with the derived series stem and editable
+    const nameInput = screen.getByLabelText(/Bookshelf Name/i) as HTMLInputElement;
+    expect(nameInput.value).toBe("無職転生");
+    fireEvent.change(nameInput, {
+      target: { value: "無職転生 異世界行ったら本気だす" },
+    });
+
+    // Per-item cards show the unified Bookshelf badge and hide redundant Target Bookshelf selects
+    expect(
+      screen.getAllByText(/→ Bookshelf: 無職転生 異世界行ったら本気だす/).length,
+    ).toBe(2);
+    expect(screen.queryByLabelText(/Target Bookshelf/i)).toBeNull();
+
+    // Run grouped import
+    fireEvent.click(
+      screen.getByRole("button", { name: /Import 2 Books to Bookshelf/i }),
+    );
+
+    await waitFor(() => {
+      expect(capturedTargets).toHaveLength(2);
+      expect(onImported).toHaveBeenCalledTimes(1);
+    });
+
+    // Item 1 creates the new Bookshelf with workTitle; Item 2 reuses item 1's created work.uid
+    expect(capturedTargets[0]).toEqual({
+      fileName: "mushoku_1.epub",
+      target: expect.objectContaining({
+        workUid: null,
+        workTitle: "無職転生 異世界行ったら本気だす",
+        subcategory: "Light Novel",
+        numberLabel: "1",
+      }),
+    });
+    expect(capturedTargets[1]).toEqual({
+      fileName: "mushoku_2.epub",
+      target: expect.objectContaining({
+        workUid: "work-mushoku-created",
+        workTitle: null,
+        subcategory: "Light Novel",
+        numberLabel: "2",
+      }),
+    });
+  });
+
+  it("leaves grouping unchecked by default for unrelated EPUBs while allowing manual opt-in", async () => {
+    const services = createMockServices();
+    const previewByFile: Record<string, EpubImportPreview> = {
+      "ningen.epub": makePreview({
+        fileName: "ningen.epub",
+        sha256: "sha-ningen",
+        rawTitle: "人間失格",
+        cleanedTitle: "人間失格",
+        suggestedWorkTitle: "人間失格",
+        suggestedUnitTitle: "人間失格",
+        suggestedNumberLabel: "1",
+      }),
+      "melos.epub": makePreview({
+        fileName: "melos.epub",
+        sha256: "sha-melos",
+        rawTitle: "走れメロス",
+        cleanedTitle: "走れメロス",
+        suggestedWorkTitle: "走れメロス",
+        suggestedUnitTitle: "走れメロス",
+        suggestedNumberLabel: "1",
+      }),
+    };
+
+    vi.spyOn(services, "inspectUploadedEpubFile").mockImplementation(
+      async (file: File) => previewByFile[file.name],
+    );
+
+    const { container } = render(
+      <EpubImportModal
+        services={services}
+        existingWorks={[]}
+        mode="novel"
+        onImported={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, {
+      target: {
+        files: [
+          new File(["a"], "ningen.epub", { type: "application/epub+zip" }),
+          new File(["b"], "melos.epub", { type: "application/epub+zip" }),
+        ],
+      },
+    });
+
+    const groupToggle = (await screen.findByLabelText(
+      /Group into one Bookshelf/i,
+    )) as HTMLInputElement;
+    expect(groupToggle.checked).toBe(false);
+
+    // User can still manually opt in to group unrelated books
+    fireEvent.click(groupToggle);
+    expect(groupToggle.checked).toBe(true);
+    const nameInput = screen.getByLabelText(/Bookshelf Name/i) as HTMLInputElement;
+    expect(nameInput.value).toBe("人間失格");
   });
 });

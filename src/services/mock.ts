@@ -3014,122 +3014,135 @@ export function createMockServices(): AppServices {
       const kanjiSort: KanjiSortPreset = req?.kanjiSort ?? "frequency";
       const bucketChars = req?.noveltyBucketChars ?? 25000;
       const workFilter = req?.workUid ? works.get(req.workUid) ?? null : null;
+      const includeKanji = req?.includeKanji ?? true;
+      const includeNovelty = req?.includeNovelty ?? true;
+      const includeMining = req?.includeMining ?? true;
+      const includeAnki = req?.includeAnki ?? true;
+      const includeLookupDensity = req?.includeLookupDensity ?? true;
 
-      const sortedKanji = [...kanjiSeed].sort((a, b) => {
-        switch (kanjiSort) {
-          case "global_frequency":
-            return (a.globalRank ?? 99999) - (b.globalRank ?? 99999) || b.frequency - a.frequency;
-          case "jlpt":
-            return (b.jlptLevel ?? 0) - (a.jlptLevel ?? 0) || (a.globalRank ?? 99999) - (b.globalRank ?? 99999) || b.frequency - a.frequency;
-          case "joyo":
-            return (a.joyoGrade ?? 99) - (b.joyoGrade ?? 99) || b.frequency - a.frequency;
-          case "anki_maturity": {
-            const rank = (m: KanjiGridCell["ankiMaturity"]) =>
-              m === "mature" ? 2 : m === "learning" ? 1 : 0;
-            return rank(b.ankiMaturity) - rank(a.ankiMaturity) || b.frequency - a.frequency;
-          }
-          case "codepoint":
-            return a.character.codePointAt(0)! - b.character.codePointAt(0)!;
-          default:
-            return b.frequency - a.frequency;
-        }
-      });
+      const sortedKanji = includeKanji
+        ? [...kanjiSeed].sort((a, b) => {
+            switch (kanjiSort) {
+              case "global_frequency":
+                return (a.globalRank ?? 99999) - (b.globalRank ?? 99999) || b.frequency - a.frequency;
+              case "jlpt":
+                return (b.jlptLevel ?? 0) - (a.jlptLevel ?? 0) || (a.globalRank ?? 99999) - (b.globalRank ?? 99999) || b.frequency - a.frequency;
+              case "joyo":
+                return (a.joyoGrade ?? 99) - (b.joyoGrade ?? 99) || b.frequency - a.frequency;
+              case "anki_maturity": {
+                const rank = (m: KanjiGridCell["ankiMaturity"]) =>
+                  m === "mature" ? 2 : m === "learning" ? 1 : 0;
+                return rank(b.ankiMaturity) - rank(a.ankiMaturity) || b.frequency - a.frequency;
+              }
+              case "codepoint":
+                return a.character.codePointAt(0)! - b.character.codePointAt(0)!;
+              default:
+                return b.frequency - a.frequency;
+            }
+          })
+        : [];
 
-      const miningCandidates = [
-        {
-          headword: "羊皮紙",
-          reading: "ようひし",
-          pos: "名詞",
-          lookupCount: 8,
-          occurrenceCount: 27,
-          activeGlobalRank: 18420,
-          compositeScore: 92.4,
-          contextSentence: "羊皮紙はとても高価なので、粘土板で代用することにした。",
-          latestWorkTitle: "本好きの下剋上",
-          latestLookupMs: nowMs - 3_600_000,
-        },
-        {
-          headword: "魔力",
-          reading: "まりょく",
-          pos: "名詞",
-          lookupCount: 5,
-          occurrenceCount: 64,
-          activeGlobalRank: 4920,
-          compositeScore: 76.1,
-          contextSentence: "身食いの熱は体内の魔力が暴走することで引き起こされる。",
-          latestWorkTitle: "本好きの下剋上",
-          latestLookupMs: nowMs - 7_200_000,
-        },
-        {
-          headword: "世界線",
-          reading: "せかいせん",
-          pos: "名詞",
-          lookupCount: 4,
-          occurrenceCount: 39,
-          activeGlobalRank: 12100,
-          compositeScore: 68.5,
-          contextSentence: "ダイバージェンスメーターの数値が示す世界線の変動。",
-          latestWorkTitle: "STEINS;GATE",
-          latestLookupMs: nowMs - 86_400_000,
-        },
-        {
-          headword: "葬送",
-          reading: "そうそう",
-          pos: "名詞",
-          lookupCount: 3,
-          occurrenceCount: 15,
-          activeGlobalRank: 16300,
-          compositeScore: 54.0,
-          contextSentence: "魔族からは「葬送のフリーレン」と呼ばれ恐れられている。",
-          latestWorkTitle: "葬送のフリーレン",
-          latestLookupMs: nowMs - 18_000_000,
-        },
-      ].filter(
-        (c) =>
-          c.lookupCount >= minLookups &&
-          (!workFilter || c.latestWorkTitle === workFilter.title),
-      );
+      const miningCandidates = includeMining
+        ? [
+            {
+              headword: "羊皮紙",
+              reading: "ようひし",
+              pos: "名詞",
+              lookupCount: 8,
+              occurrenceCount: 27,
+              activeGlobalRank: 18420,
+              compositeScore: 92.4,
+              contextSentence: "羊皮紙はとても高価なので、粘土板で代用することにした。",
+              latestWorkTitle: "本好きの下剋上",
+              latestLookupMs: nowMs - 3_600_000,
+            },
+            {
+              headword: "魔力",
+              reading: "まりょく",
+              pos: "名詞",
+              lookupCount: 5,
+              occurrenceCount: 64,
+              activeGlobalRank: 4920,
+              compositeScore: 76.1,
+              contextSentence: "身食いの熱は体内の魔力が暴走することで引き起こされる。",
+              latestWorkTitle: "本好きの下剋上",
+              latestLookupMs: nowMs - 7_200_000,
+            },
+            {
+              headword: "世界線",
+              reading: "せかいせん",
+              pos: "名詞",
+              lookupCount: 4,
+              occurrenceCount: 39,
+              activeGlobalRank: 12100,
+              compositeScore: 68.5,
+              contextSentence: "ダイバージェンスメーターの数値が示す世界線の変動。",
+              latestWorkTitle: "STEINS;GATE",
+              latestLookupMs: nowMs - 86_400_000,
+            },
+            {
+              headword: "葬送",
+              reading: "そうそう",
+              pos: "名詞",
+              lookupCount: 3,
+              occurrenceCount: 15,
+              activeGlobalRank: 16300,
+              compositeScore: 54.0,
+              contextSentence: "魔族からは「葬送のフリーレン」と呼ばれ恐れられている。",
+              latestWorkTitle: "葬送のフリーレン",
+              latestLookupMs: nowMs - 18_000_000,
+            },
+          ].filter(
+            (c) =>
+              c.lookupCount >= minLookups &&
+              (!workFilter || c.latestWorkTitle === workFilter.title),
+          )
+        : [];
 
-      const noveltyCurve: NoveltyBucketPoint[] = Array.from({ length: 8 }, (_, idx) => {
-        const charStart = idx * bucketChars;
-        const charEnd = (idx + 1) * bucketChars;
-        const rate = Math.max(48, Math.round(290 * Math.pow(0.84, idx)));
-        return {
-          bucketIndex: idx,
-          charStart,
-          charEnd,
-          label: `${Math.round(charEnd / 1000)}k`,
-          newWordsCount: Math.round((rate * bucketChars) / 10000),
-          newWordsPer10kChars: rate,
-        };
-      });
+      const noveltyCurve: NoveltyBucketPoint[] = includeNovelty
+        ? Array.from({ length: 8 }, (_, idx) => {
+            const charStart = idx * bucketChars;
+            const charEnd = (idx + 1) * bucketChars;
+            const rate = Math.max(48, Math.round(290 * Math.pow(0.84, idx)));
+            return {
+              bucketIndex: idx,
+              charStart,
+              charEnd,
+              label: `${Math.round(charEnd / 1000)}k`,
+              newWordsCount: Math.round((rate * bucketChars) / 10000),
+              newWordsPer10kChars: rate,
+            };
+          })
+        : [];
 
-      const lookupDensity: DailyLookupDensityPoint[] = Array.from(
-        { length: 14 },
-        (_, idx) => {
-          const d = shiftIsoDate(today, -(13 - idx));
-          const charsRead = 6500 + ((idx * 1100) % 5200);
-          const textLookupsCount = 12 + ((idx * 3) % 14);
-          const avLookupsCount = idx % 2 === 0 ? 9 : 4;
-          const avActiveSeconds = 1800;
-          return {
-            date: d,
-            lookupsCount: textLookupsCount + avLookupsCount,
-            textLookupsCount,
-            avLookupsCount,
-            charsRead,
-            avActiveSeconds,
-            lookupsPer1kChars: Number(((textLookupsCount / charsRead) * 1000).toFixed(2)),
-            lookupsPerActiveHour: Number(
-              ((avLookupsCount / avActiveSeconds) * 3600).toFixed(1),
-            ),
-          };
-        },
-      );
+      const lookupDensity: DailyLookupDensityPoint[] = includeLookupDensity
+        ? Array.from(
+            { length: 14 },
+            (_, idx) => {
+              const d = shiftIsoDate(today, -(13 - idx));
+              const charsRead = 6500 + ((idx * 1100) % 5200);
+              const textLookupsCount = 12 + ((idx * 3) % 14);
+              const avLookupsCount = idx % 2 === 0 ? 9 : 4;
+              const avActiveSeconds = 1800;
+              return {
+                date: d,
+                lookupsCount: textLookupsCount + avLookupsCount,
+                textLookupsCount,
+                avLookupsCount,
+                charsRead,
+                avActiveSeconds,
+                lookupsPer1kChars: Number(((textLookupsCount / charsRead) * 1000).toFixed(2)),
+                lookupsPerActiveHour: Number(
+                  ((avLookupsCount / avActiveSeconds) * 3600).toFixed(1),
+                ),
+              };
+            },
+          )
+        : [];
 
       return {
         totalUniqueWords: 3840,
-        totalUniqueKanji: sortedKanji.length,
+        totalUniqueKanji: kanjiSeed.length,
         wordsInAnki: 612,
         totalLookups: 498,
         totalMined: 134,
@@ -3139,72 +3152,94 @@ export function createMockServices(): AppServices {
         ankiSyncedNotesCount: 612,
         ankiLastSyncedAtMs: ankiConfig.lastSyncedAtMs ?? null,
         miningCandidates,
-        relookupLeeches: [
-          {
-            headword: "契り",
-            reading: "ちぎり",
-            relookupCount: 3,
-            totalLookups: 6,
-            maxIntervalDays: 21,
-            totalLapses: 2,
-            contextSentence: "主従の契りを交わした者は裏切ることを許されない。",
-          },
-        ],
+        relookupLeeches: includeAnki
+          ? [
+              {
+                headword: "契り",
+                reading: "ちぎり",
+                relookupCount: 3,
+                totalLookups: 6,
+                maxIntervalDays: 21,
+                totalLapses: 2,
+                contextSentence: "主従の契りを交わした者は裏切ることを許されない。",
+              },
+            ]
+          : [],
         kanjiGrid: sortedKanji,
         noveltyCurve,
         lookupDensity,
-        ankiTotalRetention: {
-          cardsCount: 612,
-          matureCardsCount: 398,
-          youngCardsCount: 214,
-          reviewsCount: 2180,
-          passedReviewsCount: 1992,
-          retentionPct: 91.4,
-          matureReviewsCount: 1410,
-          maturePassedReviewsCount: 1313,
-          matureRetentionPct: 93.1,
-          youngReviewsCount: 770,
-          youngPassedReviewsCount: 679,
-          youngRetentionPct: 88.2,
-          avgIntervalDays: 29.6,
-        },
-        ankiRetentionByWork: [
-          {
-            workUid: "work-bookworm",
-            workTitle: "本好きの下剋上",
-            cardsCount: 245,
-            matureCardsCount: 162,
-            reviewsCount: 920,
-            passedReviewsCount: 846,
-            retentionPct: 92.0,
-            avgIntervalDays: 28.4,
-            postMiningRelookups: 12,
-          },
-          {
-            workUid: "work-frieren",
-            workTitle: "葬送のフリーレン",
-            cardsCount: 118,
-            matureCardsCount: 74,
-            reviewsCount: 410,
-            passedReviewsCount: 371,
-            retentionPct: 90.5,
-            avgIntervalDays: 22.1,
-            postMiningRelookups: 7,
-          },
-        ],
-        ankiRetentionByTag: [
-          {
-            tagUid: "tag-fantasy",
-            tagLabel: "genre:Fantasy",
-            cardsCount: 363,
-            matureCardsCount: 236,
-            reviewsCount: 1330,
-            passedReviewsCount: 1217,
-            retentionPct: 91.5,
-            avgIntervalDays: 25.8,
-            postMiningRelookups: 19,
-          },
-        ],
+        ankiTotalRetention: includeAnki
+          ? {
+              cardsCount: 612,
+              matureCardsCount: 398,
+              youngCardsCount: 214,
+              reviewsCount: 2180,
+              passedReviewsCount: 1992,
+              retentionPct: 91.4,
+              matureReviewsCount: 1410,
+              maturePassedReviewsCount: 1313,
+              matureRetentionPct: 93.1,
+              youngReviewsCount: 770,
+              youngPassedReviewsCount: 679,
+              youngRetentionPct: 88.2,
+              avgIntervalDays: 29.6,
+            }
+          : {
+              cardsCount: 0,
+              matureCardsCount: 0,
+              youngCardsCount: 0,
+              reviewsCount: 0,
+              passedReviewsCount: 0,
+              retentionPct: 0,
+              matureReviewsCount: 0,
+              maturePassedReviewsCount: 0,
+              matureRetentionPct: 0,
+              youngReviewsCount: 0,
+              youngPassedReviewsCount: 0,
+              youngRetentionPct: 0,
+              avgIntervalDays: 0,
+            },
+        ankiRetentionByWork: includeAnki
+          ? [
+              {
+                workUid: "work-bookworm",
+                workTitle: "本好きの下剋上",
+                cardsCount: 245,
+                matureCardsCount: 162,
+                reviewsCount: 920,
+                passedReviewsCount: 846,
+                retentionPct: 92.0,
+                avgIntervalDays: 28.4,
+                postMiningRelookups: 12,
+              },
+              {
+                workUid: "work-frieren",
+                workTitle: "葬送のフリーレン",
+                cardsCount: 118,
+                matureCardsCount: 74,
+                reviewsCount: 410,
+                passedReviewsCount: 371,
+                retentionPct: 90.5,
+                avgIntervalDays: 22.1,
+                postMiningRelookups: 7,
+              },
+            ]
+          : [],
+        ankiRetentionByTag: includeAnki
+          ? [
+              {
+                tagUid: "tag-fantasy",
+                tagLabel: "genre:Fantasy",
+                cardsCount: 363,
+                matureCardsCount: 236,
+                reviewsCount: 1330,
+                passedReviewsCount: 1217,
+                retentionPct: 91.5,
+                avgIntervalDays: 25.8,
+                postMiningRelookups: 19,
+              },
+            ]
+          : [],
       };
     },
 
@@ -3329,11 +3364,16 @@ export function createMockServices(): AppServices {
 
       const offset = req?.offset ?? 0;
       const limit = req?.limit ?? 100;
+      const includeSummary = req?.includeSummary ?? true;
       return {
-        totalCount: sorted.length,
-        totalChars: sorted.reduce((acc, s) => acc + s.cleanedCharCount, 0),
-        minedCount: sorted.filter((s) => s.isMined).length,
-        i1Count: sorted.filter((s) => s.readabilityBucket === "i1").length,
+        totalCount: includeSummary ? sorted.length : 0,
+        totalChars: includeSummary
+          ? sorted.reduce((acc, s) => acc + s.cleanedCharCount, 0)
+          : 0,
+        minedCount: includeSummary ? sorted.filter((s) => s.isMined).length : 0,
+        i1Count: includeSummary
+          ? sorted.filter((s) => s.readabilityBucket === "i1").length
+          : 0,
         searchMode: inferSearchMode(req?.query?.trim() ?? ""),
         items: sorted.slice(offset, offset + limit),
       };
@@ -4825,7 +4865,11 @@ export function createMockServices(): AppServices {
           if (pct <= 0) {
             if (progress.epub?.bookmark) {
               pct = Math.max(0, Math.min(100, progress.epub.bookmark.progress * 100));
-            } else if (progress.manga && progress.manga.totalPages > 0) {
+            } else if (
+              progress.manga &&
+              progress.manga.totalPages > 0 &&
+              progress.manga.currentPage > 0
+            ) {
               pct = Math.max(
                 0,
                 Math.min(100, (progress.manga.currentPage / progress.manga.totalPages) * 100),
@@ -4834,18 +4878,15 @@ export function createMockServices(): AppServices {
           }
           const isFinished = u.trackingStatus === "Complete" || pct >= 99.9;
           const percentComplete = isFinished ? 100 : Math.max(0, Math.min(100, pct));
+          const roundedPct = Math.round(percentComplete);
 
           let progressLabel: string;
           if (isFinished) {
             progressLabel = "Finished";
-          } else if (!isBound && percentComplete <= 0) {
+          } else if (!isBound) {
             progressLabel = "No file";
-          } else if (progress.manga && progress.manga.totalPages > 0 && progress.manga.currentPage > 0) {
-            progressLabel = `p. ${progress.manga.currentPage} / ${progress.manga.totalPages}`;
-          } else if (progress.epub?.bookmark && (percentComplete > 0 || progress.epub.bookmark.chapterIndex > 0)) {
-            progressLabel = `Ch. ${Math.max(0, progress.epub.bookmark.chapterIndex) + 1} · ${Math.round(percentComplete)}%`;
-          } else if (percentComplete > 0) {
-            progressLabel = `${Math.round(percentComplete)}%`;
+          } else if (percentComplete > 0 || roundedPct > 0) {
+            progressLabel = `${roundedPct}%`;
           } else {
             progressLabel = "Unread";
           }
@@ -4904,17 +4945,12 @@ export function createMockServices(): AppServices {
           bookmarkSummary = "Finished";
         } else if (acc.length <= 1) {
           bookmarkSummary =
-            resume.unit.percentComplete > 0 || resume.unit.progressLabel.startsWith("p. ")
+            resume.unit.progressLabel !== "Unread" &&
+            resume.unit.progressLabel !== "No file"
               ? resume.unit.progressLabel
               : "Unread";
-        } else if (resume.unit.progressLabel === "Unread") {
-          bookmarkSummary = `${resume.shortLabel} · Unread`;
-        } else if (resume.unit.progressLabel === "Finished") {
-          bookmarkSummary = `${resume.shortLabel} · Finished`;
-        } else if (resume.unit.progressLabel.startsWith("p. ")) {
-          bookmarkSummary = `${resume.shortLabel} · ${resume.unit.progressLabel}`;
         } else {
-          bookmarkSummary = `${resume.shortLabel} · ${Math.round(resume.unit.percentComplete)}%`;
+          bookmarkSummary = `${resume.shortLabel} · ${resume.unit.progressLabel}`;
         }
 
         result.push({
@@ -6473,6 +6509,15 @@ export function createMockServices(): AppServices {
         mediaAssetUri: req.videoPath,
         subtitleAssetUri: "managed://mock-local.ja.srt",
       };
+    },
+    async openExternalUrl(url) {
+      const parsed = new URL(url.trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error(`Unsupported external URL protocol: ${parsed.protocol}`);
+      }
+      if (typeof window !== "undefined" && typeof window.open === "function") {
+        window.open(parsed.toString(), "_blank", "noopener,noreferrer");
+      }
     },
     async pickLocalFolder() {
       return "/Users/demo/Videos/Anime";

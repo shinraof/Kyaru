@@ -745,6 +745,9 @@ export function createDesktopServices(): AppServices {
     importLocalVideo(req) {
       return invoke("import_local_video_cmd", { req });
     },
+    openExternalUrl(url) {
+      return invoke<void>("open_external_url", { url });
+    },
     pickLocalFolder(title) {
       return invoke<string | null>("pick_local_folder", {
         title: title ?? null,

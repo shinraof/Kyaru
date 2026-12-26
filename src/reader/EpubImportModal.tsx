@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Globe,
   Images,
+  Layers,
   Loader2,
   Sparkles,
   Trash2,
@@ -22,6 +23,10 @@ import type {
   UnitKind,
   WorkSummary,
 } from "../services/types";
+import {
+  deduplicateVolumeLabels,
+  detectBookshelfGrouping,
+} from "./epub/bookshelfGrouping";
 import { MokuroCatalogPanel } from "./MokuroCatalogPanel";
 import { WebnovelImportPanel } from "./WebnovelImportPanel";
 
@@ -50,6 +55,7 @@ interface QueuedImportItem {
   subcategory: string;
   unitKind: UnitKind;
   numberLabel: string;
+  numberLabelEdited?: boolean;
   unitTitle: string;
   status: "ready" | "importing" | "done" | "error";
   error?: string | null;
@@ -105,6 +111,19 @@ export function EpubImportModal({
   const [importing, setImporting] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const [groupChoice, setGroupChoice] = useState<boolean | null>(null);
+  const [bookshelfTargetModeChoice, setBookshelfTargetModeChoice] = useState<
+    "new" | "existing" | null
+  >(null);
+  const [bookshelfNameDraft, setBookshelfNameDraft] = useState<string | null>(
+    null,
+  );
+  const [bookshelfExistingUidChoice, setBookshelfExistingUidChoice] = useState<
+    string | null
+  >(null);
+  const [bookshelfSubcategoryChoice, setBookshelfSubcategoryChoice] = useState<
+    string | null
+  >(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const readingWorks = useMemo(
@@ -114,6 +133,82 @@ export function EpubImportModal({
         .sort((a, b) => a.title.localeCompare(b.title)),
     [existingWorks],
   );
+
+  const epubItems = useMemo(
+    () => items.filter((i) => i.kind === "epub" && Boolean(i.epubPreview)),
+    [items],
+  );
+
+  const groupingSuggestion = useMemo(() => {
+    if (isMangaMode || epubItems.length < 2) return null;
+    return detectBookshelfGrouping(
+      epubItems.map((i) => ({
+        title: i.epubPreview!.cleanedTitle,
+        suggestedWorkTitle: i.epubPreview!.suggestedWorkTitle,
+        suggestedNumberLabel: i.numberLabel || i.epubPreview!.suggestedNumberLabel,
+        matchedWorkUid: i.epubPreview!.matchedWorkUid ?? null,
+      })),
+    );
+  }, [epubItems, isMangaMode]);
+
+  const isGrouped = Boolean(
+    groupingSuggestion && (groupChoice ?? groupingSuggestion.isSimilar),
+  );
+
+  const matchedExistingBookshelf = useMemo(() => {
+    if (!groupingSuggestion?.matchedWorkUid) return null;
+    return (
+      readingWorks.find((w) => w.uid === groupingSuggestion.matchedWorkUid) ??
+      null
+    );
+  }, [groupingSuggestion, readingWorks]);
+
+  const effectiveBookshelfTargetMode: "new" | "existing" =
+    readingWorks.length === 0
+      ? "new"
+      : bookshelfTargetModeChoice ??
+        (matchedExistingBookshelf ? "existing" : "new");
+
+  const effectiveBookshelfExistingUid =
+    bookshelfExistingUidChoice ??
+    matchedExistingBookshelf?.uid ??
+    readingWorks[0]?.uid ??
+    "";
+
+  const selectedExistingBookshelf = useMemo(
+    () =>
+      readingWorks.find((w) => w.uid === effectiveBookshelfExistingUid) ?? null,
+    [effectiveBookshelfExistingUid, readingWorks],
+  );
+
+  const effectiveBookshelfName =
+    bookshelfNameDraft ?? groupingSuggestion?.suggestedBookshelfName ?? "";
+
+  const effectiveBookshelfSubcategory =
+    bookshelfSubcategoryChoice ??
+    (effectiveBookshelfTargetMode === "existing"
+      ? selectedExistingBookshelf?.subcategory
+      : undefined) ??
+    "Light Novel";
+
+  const activeBookshelfDisplayName =
+    effectiveBookshelfTargetMode === "existing"
+      ? selectedExistingBookshelf?.title || "Existing Bookshelf"
+      : effectiveBookshelfName.trim() ||
+        groupingSuggestion?.suggestedBookshelfName ||
+        "New Bookshelf";
+
+  const groupedNumberLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!isGrouped || !groupingSuggestion) return map;
+    epubItems.forEach((item, idx) => {
+      const val = item.numberLabelEdited
+        ? item.numberLabel
+        : groupingSuggestion.volumeLabels[idx] || item.numberLabel;
+      map.set(item.id, val);
+    });
+    return map;
+  }, [epubItems, groupingSuggestion, isGrouped]);
 
   const enqueueEpubPreview = useCallback(
     (
@@ -314,17 +409,80 @@ export function EpubImportModal({
   );
 
   const removeItem = useCallback((id: string) => {
-    setItems((prev) => prev.filter((item) => item.id !== id));
+    setItems((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      const remainingEpubs = next.filter((i) => i.kind === "epub");
+      if (remainingEpubs.length < 2) {
+        setGroupChoice(null);
+        setBookshelfTargetModeChoice(null);
+        setBookshelfNameDraft(null);
+        setBookshelfExistingUidChoice(null);
+        setBookshelfSubcategoryChoice(null);
+      }
+      return next;
+    });
   }, []);
 
   const runImport = useCallback(
     async (openAfterSingle = false) => {
       const pending = items.filter((i) => i.status !== "done");
       if (pending.length === 0) return;
+
+      const trimmedBookshelfName = effectiveBookshelfName.trim();
+      if (isGrouped) {
+        if (effectiveBookshelfTargetMode === "new" && !trimmedBookshelfName) {
+          setGlobalError("Enter a Bookshelf name before importing grouped novels.");
+          return;
+        }
+        if (
+          effectiveBookshelfTargetMode === "existing" &&
+          !effectiveBookshelfExistingUid
+        ) {
+          setGlobalError("Select an existing Bookshelf before importing.");
+          return;
+        }
+      }
+
       setImporting(true);
       setGlobalError(null);
       const completed: Array<ImportedEpubResult | ImportedMangaResult> = [];
       let lastRes: ImportedEpubResult | ImportedMangaResult | null = null;
+
+      let resolvedBookshelfWorkUid: string | null =
+        isGrouped && effectiveBookshelfTargetMode === "existing"
+          ? effectiveBookshelfExistingUid || null
+          : null;
+      if (isGrouped && !resolvedBookshelfWorkUid) {
+        const priorDone = items.find(
+          (i) =>
+            i.kind === "epub" &&
+            i.status === "done" &&
+            Boolean(i.result?.work.work.uid),
+        );
+        if (priorDone?.result) {
+          resolvedBookshelfWorkUid = priorDone.result.work.work.uid;
+        }
+      }
+
+      const dedupedLabelById = new Map<string, string>();
+      if (isGrouped) {
+        const reservedLabels = items
+          .filter((i) => i.kind === "epub" && i.status === "done")
+          .map((i) => i.result?.unit.numberLabel ?? i.numberLabel);
+        const pendingEpubs = pending.filter((i) => i.kind === "epub");
+        const dedupedLabels = deduplicateVolumeLabels(
+          pendingEpubs.map((i) => {
+            const displayed = groupedNumberLabelById.get(i.id) ?? i.numberLabel;
+            return displayed.trim() || i.epubPreview?.suggestedNumberLabel || "";
+          }),
+          reservedLabels,
+        );
+        pendingEpubs.forEach((item, idx) => {
+          if (dedupedLabels[idx]) {
+            dedupedLabelById.set(item.id, dedupedLabels[idx]);
+          }
+        });
+      }
 
       for (const item of pending) {
         updateItem(item.id, { status: "importing", error: null });
@@ -359,16 +517,34 @@ export function EpubImportModal({
             completed.push(finalRes);
             lastRes = finalRes;
           } else if (item.epubPreview) {
-            const target: ImportEpubTargetInput = {
-              workUid: item.workUid || null,
-              workTitle: item.workUid
-                ? null
-                : item.workTitle.trim() || item.epubPreview.suggestedWorkTitle,
-              subcategory: item.subcategory.trim() || "Light Novel",
-              unitKind: item.unitKind,
-              numberLabel: item.numberLabel.trim() || "1",
-              unitTitle: item.unitTitle.trim() || item.epubPreview.cleanedTitle,
-            };
+            const resolvedNumberLabel = isGrouped
+              ? dedupedLabelById.get(item.id) ??
+                (item.numberLabel.trim() || "1")
+              : item.numberLabel.trim() || "1";
+            const target: ImportEpubTargetInput = isGrouped
+              ? {
+                  workUid: resolvedBookshelfWorkUid,
+                  workTitle: resolvedBookshelfWorkUid
+                    ? null
+                    : trimmedBookshelfName || item.epubPreview.suggestedWorkTitle,
+                  subcategory:
+                    effectiveBookshelfSubcategory.trim() || "Light Novel",
+                  unitKind: item.unitKind,
+                  numberLabel: resolvedNumberLabel,
+                  unitTitle:
+                    item.unitTitle.trim() || item.epubPreview.cleanedTitle,
+                }
+              : {
+                  workUid: item.workUid || null,
+                  workTitle: item.workUid
+                    ? null
+                    : item.workTitle.trim() || item.epubPreview.suggestedWorkTitle,
+                  subcategory: item.subcategory.trim() || "Light Novel",
+                  unitKind: item.unitKind,
+                  numberLabel: resolvedNumberLabel,
+                  unitTitle:
+                    item.unitTitle.trim() || item.epubPreview.cleanedTitle,
+                };
             const res =
               item.sourceKind === "file" && item.file
                 ? await services.importUploadedEpubFile(item.file, target)
@@ -376,7 +552,15 @@ export function EpubImportModal({
                     item.localPath ?? "",
                     target,
                   );
-            updateItem(item.id, { status: "done", result: res, error: null });
+            if (isGrouped && !resolvedBookshelfWorkUid) {
+              resolvedBookshelfWorkUid = res.work.work.uid;
+            }
+            updateItem(item.id, {
+              status: "done",
+              result: res,
+              error: null,
+              numberLabel: resolvedNumberLabel,
+            });
             completed.push(res);
             lastRes = res;
           }
@@ -394,7 +578,19 @@ export function EpubImportModal({
         }
       }
     },
-    [items, onImported, onOpenReader, services, updateItem],
+    [
+      effectiveBookshelfExistingUid,
+      effectiveBookshelfName,
+      effectiveBookshelfSubcategory,
+      effectiveBookshelfTargetMode,
+      groupedNumberLabelById,
+      isGrouped,
+      items,
+      onImported,
+      onOpenReader,
+      services,
+      updateItem,
+    ],
   );
 
   const pendingItems = items.filter((i) => i.status !== "done");
@@ -643,6 +839,142 @@ export function EpubImportModal({
             </div>
           )}
 
+          {/* Bookshelf Grouping Card (2+ novel EPUBs queued) */}
+          {!isMangaMode && groupingSuggestion && (
+            <div
+              className={`space-y-3 rounded-2xl border p-4 transition-colors ${
+                isGrouped
+                  ? "border-[var(--m3-primary)]/45 bg-[var(--m3-primary-container)]/15"
+                  : "border-[var(--m3-outline-variant)] bg-[var(--m3-surface-low)]"
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]">
+                    <Layers className="h-4 w-4" />
+                  </div>
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-bold text-[var(--m3-on-surface)]">
+                      {groupingSuggestion.isSimilar
+                        ? `These ${epubItems.length} books look like part of the same series — Group them into one Bookshelf?`
+                        : `Group these ${epubItems.length} books into one Bookshelf?`}
+                    </div>
+                    <p className="text-[11px] text-[var(--m3-on-surface-variant)]">
+                      {isGrouped
+                        ? "All queued books will be imported as separate volumes inside this Bookshelf."
+                        : "Enable grouping to organize these novels together under a single Bookshelf."}
+                    </p>
+                  </div>
+                </div>
+
+                <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-full border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--m3-on-surface)]">
+                  <input
+                    type="checkbox"
+                    checked={isGrouped}
+                    disabled={importing || doneCount === items.length}
+                    onChange={(e) => setGroupChoice(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[var(--m3-primary)] cursor-pointer"
+                  />
+                  <span>Group into one Bookshelf</span>
+                </label>
+              </div>
+
+              {isGrouped && (
+                <div className="space-y-3 border-t border-[var(--m3-outline-variant)]/60 pt-3">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={importing || doneCount === items.length}
+                      onClick={() => setBookshelfTargetModeChoice("new")}
+                      className={`rounded-full px-3 py-1 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        effectiveBookshelfTargetMode === "new"
+                          ? "bg-[var(--m3-primary)] text-[var(--m3-on-primary)]"
+                          : "border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
+                      }`}
+                    >
+                      Create new Bookshelf
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        importing ||
+                        doneCount === items.length ||
+                        readingWorks.length === 0
+                      }
+                      onClick={() => setBookshelfTargetModeChoice("existing")}
+                      className={`rounded-full px-3 py-1 text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        effectiveBookshelfTargetMode === "existing"
+                          ? "bg-[var(--m3-primary)] text-[var(--m3-on-primary)]"
+                          : "border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
+                      }`}
+                    >
+                      Existing Bookshelf
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-6">
+                    {effectiveBookshelfTargetMode === "new" ? (
+                      <label className="block sm:col-span-4">
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--m3-on-surface-variant)]">
+                          Bookshelf Name
+                        </span>
+                        <input
+                          type="text"
+                          disabled={importing || doneCount === items.length}
+                          value={effectiveBookshelfName}
+                          onChange={(e) => setBookshelfNameDraft(e.target.value)}
+                          placeholder="Enter bookshelf name..."
+                          className="mt-0.5 w-full rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] px-3 py-1.5 text-xs text-[var(--m3-on-surface)]"
+                        />
+                      </label>
+                    ) : (
+                      <label className="block sm:col-span-4">
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--m3-on-surface-variant)]">
+                          Existing Bookshelf
+                        </span>
+                        <select
+                          disabled={importing || doneCount === items.length}
+                          value={effectiveBookshelfExistingUid}
+                          onChange={(e) =>
+                            setBookshelfExistingUidChoice(e.target.value)
+                          }
+                          className="mt-0.5 w-full rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] px-3 py-1.5 text-xs text-[var(--m3-on-surface)]"
+                        >
+                          {readingWorks.map((w) => (
+                            <option key={w.uid} value={w.uid}>
+                              {w.title}
+                              {w.variant ? ` (${w.variant})` : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+
+                    <label className="block sm:col-span-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--m3-on-surface-variant)]">
+                        Subcategory
+                      </span>
+                      <select
+                        disabled={importing || doneCount === items.length}
+                        value={effectiveBookshelfSubcategory}
+                        onChange={(e) =>
+                          setBookshelfSubcategoryChoice(e.target.value)
+                        }
+                        className="mt-0.5 w-full rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] px-2.5 py-1.5 text-xs text-[var(--m3-on-surface)]"
+                      >
+                        {READING_SUBCATEGORIES.map((sc) => (
+                          <option key={sc} value={sc}>
+                            {sc}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Queued Items */}
           {items.length > 0 && (
             <div className="space-y-3">
@@ -656,6 +988,10 @@ export function EpubImportModal({
                   Boolean(
                     item.mangaPreview?.hasMokuro || item.pairedMokuroFile,
                   );
+                const isItemGrouped = !isManga && isGrouped;
+                const displayedNumberLabel = isItemGrouped
+                  ? groupedNumberLabelById.get(item.id) ?? item.numberLabel
+                  : item.numberLabel;
 
                 return (
                   <div
@@ -701,6 +1037,11 @@ export function EpubImportModal({
                               <span className="text-sm font-bold text-[var(--m3-on-surface)]">
                                 {preview.cleanedTitle}
                               </span>
+                              {isItemGrouped && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--m3-secondary-container)] px-2.5 py-0.5 text-[10px] font-semibold text-[var(--m3-on-secondary-container)]">
+                                  → Bookshelf: {activeBookshelfDisplayName}
+                                </span>
+                              )}
                               {hasMokuro && (
                                 <span className="inline-flex items-center gap-1 rounded-full bg-[var(--m3-primary-container)] px-2 py-0.5 text-[10px] font-semibold text-[var(--m3-on-primary-container)]">
                                   <Sparkles className="h-2.5 w-2.5" />
@@ -765,84 +1106,95 @@ export function EpubImportModal({
 
                         {/* Editable Work / Unit Mapping */}
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-6">
-                          <label className="block sm:col-span-2">
-                            <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--m3-on-surface-variant)]">
-                              Target Work
-                            </span>
-                            <select
-                              disabled={isDone || importing}
-                              value={item.workUid}
-                              onChange={(e) => {
-                                const uid = e.target.value;
-                                const picked = readingWorks.find(
-                                  (w) => w.uid === uid,
-                                );
-                                updateItem(item.id, {
-                                  workUid: uid,
-                                  workTitle:
-                                    picked?.title ?? preview.suggestedWorkTitle,
-                                  subcategory:
-                                    picked?.subcategory ?? item.subcategory,
-                                });
-                              }}
-                              className="mt-0.5 w-full rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] px-2.5 py-1.5 text-xs text-[var(--m3-on-surface)]"
-                            >
-                              <option value="">
-                                + New Work ({preview.suggestedWorkTitle})
-                              </option>
-                              {readingWorks.map((w) => (
-                                <option key={w.uid} value={w.uid}>
-                                  {w.title}
-                                  {w.variant ? ` (${w.variant})` : ""}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-
-                          {!item.workUid ? (
+                          {!isItemGrouped && (
                             <>
                               <label className="block sm:col-span-2">
                                 <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--m3-on-surface-variant)]">
-                                  New Work Title
-                                </span>
-                                <input
-                                  type="text"
-                                  disabled={isDone || importing}
-                                  value={item.workTitle}
-                                  onChange={(e) =>
-                                    updateItem(item.id, {
-                                      workTitle: e.target.value,
-                                    })
-                                  }
-                                  className="mt-0.5 w-full rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] px-2.5 py-1.5 text-xs text-[var(--m3-on-surface)]"
-                                />
-                              </label>
-                              <label className="block sm:col-span-2">
-                                <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--m3-on-surface-variant)]">
-                                  Subcategory
+                                  {isManga ? "Target Work" : "Target Bookshelf"}
                                 </span>
                                 <select
                                   disabled={isDone || importing}
-                                  value={item.subcategory}
-                                  onChange={(e) =>
+                                  value={item.workUid}
+                                  onChange={(e) => {
+                                    const uid = e.target.value;
+                                    const picked = readingWorks.find(
+                                      (w) => w.uid === uid,
+                                    );
                                     updateItem(item.id, {
-                                      subcategory: e.target.value,
-                                    })
-                                  }
+                                      workUid: uid,
+                                      workTitle:
+                                        picked?.title ??
+                                        preview.suggestedWorkTitle,
+                                      subcategory:
+                                        picked?.subcategory ?? item.subcategory,
+                                    });
+                                  }}
                                   className="mt-0.5 w-full rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] px-2.5 py-1.5 text-xs text-[var(--m3-on-surface)]"
                                 >
-                                  {READING_SUBCATEGORIES.map((sc) => (
-                                    <option key={sc} value={sc}>
-                                      {sc}
+                                  <option value="">
+                                    {isManga
+                                      ? `+ New Work (${preview.suggestedWorkTitle})`
+                                      : `+ New Bookshelf (${preview.suggestedWorkTitle})`}
+                                  </option>
+                                  {readingWorks.map((w) => (
+                                    <option key={w.uid} value={w.uid}>
+                                      {w.title}
+                                      {w.variant ? ` (${w.variant})` : ""}
                                     </option>
                                   ))}
                                 </select>
                               </label>
+
+                              {!item.workUid ? (
+                                <>
+                                  <label className="block sm:col-span-2">
+                                    <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--m3-on-surface-variant)]">
+                                      {isManga
+                                        ? "New Work Title"
+                                        : "New Bookshelf Title"}
+                                    </span>
+                                    <input
+                                      type="text"
+                                      disabled={isDone || importing}
+                                      value={item.workTitle}
+                                      onChange={(e) =>
+                                        updateItem(item.id, {
+                                          workTitle: e.target.value,
+                                        })
+                                      }
+                                      className="mt-0.5 w-full rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] px-2.5 py-1.5 text-xs text-[var(--m3-on-surface)]"
+                                    />
+                                  </label>
+                                  <label className="block sm:col-span-2">
+                                    <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--m3-on-surface-variant)]">
+                                      Subcategory
+                                    </span>
+                                    <select
+                                      disabled={isDone || importing}
+                                      value={item.subcategory}
+                                      onChange={(e) =>
+                                        updateItem(item.id, {
+                                          subcategory: e.target.value,
+                                        })
+                                      }
+                                      className="mt-0.5 w-full rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] px-2.5 py-1.5 text-xs text-[var(--m3-on-surface)]"
+                                    >
+                                      {READING_SUBCATEGORIES.map((sc) => (
+                                        <option key={sc} value={sc}>
+                                          {sc}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                </>
+                              ) : (
+                                <div className="sm:col-span-4 flex items-end pb-1 text-[11px] text-[var(--m3-on-surface-variant)]">
+                                  {isManga
+                                    ? "Adds/matches unit under selected work without duplicating series entry"
+                                    : "Adds/matches volume under selected bookshelf without duplicating bookshelf entry"}
+                                </div>
+                              )}
                             </>
-                          ) : (
-                            <div className="sm:col-span-4 flex items-end pb-1 text-[11px] text-[var(--m3-on-surface-variant)]">
-                              Adds/matches unit under selected work without duplicating series entry
-                            </div>
                           )}
 
                           <label className="block sm:col-span-1">
@@ -872,10 +1224,11 @@ export function EpubImportModal({
                             <input
                               type="text"
                               disabled={isDone || importing}
-                              value={item.numberLabel}
+                              value={displayedNumberLabel}
                               onChange={(e) =>
                                 updateItem(item.id, {
                                   numberLabel: e.target.value,
+                                  numberLabelEdited: true,
                                 })
                               }
                               className="mt-0.5 w-full rounded-xl border border-[var(--m3-outline-variant)] bg-[var(--m3-surface)] px-2.5 py-1.5 text-xs text-[var(--m3-on-surface)]"
@@ -884,7 +1237,9 @@ export function EpubImportModal({
 
                           <label className="block sm:col-span-4">
                             <span className="text-[10px] font-semibold uppercase tracking-wide text-[var(--m3-on-surface-variant)]">
-                              Unit Title (Cleaned)
+                              {isItemGrouped
+                                ? "Book Title (Cleaned)"
+                                : "Unit Title (Cleaned)"}
                             </span>
                             <input
                               type="text"
@@ -982,7 +1337,9 @@ export function EpubImportModal({
                         : "Import Novel"
                       : isMangaMode
                         ? `Import ${pendingCount} Volumes`
-                        : `Import ${pendingCount} Novels`}
+                        : isGrouped
+                          ? `Import ${pendingCount} Books to Bookshelf`
+                          : `Import ${pendingCount} Novels`}
                   </button>
                 </>
               )}

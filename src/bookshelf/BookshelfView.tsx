@@ -97,12 +97,45 @@ function isMangaWork(work: BookshelfWork): boolean {
   );
 }
 
-function workProgressBucket(work: BookshelfWork): Exclude<ProgressFilter, "all"> {
-  if (work.isFinished) return "finished";
-  if (work.overallPercentComplete <= 0 && work.bookmarkSummary.endsWith("Unread")) {
-    return "unread";
+function effectiveUnitPercent(unit: BookshelfUnit): number {
+  if (unit.isFinished) return 100;
+  const clamped = Math.max(0, Math.min(100, unit.percentComplete));
+  if (clamped > 0) return clamped;
+  const pageMatch = /\bp\.\s*(\d+)\s*\/\s*(\d+)/i.exec(unit.progressLabel);
+  if (pageMatch) {
+    const cur = Number.parseInt(pageMatch[1], 10);
+    const total = Number.parseInt(pageMatch[2], 10);
+    if (cur > 0 && total > 0) {
+      return Math.max(0, Math.min(100, (cur / total) * 100));
+    }
   }
-  return "reading";
+  const pctMatch = /(\d+(?:\.\d+)?)%/.exec(unit.progressLabel);
+  if (pctMatch) {
+    const parsed = Number.parseFloat(pctMatch[1]);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.max(0, Math.min(100, parsed));
+    }
+  }
+  return 0;
+}
+
+function effectiveWorkPercent(work: BookshelfWork): number {
+  if (work.isFinished) return 100;
+  const clamped = Math.max(0, Math.min(100, work.overallPercentComplete));
+  if (clamped > 0) return clamped;
+  if (work.units.length === 0) return 0;
+  const sum = work.units.reduce((acc, u) => acc + effectiveUnitPercent(u), 0);
+  return Math.max(0, Math.min(100, sum / work.units.length));
+}
+
+function formatUnitProgressLabel(unit: BookshelfUnit): string {
+  if (unit.isFinished) return "Finished";
+  const pct = effectiveUnitPercent(unit);
+  if (!unit.isBound && pct <= 0) return "No file";
+  const rounded = Math.round(pct);
+  if (rounded > 0) return `${rounded}%`;
+  if (pct > 0) return "1%";
+  return "Unread";
 }
 
 function formatUnitHeading(unit: BookshelfUnit): string {
@@ -118,6 +151,49 @@ function formatUnitHeading(unit: BookshelfUnit): string {
             : "Part";
   const num = unit.numberLabel.trim();
   return num ? `${prefix} ${num}` : unit.title.trim() || prefix;
+}
+
+function formatBookshelfSummary(work: BookshelfWork): string {
+  if (work.isFinished) return "Finished";
+  const resumeUnit =
+    work.units.find((u) => u.uid === work.resumeUnitUid) ??
+    work.units.find((u) => u.isBound) ??
+    work.units[0] ??
+    null;
+
+  if (work.units.length <= 1) {
+    if (resumeUnit) {
+      const label = formatUnitProgressLabel(resumeUnit);
+      return label === "No file" ? "Unread" : label;
+    }
+    const pct = effectiveWorkPercent(work);
+    const rounded = Math.round(pct);
+    return rounded > 0 ? `${rounded}%` : pct > 0 ? "1%" : "Unread";
+  }
+
+  const rawUnitLabel = resumeUnit
+    ? formatUnitProgressLabel(resumeUnit)
+    : (() => {
+        const pct = effectiveWorkPercent(work);
+        const rounded = Math.round(pct);
+        return rounded > 0 ? `${rounded}%` : pct > 0 ? "1%" : "Unread";
+      })();
+  const cleanUnitLabel = rawUnitLabel === "No file" ? "Unread" : rawUnitLabel;
+  const rawShortLabel = work.resumeUnitLabel.trim();
+  const safeShortLabel =
+    rawShortLabel && !/^ch\./i.test(rawShortLabel) ? rawShortLabel : "";
+  return safeShortLabel
+    ? `${safeShortLabel} · ${cleanUnitLabel}`
+    : cleanUnitLabel;
+}
+
+function workProgressBucket(work: BookshelfWork): Exclude<ProgressFilter, "all"> {
+  if (work.isFinished) return "finished";
+  const summary = formatBookshelfSummary(work);
+  if (effectiveWorkPercent(work) <= 0 && summary.endsWith("Unread")) {
+    return "unread";
+  }
+  return "reading";
 }
 
 export interface BookshelfViewProps {
@@ -326,7 +402,7 @@ export function BookshelfView({
               type="text"
               value={relinkFolder}
               onChange={(e) => setRelinkFolder(e.target.value)}
-              placeholder="/path/to/series/folder (matches SHA-256 first, then filename)"
+              placeholder="/path/to/bookshelf/folder (matches SHA-256 first, then filename)"
               className="h-10 min-w-[220px] flex-1 rounded-full bg-[var(--m3-surface-high)] px-4 font-mono text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:outline-none focus:ring-2 focus:ring-[var(--m3-primary)]"
             />
             <button
@@ -380,7 +456,7 @@ export function BookshelfView({
                 <span>Read {selectedSeries.resumeUnitLabel}</span>
               </button>
               <span className="text-xs text-[var(--m3-on-surface-variant)]">
-                Bookmark: {selectedSeries.bookmarkSummary}
+                Progress: {formatBookshelfSummary(selectedSeries)}
               </span>
             </div>
             {selectedSeries.webnovelUrl && (
@@ -415,7 +491,8 @@ export function BookshelfView({
             {selectedSeries.units.map((unit) => {
               const barPct = unit.isFinished
                 ? 100
-                : Math.max(0, Math.min(100, Math.round(unit.percentComplete)));
+                : Math.max(0, Math.min(100, Math.round(effectiveUnitPercent(unit))));
+              const progressText = formatUnitProgressLabel(unit);
               return (
                 <div
                   key={unit.uid}
@@ -446,7 +523,7 @@ export function BookshelfView({
                           style={{ width: `${barPct}%` }}
                         />
                       </div>
-                      <span className="m3-display-num">{unit.progressLabel}</span>
+                      <span className="m3-display-num">{progressText}</span>
                     </div>
                   </div>
 
@@ -759,21 +836,27 @@ export function BookshelfView({
             {filteredBooks.map((book) => {
               const isSingle = book.units.length <= 1;
               const singleUnit = isSingle ? book.units[0] ?? null : null;
+              const effectivePct = isSingle && singleUnit
+                ? effectiveUnitPercent(singleUnit)
+                : effectiveWorkPercent(book);
               const barPct = book.isFinished
                 ? 100
-                : Math.max(0, Math.min(100, Math.round(book.overallPercentComplete)));
+                : Math.max(0, Math.min(100, Math.round(effectivePct)));
               const topBadge = book.isFinished
                 ? "Finished"
                 : isSingle
                   ? ""
-                  : `${book.units.length} vols`;
+                  : isMangaWork(book)
+                    ? `${book.units.length} vols`
+                    : `${book.units.length} books`;
               const hoverLabel = isSingle
                 ? book.isFinished
                   ? "Read again"
-                  : book.overallPercentComplete > 0
-                    ? `Read · ${Math.round(book.overallPercentComplete)}%`
+                  : effectivePct > 0
+                    ? `Read · ${Math.max(1, Math.round(effectivePct))}%`
                     : "Read"
-                : `Read ${book.resumeUnitLabel}`;
+                : "Open Bookshelf";
+              const progressSummary = formatBookshelfSummary(book);
 
               return (
                 <div
@@ -888,7 +971,7 @@ export function BookshelfView({
                         {book.subcategory}
                       </span>
                       <span className="m3-display-num text-[var(--m3-on-surface-variant)]">
-                        {book.bookmarkSummary}
+                        {progressSummary}
                       </span>
                     </div>
                   </button>

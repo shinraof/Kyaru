@@ -23,8 +23,96 @@ export const KANJI_MIN_TILE_PX = 48;
 export const KANJI_MAX_TILE_PX = 64;
 export const KANJI_DEFAULT_COLS = 10;
 export const KANJI_DEFAULT_TILE_PX = 50;
+export const KANJI_JLPT_HEADER_HEIGHT_PX = 24;
+const KANJI_JLPT_HEADER_TOP_PADDING_PX = 10;
 
 const SCROLL_VIEWPORT_HEIGHT_PX = 340;
+const MAX_GLOBAL_RANK = 0xffff;
+
+const JLPT_LEVELS: ReadonlyArray<{ key: number | null; label: string }> = [
+  { key: 5, label: "N5" },
+  { key: 4, label: "N4" },
+  { key: 3, label: "N3" },
+  { key: 2, label: "N2" },
+  { key: 1, label: "N1" },
+  { key: null, label: "Non-JLPT" },
+];
+
+type KanjiVirtualRow =
+  | {
+      kind: "header";
+      key: string;
+      label: string;
+      knownCount: number;
+      totalCount: number;
+      isFirst: boolean;
+    }
+  | {
+      kind: "tiles";
+      key: string;
+      cells: KanjiGridCell[];
+    };
+
+function compareChar(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function sortKanjiCells(
+  cells: KanjiGridCell[],
+  sortPreset: KanjiSortPreset,
+): KanjiGridCell[] {
+  const copy = [...cells];
+  switch (sortPreset) {
+    case "global_frequency":
+      copy.sort(
+        (a, b) =>
+          (a.globalRank ?? MAX_GLOBAL_RANK) - (b.globalRank ?? MAX_GLOBAL_RANK) ||
+          b.frequency - a.frequency ||
+          compareChar(a.character, b.character),
+      );
+      break;
+    case "codepoint":
+      copy.sort((a, b) => compareChar(a.character, b.character));
+      break;
+    case "jlpt":
+      copy.sort((a, b) => {
+        const ra = a.jlptLevel != null ? 6 - a.jlptLevel : 99;
+        const rb = b.jlptLevel != null ? 6 - b.jlptLevel : 99;
+        return (
+          ra - rb ||
+          (a.globalRank ?? MAX_GLOBAL_RANK) - (b.globalRank ?? MAX_GLOBAL_RANK) ||
+          b.frequency - a.frequency ||
+          compareChar(a.character, b.character)
+        );
+      });
+      break;
+    case "joyo":
+      copy.sort(
+        (a, b) =>
+          (a.joyoGrade ?? 99) - (b.joyoGrade ?? 99) ||
+          b.frequency - a.frequency ||
+          compareChar(a.character, b.character),
+      );
+      break;
+    case "anki_maturity": {
+      const rank = (m: KanjiGridCell["ankiMaturity"]) =>
+        m === "mature" ? 0 : m === "learning" ? 1 : 2;
+      copy.sort(
+        (a, b) =>
+          rank(a.ankiMaturity) - rank(b.ankiMaturity) ||
+          b.frequency - a.frequency ||
+          compareChar(a.character, b.character),
+      );
+      break;
+    }
+    default:
+      copy.sort(
+        (a, b) => b.frequency - a.frequency || compareChar(a.character, b.character),
+      );
+      break;
+  }
+  return copy;
+}
 
 export interface KanjiGridLayout {
   columns: number;
@@ -105,27 +193,95 @@ export function KanjiGridPanel({
     return () => observer.disconnect();
   }, [hasCells]);
 
+  useLayoutEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [sortPreset]);
+
   const layout = useMemo(() => computeKanjiGridLayout(containerWidth), [containerWidth]);
 
-  const rows = useMemo(() => {
-    const chunked: KanjiGridCell[][] = [];
-    for (let i = 0; i < cells.length; i += layout.columns) {
-      chunked.push(cells.slice(i, i + layout.columns));
+  const sortedCells = useMemo(
+    () => sortKanjiCells(cells, sortPreset),
+    [cells, sortPreset],
+  );
+
+  const virtualRows = useMemo<KanjiVirtualRow[]>(() => {
+    if (sortedCells.length === 0) return [];
+    if (sortPreset === "jlpt") {
+      const buckets = new Map<number | null, KanjiGridCell[]>();
+      for (const cell of sortedCells) {
+        const lvl = cell.jlptLevel ?? null;
+        const list = buckets.get(lvl);
+        if (list) list.push(cell);
+        else buckets.set(lvl, [cell]);
+      }
+
+      const flattened: KanjiVirtualRow[] = [];
+      let firstGroup = true;
+      for (const lvl of JLPT_LEVELS) {
+        const items = buckets.get(lvl.key);
+        if (!items || items.length === 0) continue;
+        let knownCount = 0;
+        for (const c of items) {
+          if (c.ankiMaturity === "mature") knownCount++;
+        }
+        flattened.push({
+          kind: "header",
+          key: `hdr-${lvl.label}`,
+          label: lvl.label,
+          knownCount,
+          totalCount: items.length,
+          isFirst: firstGroup,
+        });
+        firstGroup = false;
+        for (let i = 0; i < items.length; i += layout.columns) {
+          flattened.push({
+            kind: "tiles",
+            key: `grp-${lvl.label}-${i}`,
+            cells: items.slice(i, i + layout.columns),
+          });
+        }
+      }
+      return flattened;
+    }
+
+    const chunked: KanjiVirtualRow[] = [];
+    for (let i = 0; i < sortedCells.length; i += layout.columns) {
+      chunked.push({
+        kind: "tiles",
+        key: `row-${i}`,
+        cells: sortedCells.slice(i, i + layout.columns),
+      });
     }
     return chunked;
-  }, [cells, layout.columns]);
+  }, [sortedCells, sortPreset, layout.columns]);
 
   const getItemKey = useCallback(
-    (index: number) => `${layout.columns}-${layout.tileSize}-${index}`,
-    [layout.columns, layout.tileSize],
+    (index: number) =>
+      `${sortPreset}-${layout.columns}-${layout.tileSize}-${virtualRows[index]?.key ?? index}`,
+    [sortPreset, layout.columns, layout.tileSize, virtualRows],
+  );
+
+  const estimateRowSize = useCallback(
+    (index: number) => {
+      const row = virtualRows[index];
+      if (row?.kind === "header") {
+        return row.isFirst
+          ? KANJI_JLPT_HEADER_HEIGHT_PX
+          : KANJI_JLPT_HEADER_HEIGHT_PX + KANJI_JLPT_HEADER_TOP_PADDING_PX;
+      }
+      return layout.tileSize;
+    },
+    [virtualRows, layout.tileSize],
   );
 
   const rowVirtualizer = useVirtualizer({
-    enabled: sortPreset !== "jlpt" && hasCells,
-    count: rows.length,
+    enabled: hasCells,
+    count: virtualRows.length,
     getScrollElement: () => scrollRef.current,
     getItemKey,
-    estimateSize: () => layout.tileSize,
+    estimateSize: estimateRowSize,
     gap: layout.gap,
     initialRect: { width: 0, height: SCROLL_VIEWPORT_HEIGHT_PX },
     overscan: 4,
@@ -154,25 +310,6 @@ export function KanjiGridPanel({
         }
       });
   }, [services, selectedChar, workUid]);
-
-  const jlptGroups = useMemo(() => {
-    if (sortPreset !== "jlpt") return [];
-    const levels: Array<{ key: number | null; label: string }> = [
-      { key: 5, label: "N5" },
-      { key: 4, label: "N4" },
-      { key: 3, label: "N3" },
-      { key: 2, label: "N2" },
-      { key: 1, label: "N1" },
-      { key: null, label: "Non-JLPT" },
-    ];
-    return levels
-      .map((lvl) => {
-        const items = cells.filter((c) => (c.jlptLevel ?? null) === lvl.key);
-        const knownCount = items.filter((c) => c.ankiMaturity === "mature").length;
-        return { ...lvl, items, knownCount };
-      })
-      .filter((g) => g.items.length > 0);
-  }, [cells, sortPreset]);
 
   const handleInspect = (ch: string) => {
     setSelectedChar(ch);
@@ -257,46 +394,22 @@ export function KanjiGridPanel({
             className="h-[340px] overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 lg:col-span-2"
           >
             <div ref={contentRef} className="w-full">
-              {sortPreset === "jlpt" ? (
-                <div className="space-y-4">
-                  {jlptGroups.map((group) => (
-                    <div key={group.label} className="space-y-2">
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-semibold text-[var(--text-primary)]">
-                          {group.label}
-                        </span>
-                        <span className="tabular-nums text-[var(--text-muted)]">
-                          {group.knownCount} / {group.items.length} known
-                        </span>
-                      </div>
-                      <div
-                        className="grid"
-                        style={{
-                          gridTemplateColumns: `repeat(${layout.columns}, minmax(0, 1fr))`,
-                          gap: `${layout.gap}px`,
-                        }}
-                      >
-                        {group.items.map((cell) => renderTile(cell, layout.tileSize))}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div
-                  data-testid="kanji-virtual-grid"
-                  style={{
-                    height: `${rowVirtualizer.getTotalSize()}px`,
-                    width: "100%",
-                    position: "relative",
-                  }}
-                >
-                  {rowVirtualizer.getVirtualItems().map((vRow) => {
-                    const rowCells = rows[vRow.index];
-                    if (!rowCells) return null;
+              <div
+                data-testid="kanji-virtual-grid"
+                style={{
+                  height: `${rowVirtualizer.getTotalSize()}px`,
+                  width: "100%",
+                  position: "relative",
+                }}
+              >
+                {rowVirtualizer.getVirtualItems().map((vRow) => {
+                  const row = virtualRows[vRow.index];
+                  if (!row) return null;
+                  if (row.kind === "header") {
                     return (
                       <div
-                        key={vRow.index}
-                        data-testid="kanji-virtual-row"
+                        key={vRow.key}
+                        data-testid="kanji-virtual-header"
                         data-row-index={vRow.index}
                         style={{
                           position: "absolute",
@@ -305,18 +418,41 @@ export function KanjiGridPanel({
                           width: "100%",
                           height: `${vRow.size}px`,
                           transform: `translateY(${vRow.start}px)`,
-                          gridTemplateColumns: `repeat(${layout.columns}, minmax(0, 1fr))`,
-                          gridTemplateRows: "minmax(0, 1fr)",
-                          columnGap: `${layout.gap}px`,
                         }}
-                        className="grid"
+                        className="flex items-end justify-between gap-2 pb-0.5 text-xs"
                       >
-                        {rowCells.map((cell) => renderTile(cell, vRow.size))}
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          {row.label}
+                        </span>
+                        <span className="tabular-nums text-[var(--text-muted)]">
+                          {row.knownCount} / {row.totalCount} known
+                        </span>
                       </div>
                     );
-                  })}
-                </div>
-              )}
+                  }
+                  return (
+                    <div
+                      key={vRow.key}
+                      data-testid="kanji-virtual-row"
+                      data-row-index={vRow.index}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        height: `${vRow.size}px`,
+                        transform: `translateY(${vRow.start}px)`,
+                        gridTemplateColumns: `repeat(${layout.columns}, minmax(0, 1fr))`,
+                        gridTemplateRows: "minmax(0, 1fr)",
+                        columnGap: `${layout.gap}px`,
+                      }}
+                      className="grid"
+                    >
+                      {row.cells.map((cell) => renderTile(cell, vRow.size))}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
 

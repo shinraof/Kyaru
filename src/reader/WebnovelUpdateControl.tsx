@@ -145,7 +145,13 @@ export function WebnovelUpdateControl({
           href={url}
           target="_blank"
           rel="noopener noreferrer"
-          className="font-medium text-[var(--m3-on-surface)] hover:text-[var(--m3-primary)] hover:underline"
+          onClick={(e) => {
+            e.preventDefault();
+            void services.openExternalUrl(url).catch((err) => {
+              setError(err instanceof Error ? err.message : String(err));
+            });
+          }}
+          className="font-medium text-[var(--m3-on-surface)] hover:text-[var(--m3-primary)] hover:underline cursor-pointer"
         >
           {formatWebnovelProviderName(provider)}
         </a>

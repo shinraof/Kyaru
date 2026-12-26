@@ -23,9 +23,15 @@ describe("Jimaku integration", () => {
 
   it("saves, masks, tests, and removes the user-provided Jimaku API key in Settings", async () => {
     const services = createMockServices();
+    const openExternalUrl = vi
+      .spyOn(services, "openExternalUrl")
+      .mockResolvedValue(undefined);
     render(<JimakuSettingsPanel services={services} />);
 
     await screen.findByText(/No Jimaku API key saved yet/i);
+
+    fireEvent.click(screen.getByRole("link", { name: /Get API Key/i }));
+    expect(openExternalUrl).toHaveBeenCalledWith("https://jimaku.cc/account");
 
     const input = screen.getByLabelText(/Jimaku API Key/i) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "jmk_user_secret_9876" } });
@@ -46,6 +52,9 @@ describe("Jimaku integration", () => {
 
   it("prompts for user Jimaku API key inline, searches entries, and attaches subtitles", async () => {
     const services = createMockServices();
+    const openExternalUrl = vi
+      .spyOn(services, "openExternalUrl")
+      .mockResolvedValue(undefined);
     const onAttached = vi.fn();
     const onClose = vi.fn();
 
@@ -61,6 +70,8 @@ describe("Jimaku integration", () => {
     );
 
     await screen.findByText(/Connect Your Jimaku API Key/i);
+    fireEvent.click(screen.getByRole("link", { name: /jimaku\.cc\/account/i }));
+    expect(openExternalUrl).toHaveBeenCalledWith("https://jimaku.cc/account");
     const keyInput = screen.getByLabelText("Jimaku API Key");
     fireEvent.change(keyInput, { target: { value: "jmk_inline_key_1234" } });
     fireEvent.click(screen.getByRole("button", { name: /Save & Continue/i }));

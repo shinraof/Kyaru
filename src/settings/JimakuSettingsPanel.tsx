@@ -152,7 +152,13 @@ export function JimakuSettingsPanel({
             href="https://jimaku.cc/account"
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1.5 text-[11px] font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)]"
+            onClick={(e) => {
+              e.preventDefault();
+              void services.openExternalUrl("https://jimaku.cc/account").catch((err) => {
+                setError(err instanceof Error ? err.message : String(err));
+              });
+            }}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1.5 text-[11px] font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
           >
             <ExternalLink className="h-3.5 w-3.5" />
             Get API Key

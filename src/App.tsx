@@ -119,6 +119,31 @@ function AppShell({ services }: { services: AppServices }) {
     };
   }, [services]);
 
+  useEffect(() => {
+    const handleDocumentClick = (e: MouseEvent) => {
+      if (
+        e.defaultPrevented ||
+        e.button !== 0 ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.shiftKey ||
+        e.altKey
+      ) {
+        return;
+      }
+      const target = e.target as Element | null;
+      const anchor = target?.closest?.("a[href]") as HTMLAnchorElement | null;
+      if (!anchor) return;
+      const rawHref = anchor.getAttribute("href")?.trim() ?? "";
+      if (!/^https?:\/\//i.test(rawHref)) return;
+      if (anchor.target !== "_blank") return;
+      e.preventDefault();
+      void services.openExternalUrl(anchor.href).catch(() => {});
+    };
+    document.addEventListener("click", handleDocumentClick);
+    return () => document.removeEventListener("click", handleDocumentClick);
+  }, [services]);
+
   const hasActiveSession = Boolean(liveStats?.activeSessionUid && liveStats?.activeWorkUid);
 
   const handleJumpToActiveWork = () => {

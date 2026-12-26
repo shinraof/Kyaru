@@ -1539,10 +1539,7 @@ async fn get_linguistics_snapshot_handler(
     State(state): State<AppState>,
     Json(req): Json<crate::nlp::LinguisticsQueryRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let snap = state
-        .db
-        .read(move |conn| crate::nlp::get_linguistics_snapshot(conn, &req))
-        .await?;
+    let snap = state.db.get_linguistics_snapshot_cached(req).await?;
     Ok(Json(snap))
 }
 
@@ -2034,10 +2031,7 @@ async fn get_comprehension_summary_handler(
     State(state): State<AppState>,
     Json(req): Json<crate::nlp::ComprehensionQueryRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let res = state
-        .db
-        .read(move |conn| crate::nlp::get_comprehension_summary(conn, &req))
-        .await?;
+    let res = state.db.get_comprehension_summary_cached(req).await?;
     Ok(Json(res))
 }
 
@@ -7899,5 +7893,128 @@ mod tests {
         .unwrap();
         assert_eq!(shelf.len(), 2);
         assert!(shelf.iter().all(|w| w.episode_count == 1 && w.subtitled_count == 1));
+    }
+
+    #[tokio::test]
+    async fn linguistics_and_sentences_http_endpoints_support_section_flags_summary_skip_and_caching()
+    {
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+
+        db.write_internal(DbPriority::Low, |conn| {
+            conn.execute(
+                "INSERT INTO works (uid, title, variant, category, subcategory, status, tracking_status, language, description, created_at, updated_at, updated_by_device_id)
+                 VALUES ('w-http', 'HTTP Novel', '', 'Reading', 'Novel', 'Active', 'Ongoing', 'Japanese', '', 1, 1, 'dev')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (uid, work_id, work_uid, source, category, anchor_date, date_precision, is_event_backed, characters_read, active_reading_seconds, updated_at, updated_by_device_id)
+                 VALUES ('s-http', 1, 'w-http', 'live', 'Reading', '2026-12-12', 'day', 1, 100, 60.0, 1, 'dev')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO reading_events (uid, session_uid, work_id, timestamp_ms, logical_date, raw_text, cleaned_char_count, tokenized, source)
+                 VALUES ('ev-http-1', 's-http', 1, 1000, '2026-12-12', '猫が走る。', 5, 0, 'live')",
+                [],
+            )?;
+            crate::nlp::tokenize_reading_event_conn(conn, "ev-http-1")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let app = build_router_with_options(
+            db.clone(),
+            WebApiOptions {
+                allow_lan: false,
+                scope: ApiScope::Full,
+            },
+        );
+
+        let hits_before = db.analytics_cache_hits();
+        let req_body = serde_json::json!({
+            "includeKanji": false,
+            "includeNovelty": false,
+            "includeMining": false,
+            "includeAnki": false,
+            "includeLookupDensity": false
+        })
+        .to_string();
+
+        // First call populates cache; second identical call hits cache
+        for i in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/linguistics/snapshot")
+                        .header("content-type", "application/json")
+                        .body(Body::from(req_body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_slice(
+                &resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert!(body["totalUniqueWords"].as_i64().unwrap() > 0);
+            assert_eq!(body["kanjiGrid"].as_array().unwrap().len(), 0);
+            assert_eq!(body["noveltyCurve"].as_array().unwrap().len(), 0);
+            assert_eq!(body["miningCandidates"].as_array().unwrap().len(), 0);
+            assert_eq!(body["lookupDensity"].as_array().unwrap().len(), 0);
+            if i == 1 {
+                assert_eq!(db.analytics_cache_hits(), hits_before + 1);
+            }
+        }
+
+        // Sentences search with includeSummary: false returns items with zeroed summary fields
+        let search_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sentences/search")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "includeSummary": false, "limit": 10 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_resp.status(), StatusCode::OK);
+        let search_json: serde_json::Value = serde_json::from_slice(
+            &search_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(search_json["totalCount"].as_i64().unwrap(), 0);
+        assert_eq!(search_json["items"].as_array().unwrap().len(), 1);
+
+        // Comprehension summary caches on same epoch and invalidates on write
+        let comp_hits_before = db.analytics_cache_hits();
+        for _ in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sentences/comprehension")
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_slice(
+                &resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(body["tokenizedSentences"].as_i64().unwrap(), 1);
+        }
+        assert_eq!(db.analytics_cache_hits(), comp_hits_before + 1);
     }
 }

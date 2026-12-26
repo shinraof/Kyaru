@@ -397,8 +397,14 @@ export function DiffMergeModal({
                   <a
                     href={proposed.sourceUrl}
                     target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline"
+                    rel="noopener noreferrer"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      void services.openExternalUrl(proposed.sourceUrl).catch((err) => {
+                        setError(err instanceof Error ? err.message : String(err));
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:underline cursor-pointer"
                   >
                     {proposed.sourceUrl}
                     <ExternalLink className="h-3 w-3" />

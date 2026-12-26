@@ -418,6 +418,11 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.importLocalVideo(req);
       }),
+    openExternalUrl: (url) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.openExternalUrl(url);
+      }),
     pickLocalFolder: (title) =>
       resolveBackend().then((s) => {
         rememberAutoBackend(s);

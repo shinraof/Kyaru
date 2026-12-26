@@ -609,6 +609,31 @@ pub fn inspect_user_version_readonly(path: &Path) -> Result<Option<u32>, DbError
     Ok(Some(version))
 }
 
+pub const PERFORMANCE_INDEXES_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_word_occ_event_word
+    ON word_occurrences(reading_event_uid, word_id);
+CREATE INDEX IF NOT EXISTS idx_kanji_occ_kanji_cnt
+    ON kanji_occurrences(kanji_id, occurrence_count);
+CREATE INDEX IF NOT EXISTS idx_kanji_occ_event_kanji_cnt
+    ON kanji_occurrences(reading_event_uid, kanji_id, occurrence_count);
+CREATE INDEX IF NOT EXISTS idx_anki_reviews_note_ease
+    ON anki_reviews(note_id, ease);
+CREATE INDEX IF NOT EXISTS idx_mining_events_word_time
+    ON mining_events(word_id, timestamp_ms)
+    WHERE word_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_lookup_events_work_word_time
+    ON lookup_events(work_id, word_id, timestamp_ms);
+CREATE INDEX IF NOT EXISTS idx_reading_events_work_time
+    ON reading_events(work_id, timestamp_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_reading_events_tok_time
+    ON reading_events(tokenized, timestamp_ms, id);
+"#;
+
+pub fn ensure_performance_indexes(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(PERFORMANCE_INDEXES_SQL)?;
+    Ok(())
+}
+
 pub fn initialize_or_migrate(conn: &mut Connection) -> Result<(), DbError> {
     let version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
 
@@ -631,6 +656,8 @@ pub fn initialize_or_migrate(conn: &mut Connection) -> Result<(), DbError> {
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
     }
+
+    ensure_performance_indexes(conn)?;
 
     Ok(())
 }
@@ -798,5 +825,59 @@ mod tests {
             )
             .unwrap();
         assert_eq!(matched_new, 1);
+    }
+
+    #[test]
+    fn performance_indexes_created_for_fresh_and_existing_v2_databases() {
+        let expected_indexes = [
+            "idx_word_occ_event_word",
+            "idx_kanji_occ_kanji_cnt",
+            "idx_kanji_occ_event_kanji_cnt",
+            "idx_anki_reviews_note_ease",
+            "idx_mining_events_word_time",
+            "idx_lookup_events_work_word_time",
+            "idx_reading_events_work_time",
+            "idx_reading_events_tok_time",
+        ];
+
+        // 1. Fresh DB
+        let fresh = open_test_conn();
+        for name in expected_indexes {
+            let count: i64 = fresh
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "expected fresh DB to have index {name}");
+        }
+
+        // 2. Existing v2 DB opened without performance indexes
+        let mut existing = Connection::open_in_memory().expect("open memory db");
+        existing.pragma_update(None, "foreign_keys", "ON").unwrap();
+        {
+            let tx = existing.transaction().unwrap();
+            tx.execute_batch(SCHEMA_V1_SQL).unwrap();
+            tx.execute_batch(SCHEMA_V2_MIGRATION_SQL).unwrap();
+            tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        initialize_or_migrate(&mut existing).expect("ensure indexes on existing v2 db");
+        let ver: u32 = existing
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+        for name in expected_indexes {
+            let count: i64 = existing
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "expected existing v2 DB to have index {name}");
+        }
     }
 }

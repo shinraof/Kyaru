@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Cpu, Loader2, RefreshCw } from "lucide-react";
 import type {
   AppServices,
@@ -41,6 +41,159 @@ export type LinguisticsTab =
   | "novelty"
   | "anki";
 
+interface LinguisticsSectionScope {
+  needsSnapshot: boolean;
+  needsComprehension: boolean;
+  includeKanji: boolean;
+  includeNovelty: boolean;
+  includeMining: boolean;
+  includeAnki: boolean;
+  includeLookupDensity: boolean;
+}
+
+interface LinguisticsServiceCache {
+  works: WorkSummary[] | null;
+  worksInFlight: Promise<WorkSummary[]> | null;
+  snapshots: Map<string, LinguisticsSnapshot>;
+  comprehension: Map<string, ComprehensionSummary>;
+  untokenizedCount: number | null;
+  generation: number;
+  lastRefreshNonce: number;
+}
+
+const linguisticsCacheByServices = new WeakMap<
+  AppServices,
+  LinguisticsServiceCache
+>();
+
+function getLinguisticsCache(
+  services: AppServices,
+  refreshNonce: number,
+): LinguisticsServiceCache {
+  let cache = linguisticsCacheByServices.get(services);
+  if (!cache) {
+    cache = {
+      works: null,
+      worksInFlight: null,
+      snapshots: new Map(),
+      comprehension: new Map(),
+      untokenizedCount: null,
+      generation: 0,
+      lastRefreshNonce: refreshNonce,
+    };
+    linguisticsCacheByServices.set(services, cache);
+  } else if (cache.lastRefreshNonce !== refreshNonce) {
+    cache.works = null;
+    cache.worksInFlight = null;
+    cache.snapshots.clear();
+    cache.comprehension.clear();
+    cache.generation += 1;
+    cache.lastRefreshNonce = refreshNonce;
+  }
+  return cache;
+}
+
+function getSectionScope(tab: LinguisticsTab): LinguisticsSectionScope {
+  switch (tab) {
+    case "sentences":
+      return {
+        needsSnapshot: false,
+        needsComprehension: false,
+        includeKanji: false,
+        includeNovelty: false,
+        includeMining: false,
+        includeAnki: false,
+        includeLookupDensity: false,
+      };
+    case "vocab":
+      return {
+        needsSnapshot: true,
+        needsComprehension: true,
+        includeKanji: true,
+        includeNovelty: true,
+        includeMining: true,
+        includeAnki: false,
+        includeLookupDensity: true,
+      };
+    case "anki":
+      return {
+        needsSnapshot: true,
+        needsComprehension: false,
+        includeKanji: false,
+        includeNovelty: false,
+        includeMining: false,
+        includeAnki: true,
+        includeLookupDensity: false,
+      };
+    case "leeches":
+      return {
+        needsSnapshot: true,
+        needsComprehension: false,
+        includeKanji: false,
+        includeNovelty: false,
+        includeMining: true,
+        includeAnki: false,
+        includeLookupDensity: false,
+      };
+    case "kanji":
+      return {
+        needsSnapshot: true,
+        needsComprehension: false,
+        includeKanji: true,
+        includeNovelty: false,
+        includeMining: false,
+        includeAnki: false,
+        includeLookupDensity: false,
+      };
+    case "novelty":
+      return {
+        needsSnapshot: true,
+        needsComprehension: false,
+        includeKanji: false,
+        includeNovelty: true,
+        includeMining: false,
+        includeAnki: false,
+        includeLookupDensity: true,
+      };
+    default:
+      return {
+        needsSnapshot: true,
+        needsComprehension: true,
+        includeKanji: true,
+        includeNovelty: true,
+        includeMining: true,
+        includeAnki: true,
+        includeLookupDensity: true,
+      };
+  }
+}
+
+function buildSnapshotCacheKey(
+  tab: LinguisticsTab,
+  workUid: string,
+  minLookups: number,
+  bucketChars: number,
+): string {
+  switch (tab) {
+    case "anki":
+    case "kanji":
+      return `${tab}|${workUid}`;
+    case "leeches":
+      return `${tab}|${workUid}|${minLookups}`;
+    case "novelty":
+      return `${tab}|${workUid}|${bucketChars}`;
+    default:
+      return `${tab}|${workUid}|${minLookups}|${bucketChars}`;
+  }
+}
+
+function buildComprehensionCacheKey(
+  workUid: string,
+  familiarityMinOccurrences: number | null,
+): string {
+  return `${workUid}|${familiarityMinOccurrences ?? "anki"}`;
+}
+
 export function LinguisticsView({
   services,
   refreshNonce = 0,
@@ -48,10 +201,8 @@ export function LinguisticsView({
   onSubTabChange,
   embeddedInStats = false,
 }: LinguisticsViewProps) {
-  const [snapshot, setSnapshot] = useState<LinguisticsSnapshot | null>(null);
-  const [comprehension, setComprehension] = useState<ComprehensionSummary | null>(null);
-  const [comprehensionLoading, setComprehensionLoading] = useState(true);
-  const [works, setWorks] = useState<WorkSummary[]>([]);
+  const cache = getLinguisticsCache(services, refreshNonce);
+
   const [subTab, setSubTab] = useState<LinguisticsTab>("all");
   const effectiveSubTab = activeSubTab ?? subTab;
   const setEffectiveSubTab = useCallback(
@@ -66,53 +217,232 @@ export function LinguisticsView({
   const [kanjiSort, setKanjiSort] = useState<KanjiSortPreset>("global_frequency");
   const [bucketChars, setBucketChars] = useState<10000 | 25000 | 50000 | 100000>(10000);
   const [familiarityMinOccurrences, setFamiliarityMinOccurrences] = useState<number | null>(null);
-  const [loading, setLoading] = useState(true);
+
+  const scope = useMemo(() => getSectionScope(effectiveSubTab), [effectiveSubTab]);
+  const snapshotKey = buildSnapshotCacheKey(
+    effectiveSubTab,
+    workUid,
+    minLookups,
+    bucketChars,
+  );
+  const compKey = buildComprehensionCacheKey(workUid, familiarityMinOccurrences);
+
+  const [loadedSnapshot, setLoadedSnapshot] = useState<{
+    key: string;
+    section: LinguisticsTab;
+    data: LinguisticsSnapshot;
+  } | null>(() => {
+    if (!scope.needsSnapshot) return null;
+    const hit = cache.snapshots.get(snapshotKey);
+    return hit ? { key: snapshotKey, section: effectiveSubTab, data: hit } : null;
+  });
+  const [loadedComprehension, setLoadedComprehension] = useState<{
+    key: string;
+    data: ComprehensionSummary;
+  } | null>(() => {
+    if (!scope.needsComprehension) return null;
+    const hit = cache.comprehension.get(compKey);
+    return hit ? { key: compKey, data: hit } : null;
+  });
+  const [works, setWorks] = useState<WorkSummary[]>(() => cache.works ?? []);
+  const [untokenizedCount, setUntokenizedCount] = useState<number | null>(
+    () => cache.untokenizedCount,
+  );
+  const [comprehensionLoading, setComprehensionLoading] = useState(
+    () => scope.needsComprehension && !cache.comprehension.has(compKey),
+  );
   const [backfilling, setBackfilling] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [reloadVersion, setReloadVersion] = useState(0);
   const [corpusRefreshTick, setCorpusRefreshTick] = useState(0);
   const [deepLink, setDeepLink] = useState<SentenceExplorerDeepLink | null>(null);
   const [drawerFilter, setDrawerFilter] = useState<SentenceDrawerFilter | null>(null);
   const [showGsmImport, setShowGsmImport] = useState(false);
   const [showCleanup, setShowCleanup] = useState(false);
 
-  const loadAll = useCallback(async () => {
-    setError(null);
-    setComprehensionLoading(true);
-    try {
-      const [snap, lib, comp] = await Promise.all([
-        services.getLinguisticsSnapshot({
-          workUid: workUid || null,
-          minLookups,
-          kanjiSort,
-          noveltyBucketChars: bucketChars,
-        }),
-        services.getLibrarySnapshot({ includeArchived: true }),
-        services.getComprehensionSummary({
-          workUid: workUid || null,
-          familiarityMinOccurrences,
-        }),
-      ]);
-      setSnapshot(snap);
-      setWorks(lib.works);
-      setComprehension(comp);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-      setComprehensionLoading(false);
-    }
-  }, [services, workUid, minLookups, kanjiSort, bucketChars, familiarityMinOccurrences]);
+  const snapshotSeqRef = useRef(0);
+  const compSeqRef = useRef(0);
 
+  const invalidateCache = useCallback(
+    (clearWorks = false) => {
+      const currentCache = getLinguisticsCache(services, refreshNonce);
+      currentCache.snapshots.clear();
+      currentCache.comprehension.clear();
+      if (clearWorks) {
+        currentCache.works = null;
+        currentCache.worksInFlight = null;
+      }
+      currentCache.generation += 1;
+      setReloadVersion((v) => v + 1);
+    },
+    [services, refreshNonce],
+  );
+
+  // Effect 1: Lightweight cached works list (never blocks Sentences mounting)
   useEffect(() => {
-    void loadAll();
-  }, [loadAll, refreshNonce]);
+    const currentCache = getLinguisticsCache(services, refreshNonce);
+    if (currentCache.works !== null) {
+      setWorks(currentCache.works);
+      return;
+    }
 
-  const handleCorpusChanged = useCallback(() => {
-    setCorpusRefreshTick((t) => t + 1);
-    void loadAll();
-  }, [loadAll]);
+    let cancelled = false;
+    const gen = currentCache.generation;
+    const promise =
+      currentCache.worksInFlight ??
+      services
+        .getLibrarySnapshot({ includeArchived: true })
+        .then((lib) => {
+          if (currentCache.generation === gen) {
+            currentCache.works = lib.works;
+          }
+          return lib.works;
+        })
+        .finally(() => {
+          if (currentCache.worksInFlight === promise) {
+            currentCache.worksInFlight = null;
+          }
+        });
+    currentCache.worksInFlight = promise;
+
+    void promise
+      .then((nextWorks) => {
+        if (!cancelled && currentCache.generation === gen) {
+          setWorks(nextWorks);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [services, refreshNonce, reloadVersion]);
+
+  // Effect 2: Section-scoped getLinguisticsSnapshot (skipped on Sentences, independent of kanjiSort & familiarityMinOccurrences)
+  useEffect(() => {
+    if (!scope.needsSnapshot) {
+      return;
+    }
+
+    const currentCache = getLinguisticsCache(services, refreshNonce);
+    const cached = currentCache.snapshots.get(snapshotKey);
+    if (cached) {
+      setLoadedSnapshot({
+        key: snapshotKey,
+        section: effectiveSubTab,
+        data: cached,
+      });
+      setUntokenizedCount(cached.untokenizedEventsCount);
+      return;
+    }
+
+    const seq = ++snapshotSeqRef.current;
+    const gen = currentCache.generation;
+    setError(null);
+
+    void services
+      .getLinguisticsSnapshot({
+        workUid: workUid || null,
+        minLookups,
+        noveltyBucketChars: bucketChars,
+        includeKanji: scope.includeKanji,
+        includeNovelty: scope.includeNovelty,
+        includeMining: scope.includeMining,
+        includeAnki: scope.includeAnki,
+        includeLookupDensity: scope.includeLookupDensity,
+      })
+      .then((snap) => {
+        if (currentCache.generation === gen) {
+          currentCache.snapshots.set(snapshotKey, snap);
+          currentCache.untokenizedCount = snap.untokenizedEventsCount;
+        }
+        if (snapshotSeqRef.current !== seq) return;
+        setLoadedSnapshot({
+          key: snapshotKey,
+          section: effectiveSubTab,
+          data: snap,
+        });
+        setUntokenizedCount(snap.untokenizedEventsCount);
+      })
+      .catch((err) => {
+        if (snapshotSeqRef.current !== seq) return;
+        setError(err instanceof Error ? err.message : String(err));
+      });
+  }, [
+    services,
+    refreshNonce,
+    reloadVersion,
+    effectiveSubTab,
+    scope,
+    snapshotKey,
+    workUid,
+    minLookups,
+    bucketChars,
+  ]);
+
+  // Effect 3: Decoupled getComprehensionSummary (only Vocab / All, refetches independently on familiarityMinOccurrences)
+  useEffect(() => {
+    if (!scope.needsComprehension) {
+      setComprehensionLoading(false);
+      return;
+    }
+
+    const currentCache = getLinguisticsCache(services, refreshNonce);
+    const cached = currentCache.comprehension.get(compKey);
+    if (cached) {
+      setLoadedComprehension({ key: compKey, data: cached });
+      setComprehensionLoading(false);
+      return;
+    }
+
+    const seq = ++compSeqRef.current;
+    const gen = currentCache.generation;
+    setComprehensionLoading(true);
+
+    void services
+      .getComprehensionSummary({
+        workUid: workUid || null,
+        familiarityMinOccurrences,
+      })
+      .then((comp) => {
+        if (currentCache.generation === gen) {
+          currentCache.comprehension.set(compKey, comp);
+        }
+        if (compSeqRef.current !== seq) return;
+        setLoadedComprehension({ key: compKey, data: comp });
+      })
+      .catch((err) => {
+        if (compSeqRef.current !== seq) return;
+        setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (compSeqRef.current === seq) {
+          setComprehensionLoading(false);
+        }
+      });
+  }, [
+    services,
+    refreshNonce,
+    reloadVersion,
+    scope.needsComprehension,
+    compKey,
+    workUid,
+    familiarityMinOccurrences,
+  ]);
+
+  const handleCorpusChanged = useCallback(
+    (clearWorks = false) => {
+      invalidateCache(clearWorks);
+      setCorpusRefreshTick((t) => t + 1);
+    },
+    [invalidateCache],
+  );
 
   const handleBackfill = async () => {
     setBackfilling(true);
@@ -123,8 +453,10 @@ export function LinguisticsView({
       setNotice(
         `Tokenized ${res.processedEvents} reading events (${res.remainingUntokenized} remaining).`,
       );
-      setCorpusRefreshTick((t) => t + 1);
-      await loadAll();
+      const currentCache = getLinguisticsCache(services, refreshNonce);
+      currentCache.untokenizedCount = res.remainingUntokenized;
+      setUntokenizedCount(res.remainingUntokenized);
+      handleCorpusChanged(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -174,7 +506,33 @@ export function LinguisticsView({
   const selectedWorkCategory =
     works.find((w) => w.uid === workUid)?.category ?? null;
 
-  if (loading && !snapshot) {
+  // Resolve active snapshot/comprehension synchronously from cache so tab switches render with 0 spinner flash
+  const cachedSnapshot = scope.needsSnapshot
+    ? cache.snapshots.get(snapshotKey) ?? null
+    : null;
+  const activeSnapshot =
+    cachedSnapshot ??
+    (scope.needsSnapshot &&
+    loadedSnapshot &&
+    loadedSnapshot.section === effectiveSubTab
+      ? loadedSnapshot.data
+      : null);
+
+  const cachedComprehension = scope.needsComprehension
+    ? cache.comprehension.get(compKey) ?? null
+    : null;
+  const activeComprehension =
+    cachedComprehension ??
+    (scope.needsComprehension && loadedComprehension
+      ? loadedComprehension.data
+      : null);
+
+  const displayUntokenized =
+    activeSnapshot?.untokenizedEventsCount ??
+    untokenizedCount ??
+    cache.untokenizedCount;
+
+  if (scope.needsSnapshot && !activeSnapshot && !error) {
     return (
       <div className="flex h-full items-center justify-center py-16">
         <Loader2 className="h-6 w-6 animate-spin text-[var(--accent)]" />
@@ -251,15 +609,14 @@ export function LinguisticsView({
               ) : (
                 <Cpu className="h-3.5 w-3.5" />
               )}
-              Tokenize Pending ({snapshot?.untokenizedEventsCount ?? 0})
+              {displayUntokenized !== null
+                ? `Tokenize Pending (${displayUntokenized})`
+                : "Tokenize Pending"}
             </button>
 
             <button
               type="button"
-              onClick={() => {
-                setCorpusRefreshTick((t) => t + 1);
-                void loadAll();
-              }}
+              onClick={() => handleCorpusChanged(true)}
               className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)] px-3.5 py-1.5 text-xs text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-highest)] cursor-pointer"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -279,56 +636,55 @@ export function LinguisticsView({
           </div>
         )}
 
-        {snapshot && (
+        {/* Sentences mounts immediately without waiting on getLinguisticsSnapshot or getComprehensionSummary */}
+        {effectiveSubTab === "sentences" && (
+          <SentenceCorpusBrowser
+            services={services}
+            works={works}
+            selectedWorkUid={workUid}
+            onSelectWorkUid={setWorkUid}
+            familiarityMinOccurrences={familiarityMinOccurrences}
+            onFamiliarityChange={setFamiliarityMinOccurrences}
+            deepLink={deepLink}
+            refreshTick={corpusRefreshTick}
+            onOpenSentenceContext={(sentence) =>
+              setDrawerFilter({
+                title: sentence.workTitle,
+                subtitle: `${sentence.logicalDate}${sentence.unitLabel ? ` · ${sentence.unitLabel}` : ""}`,
+                sentenceUid: sentence.uid,
+                workUid: sentence.workUid,
+              })
+            }
+            onOpenGsmImport={() => setShowGsmImport(true)}
+            onOpenCleanup={() => setShowCleanup(true)}
+            onCorpusChanged={() => handleCorpusChanged(false)}
+          />
+        )}
+
+        {activeSnapshot && effectiveSubTab !== "sentences" && (
           <>
-            {effectiveSubTab !== "sentences" && (
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-                <KpiCard label="Unique Words" value={snapshot.totalUniqueWords.toLocaleString()} />
-                <KpiCard label="Unique Kanji" value={snapshot.totalUniqueKanji.toLocaleString()} />
-                <KpiCard label="Words in Anki" value={snapshot.wordsInAnki.toLocaleString()} />
-                <KpiCard label="Total Lookups" value={snapshot.totalLookups.toLocaleString()} />
-                <KpiCard
-                  label="Lookup → Mined"
-                  value={`${snapshot.lookupToMinedConversionPct.toFixed(1)}%`}
-                />
-                <KpiCard
-                  label="Post-Mining Lookup"
-                  value={`${snapshot.postMiningRelookupRatePct.toFixed(1)}%`}
-                />
-              </div>
-            )}
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+              <KpiCard label="Unique Words" value={activeSnapshot.totalUniqueWords.toLocaleString()} />
+              <KpiCard label="Unique Kanji" value={activeSnapshot.totalUniqueKanji.toLocaleString()} />
+              <KpiCard label="Words in Anki" value={activeSnapshot.wordsInAnki.toLocaleString()} />
+              <KpiCard label="Total Lookups" value={activeSnapshot.totalLookups.toLocaleString()} />
+              <KpiCard
+                label="Lookup → Mined"
+                value={`${activeSnapshot.lookupToMinedConversionPct.toFixed(1)}%`}
+              />
+              <KpiCard
+                label="Post-Mining Lookup"
+                value={`${activeSnapshot.postMiningRelookupRatePct.toFixed(1)}%`}
+              />
+            </div>
 
             {(effectiveSubTab === "all" || effectiveSubTab === "vocab") && (
               <ComprehensionPanel
-                summary={comprehension}
-                loading={comprehensionLoading}
+                summary={activeComprehension}
+                loading={comprehensionLoading && !activeComprehension}
                 familiarityMinOccurrences={familiarityMinOccurrences}
                 onFamiliarityChange={setFamiliarityMinOccurrences}
                 onDrilldownBucket={handleDrilldownBucket}
-              />
-            )}
-
-            {effectiveSubTab === "sentences" && (
-              <SentenceCorpusBrowser
-                services={services}
-                works={works}
-                selectedWorkUid={workUid}
-                onSelectWorkUid={setWorkUid}
-                familiarityMinOccurrences={familiarityMinOccurrences}
-                onFamiliarityChange={setFamiliarityMinOccurrences}
-                deepLink={deepLink}
-                refreshTick={corpusRefreshTick}
-                onOpenSentenceContext={(sentence) =>
-                  setDrawerFilter({
-                    title: sentence.workTitle,
-                    subtitle: `${sentence.logicalDate}${sentence.unitLabel ? ` · ${sentence.unitLabel}` : ""}`,
-                    sentenceUid: sentence.uid,
-                    workUid: sentence.workUid,
-                  })
-                }
-                onOpenGsmImport={() => setShowGsmImport(true)}
-                onOpenCleanup={() => setShowCleanup(true)}
-                onCorpusChanged={handleCorpusChanged}
               />
             )}
 
@@ -337,7 +693,7 @@ export function LinguisticsView({
               effectiveSubTab === "leeches") && (
               <MiningCandidatesPanel
                 services={services}
-                candidates={snapshot.miningCandidates}
+                candidates={activeSnapshot.miningCandidates}
                 minLookups={minLookups}
                 onMinLookupsChange={setMinLookups}
                 onInspectWord={handleInspectWord}
@@ -350,7 +706,7 @@ export function LinguisticsView({
               <KanjiGridPanel
                 services={services}
                 workUid={workUid || null}
-                cells={snapshot.kanjiGrid}
+                cells={activeSnapshot.kanjiGrid}
                 sortPreset={kanjiSort}
                 onSortChange={setKanjiSort}
                 onInspectKanjiSentences={handleInspectKanji}
@@ -362,8 +718,8 @@ export function LinguisticsView({
               effectiveSubTab === "vocab" ||
               effectiveSubTab === "novelty") && (
               <NoveltyDensityPanel
-                noveltyCurve={snapshot.noveltyCurve}
-                lookupDensity={snapshot.lookupDensity}
+                noveltyCurve={activeSnapshot.noveltyCurve}
+                lookupDensity={activeSnapshot.lookupDensity}
                 selectedWorkCategory={selectedWorkCategory}
                 bucketChars={bucketChars}
                 onBucketCharsChange={setBucketChars}
@@ -373,11 +729,11 @@ export function LinguisticsView({
             {(effectiveSubTab === "all" || effectiveSubTab === "anki") && (
               <AnkiAnalyticsPanel
                 services={services}
-                totalRetention={snapshot.ankiTotalRetention}
-                relookupLeeches={snapshot.relookupLeeches}
-                retentionByWork={snapshot.ankiRetentionByWork}
-                retentionByTag={snapshot.ankiRetentionByTag}
-                onSynced={handleCorpusChanged}
+                totalRetention={activeSnapshot.ankiTotalRetention}
+                relookupLeeches={activeSnapshot.relookupLeeches}
+                retentionByWork={activeSnapshot.ankiRetentionByWork}
+                retentionByTag={activeSnapshot.ankiRetentionByTag}
+                onSynced={() => handleCorpusChanged(false)}
                 onInspectWord={handleInspectWord}
               />
             )}
@@ -407,7 +763,7 @@ export function LinguisticsView({
           onClose={() => setShowGsmImport(false)}
           onImported={() => {
             setNotice("Imported GameSentenceMiner history into Kyaru's sentence corpus.");
-            handleCorpusChanged();
+            handleCorpusChanged(true);
           }}
         />
       )}
@@ -419,7 +775,7 @@ export function LinguisticsView({
           onClose={() => setShowCleanup(false)}
           onCleaned={() => {
             setNotice("Sentence cleanup completed and statistics were recalculated.");
-            handleCorpusChanged();
+            handleCorpusChanged(false);
           }}
         />
       )}

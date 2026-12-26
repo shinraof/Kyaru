@@ -152,4 +152,218 @@ describe("StatsView", () => {
     });
     expect(screen.queryByText(/Relookup/i)).toBeNull();
   });
+
+  it("unblocks Sentences immediately without calling getLinguisticsSnapshot or getComprehensionSummary", async () => {
+    const base = createMockServices();
+    let linguisticsCalls = 0;
+    let comprehensionCalls = 0;
+    let sentenceCalls = 0;
+    const services = {
+      ...base,
+      getLinguisticsSnapshot: async (req?: Parameters<typeof base.getLinguisticsSnapshot>[0]) => {
+        linguisticsCalls += 1;
+        return base.getLinguisticsSnapshot(req);
+      },
+      getComprehensionSummary: async (req?: Parameters<typeof base.getComprehensionSummary>[0]) => {
+        comprehensionCalls += 1;
+        return base.getComprehensionSummary(req);
+      },
+      searchSentences: async (req?: Parameters<typeof base.searchSentences>[0]) => {
+        sentenceCalls += 1;
+        return base.searchSentences(req);
+      },
+    };
+
+    render(<ControlledStatsView services={services} initialTab="sentences" />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Search Japanese immersion sentences")).toBeTruthy();
+      expect(sentenceCalls).toBe(1);
+    });
+    expect(linguisticsCalls).toBe(0);
+    expect(comprehensionCalls).toBe(0);
+  });
+
+  it("scopes getLinguisticsSnapshot by section, decouples kanjiSort & familiarity, and caches across tab switches", async () => {
+    const base = createMockServices();
+    const linguisticsReqs: Array<Parameters<typeof base.getLinguisticsSnapshot>[0]> = [];
+    const comprehensionReqs: Array<Parameters<typeof base.getComprehensionSummary>[0]> = [];
+    let libraryCalls = 0;
+
+    const services = {
+      ...base,
+      getLinguisticsSnapshot: async (req?: Parameters<typeof base.getLinguisticsSnapshot>[0]) => {
+        linguisticsReqs.push(req);
+        return base.getLinguisticsSnapshot(req);
+      },
+      getComprehensionSummary: async (req?: Parameters<typeof base.getComprehensionSummary>[0]) => {
+        comprehensionReqs.push(req);
+        return base.getComprehensionSummary(req);
+      },
+      getLibrarySnapshot: async (req?: Parameters<typeof base.getLibrarySnapshot>[0]) => {
+        libraryCalls += 1;
+        return base.getLibrarySnapshot(req);
+      },
+    };
+
+    render(<ControlledStatsView services={services} initialTab="vocab" />);
+    const nav = screen.getByRole("navigation", { name: "Stats sections" });
+
+    // 1. Vocab skips Anki queries
+    await waitFor(() => {
+      expect(screen.getByText(/Kanji Grid/i)).toBeTruthy();
+      expect(comprehensionReqs.length).toBe(1);
+    });
+    expect(linguisticsReqs.length).toBe(1);
+    expect(linguisticsReqs[0]?.includeAnki).toBe(false);
+    expect(linguisticsReqs[0]?.includeKanji).toBe(true);
+    expect(libraryCalls).toBe(1);
+
+    // 2. Switching Kanji sort presets triggers ZERO backend calls
+    fireEvent.click(screen.getByText("JLPT Level"));
+    fireEvent.click(screen.getByText("Corpus Seen"));
+    expect(linguisticsReqs.length).toBe(1);
+    expect(comprehensionReqs.length).toBe(1);
+    expect(libraryCalls).toBe(1);
+
+    // 3. Changing familiarityMinOccurrences refetches ONLY getComprehensionSummary
+    const familiaritySelect = screen.getByLabelText(
+      /Known words/i,
+    ) as HTMLSelectElement;
+    fireEvent.change(familiaritySelect, { target: { value: "5" } });
+    await waitFor(() => {
+      expect(comprehensionReqs.length).toBe(2);
+    });
+    expect(comprehensionReqs[1]?.familiarityMinOccurrences).toBe(5);
+    expect(linguisticsReqs.length).toBe(1);
+    expect(libraryCalls).toBe(1);
+
+    // 4. Switching to Anki Stats passes includeAnki: true & skips non-Anki sections + comprehension
+    fireEvent.click(within(nav).getByText("Anki Stats"));
+    await waitFor(() => {
+      expect(screen.getByText("Total Anki Retention")).toBeTruthy();
+    });
+    expect(linguisticsReqs.length).toBe(2);
+    expect(linguisticsReqs[1]?.includeAnki).toBe(true);
+    expect(linguisticsReqs[1]?.includeKanji).toBe(false);
+    expect(linguisticsReqs[1]?.includeNovelty).toBe(false);
+    expect(linguisticsReqs[1]?.includeMining).toBe(false);
+    expect(linguisticsReqs[1]?.includeLookupDensity).toBe(false);
+    expect(comprehensionReqs.length).toBe(2);
+    expect(libraryCalls).toBe(1);
+
+    // 5. Switching Overview (unmount LinguisticsView) -> Vocab (remount) hits WeakMap cache with 0 new RPCs
+    fireEvent.click(within(nav).getByText("Overview"));
+    await waitFor(() => {
+      expect(screen.getByText("Stats — Overview")).toBeTruthy();
+    });
+    const prevLingCalls = linguisticsReqs.length;
+    const prevCompCalls = comprehensionReqs.length;
+    const prevLibCalls = libraryCalls;
+
+    fireEvent.click(within(nav).getByText("Vocab"));
+    // Cached snapshot renders synchronously with no spinner
+    expect(screen.getByText("Unique Words")).toBeTruthy();
+    expect(linguisticsReqs.length).toBe(prevLingCalls);
+    expect(comprehensionReqs.length).toBe(prevCompCalls);
+    expect(libraryCalls).toBe(prevLibCalls);
+  });
+
+  it("avoids double-fetching on Sentences deep-link and bulk delete, and skips summary on Load more pagination", async () => {
+    const base = createMockServices();
+    const searchCalls: Array<Parameters<typeof base.searchSentences>[0]> = [];
+    const baseResp = await base.searchSentences({ limit: 100, offset: 0 });
+    // Expand mock dataset past PAGE_SIZE=100 so "Load more" is exercised
+    const syntheticItems = Array.from({ length: 120 }, (_, idx) => ({
+      ...baseResp.items[idx % baseResp.items.length],
+      uid: `sent-page-${idx}`,
+      rawText: `例文テスト${idx}：これは日本語の文です。`,
+      timestampMs: Date.now() - idx * 1000,
+    }));
+
+    const services = {
+      ...base,
+      searchSentences: async (req?: Parameters<typeof base.searchSentences>[0]) => {
+        searchCalls.push(req);
+        const offset = req?.offset ?? 0;
+        const limit = req?.limit ?? 100;
+        const includeSummary = req?.includeSummary ?? true;
+        return {
+          totalCount: includeSummary ? syntheticItems.length : 0,
+          totalChars: includeSummary ? 2400 : 0,
+          minedCount: includeSummary ? 18 : 0,
+          i1Count: includeSummary ? 42 : 0,
+          searchMode: "browse" as const,
+          items: syntheticItems.slice(offset, offset + limit),
+        };
+      },
+      bulkModifySentences: async () => ({
+        affectedSentences: 1,
+        affectedSessions: 0,
+        invalidatedDates: [],
+      }),
+    };
+
+    render(<ControlledStatsView services={services} initialTab="vocab" />);
+    await waitFor(() => {
+      expect(screen.getByText(/Comprehension & i\+1 Readability/i)).toBeTruthy();
+    });
+
+    // Deep-link from ComprehensionPanel i+1 bucket -> exactly ONE searchSentences call
+    const i1Button = screen.getByText("i+1 Target").closest("button");
+    expect(i1Button).toBeTruthy();
+    fireEvent.click(i1Button!);
+
+    await waitFor(() => {
+      expect(screen.getByText("Stats — Sentences")).toBeTruthy();
+      expect(screen.getByText("120")).toBeTruthy();
+    });
+    expect(searchCalls.length).toBe(1);
+    expect(searchCalls[0]?.readabilityBucket).toBe("i1");
+    expect(searchCalls[0]?.includeSummary).toBe(true);
+
+    // Load more pagination passes includeSummary: false and preserves page-0 summary strip (120 / 2,400 / 18 / 42)
+    const loadMoreBtn = screen.getByText(/Load more/i).closest("button");
+    expect(loadMoreBtn).toBeTruthy();
+    fireEvent.click(loadMoreBtn!);
+
+    await waitFor(() => {
+      expect(searchCalls.length).toBe(2);
+      expect(screen.getByText(/120 shown/i)).toBeTruthy();
+    });
+    expect(searchCalls[1]?.offset).toBe(100);
+    expect(searchCalls[1]?.includeSummary).toBe(false);
+    // Page-0 summary strip must stay preserved (not reset to 0)
+    expect(screen.getByText("2,400")).toBeTruthy();
+    expect(screen.getByText("18")).toBeTruthy();
+
+    // Bulk delete fires exactly ONE follow-up searchSentences call (not two)
+    const rowCheckboxes = screen.getAllByLabelText(/Select sentence from/i);
+    fireEvent.click(rowCheckboxes[0]);
+    fireEvent.click(screen.getByText("Delete Selected").closest("button")!);
+    fireEvent.click(screen.getByText(/Confirm Delete/i).closest("button")!);
+
+    await waitFor(() => {
+      expect(searchCalls.length).toBe(3);
+    });
+    // Wait a tick to ensure no duplicate 4th search call fires
+    await new Promise((r) => setTimeout(r, 30));
+    expect(searchCalls.length).toBe(3);
+  });
+
+  it("formats mock bookshelf progress labels and bookmark summaries as percentage-only (no Ch. or p.)", async () => {
+    const services = createMockServices();
+    const shelf = await services.getReadingBookshelf();
+    expect(shelf.length).toBeGreaterThan(0);
+
+    for (const work of shelf) {
+      expect(work.bookmarkSummary).not.toMatch(/\bCh\.\s*\d+/);
+      expect(work.bookmarkSummary).not.toMatch(/\bp\.\s*\d+/);
+      for (const unit of work.units) {
+        expect(unit.progressLabel).not.toMatch(/\bCh\.\s*\d+/);
+        expect(unit.progressLabel).not.toMatch(/\bp\.\s*\d+/);
+        expect(unit.progressLabel).toMatch(/^(Finished|No file|Unread|\d+%)$/);
+      }
+    }
+  });
 });

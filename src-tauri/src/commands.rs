@@ -433,8 +433,7 @@ pub async fn get_linguistics_snapshot_cmd(
     req: Option<crate::nlp::LinguisticsQueryRequest>,
 ) -> Result<crate::nlp::LinguisticsSnapshot, DbError> {
     let query = req.unwrap_or_default();
-    db.read(move |conn| crate::nlp::get_linguistics_snapshot(conn, &query))
-        .await
+    db.get_linguistics_snapshot_cached(query).await
 }
 
 #[tauri::command]
@@ -579,8 +578,7 @@ pub async fn get_comprehension_summary_cmd(
     req: Option<crate::nlp::ComprehensionQueryRequest>,
 ) -> Result<crate::nlp::ComprehensionSummary, DbError> {
     let query = req.unwrap_or_default();
-    db.read(move |conn| crate::nlp::get_comprehension_summary(conn, &query))
-        .await
+    db.get_comprehension_summary_cached(query).await
 }
 
 #[tauri::command]
@@ -2724,3 +2722,182 @@ pub async fn save_mpv_script_opt_cmd(
     sync_mpv_plugin_plan(db.inner(), sync.inner(), native_video.inner()).await;
     Ok(saved)
 }
+
+pub(crate) fn validate_external_browser_url(raw: &str) -> Result<String, DbError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DbError::Validation("URL cannot be empty".to_string()));
+    }
+    if trimmed.len() > 4096 {
+        return Err(DbError::Validation("URL is too long".to_string()));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(DbError::Validation(
+            "URL contains invalid control characters".to_string(),
+        ));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| DbError::Validation(format!("Invalid URL: {e}")))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(DbError::Validation(format!(
+                "Unsupported URL scheme '{other}'; only http and https are allowed"
+            )));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err(DbError::Validation(
+            "URL must include a valid host".to_string(),
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_browser_env(cmd: &mut std::process::Command) {
+    // When running inside an AppImage, strip AppImage-injected library/GTK paths so
+    // the user's system browser (Firefox, Brave, Chromium, Zen, etc.) launches cleanly.
+    if std::env::var_os("APPIMAGE").is_some() {
+        if let Some(orig) = std::env::var_os("APPIMAGE_ORIG_LD_LIBRARY_PATH") {
+            cmd.env("LD_LIBRARY_PATH", orig);
+        } else {
+            cmd.env_remove("LD_LIBRARY_PATH");
+        }
+        cmd.env_remove("LD_PRELOAD");
+        cmd.env_remove("GTK_PATH");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_spawn_launcher(program: &str, args: &[&str]) -> bool {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_linux_browser_env(&mut cmd);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+
+    // Wait briefly for immediate launcher failures (e.g. xdg-open exiting with code 3/4)
+    // without blocking if the launcher keeps the browser process attached.
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
+pub(crate) fn open_external_url_in_os_browser(raw_url: &str) -> Result<(), DbError> {
+    let url = validate_external_browser_url(raw_url)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        if try_spawn_launcher("xdg-open", &[&url])
+            || try_spawn_launcher("gio", &["open", &url])
+            || try_spawn_launcher("kde-open5", &[&url])
+            || try_spawn_launcher("kde-open", &[&url])
+        {
+            return Ok(());
+        }
+        if let Ok(browser_env) = std::env::var("BROWSER") {
+            for candidate in browser_env.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+                let mut parts = candidate.split_whitespace();
+                if let Some(bin) = parts.next() {
+                    let mut args: Vec<&str> = parts.collect();
+                    args.push(&url);
+                    if try_spawn_launcher(bin, &args) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(DbError::Io(std::io::Error::other(
+            "Could not launch the system browser (tried xdg-open, gio open, kde-open, and $BROWSER).",
+        )))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        Command::new("open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| DbError::Io(std::io::Error::other(format!("Failed to launch browser via open: {e}"))))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::process::{Command, Stdio};
+        // Use rundll32 url.dll,FileProtocolHandler so '&' query parameters in OAuth URLs
+        // are never interpreted as cmd.exe command separators.
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| DbError::Io(std::io::Error::other(format!("Failed to launch system browser: {e}"))))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = url;
+        Err(DbError::Io(std::io::Error::other(
+            "Opening external URLs is not supported on this platform",
+        )))
+    }
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), DbError> {
+    tokio::task::spawn_blocking(move || open_external_url_in_os_browser(&url))
+        .await
+        .map_err(|e| DbError::Io(std::io::Error::other(format!("Browser launch task failed: {e}"))))?
+}
+
+#[cfg(test)]
+mod external_url_tests {
+    use super::validate_external_browser_url;
+
+    #[test]
+    fn validates_http_and_https_external_urls_and_rejects_unsafe_schemes() {
+        assert_eq!(
+            validate_external_browser_url("https://jimaku.cc/account").unwrap(),
+            "https://jimaku.cc/account"
+        );
+        assert_eq!(
+            validate_external_browser_url("  https://app.plex.tv/auth#?clientID=1&code=KYRU  ")
+                .unwrap(),
+            "https://app.plex.tv/auth#?clientID=1&code=KYRU"
+        );
+        assert!(validate_external_browser_url("http://127.0.0.1:8096").is_ok());
+
+        assert!(validate_external_browser_url("").is_err());
+        assert!(validate_external_browser_url("file:///etc/passwd").is_err());
+        assert!(validate_external_browser_url("javascript:alert(1)").is_err());
+        assert!(validate_external_browser_url("data:text/html,hi").is_err());
+        assert!(validate_external_browser_url("https://jimaku.cc/\nfoo").is_err());
+        assert!(validate_external_browser_url("--exec=bad").is_err());
+    }
+}
+
