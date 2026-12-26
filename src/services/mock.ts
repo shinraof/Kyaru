@@ -856,6 +856,8 @@ export function createMockServices(): AppServices {
     epubCustomStripPatterns: [],
   };
 
+  let portableUiPrefs: Record<string, unknown> = {};
+
   let ankiConfig: AnkiSyncConfig = {
     enabled: false,
     endpoint: "http://127.0.0.1:8765",
@@ -2889,6 +2891,28 @@ export function createMockServices(): AppServices {
       };
     },
 
+    async getPortableUiPrefs(): Promise<Record<string, unknown>> {
+      return { ...portableUiPrefs };
+    },
+
+    async savePortableUiPrefs(
+      prefs: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> {
+      const merged: Record<string, unknown> = { ...portableUiPrefs };
+      for (const [key, value] of Object.entries(prefs)) {
+        const trimmed = key.trim();
+        if (trimmed) {
+          merged[trimmed] = value;
+        }
+      }
+      portableUiPrefs = merged;
+      return { ...portableUiPrefs };
+    },
+
+    async subscribeDataChanged(): Promise<() => void> {
+      return () => {};
+    },
+
     async fetchExternalText(
       url: string,
       method: "GET" | "POST",
@@ -4206,6 +4230,8 @@ export function createMockServices(): AppServices {
         profileId: config.profileId.trim() || "default",
         localFolderPath: config.localFolderPath.trim(),
         syncCovers: config.syncCovers,
+        syncMediaServers: config.syncMediaServers ?? false,
+        syncJimaku: config.syncJimaku ?? false,
         autoSyncIntervalMinutes: config.autoSyncIntervalMinutes,
       };
       if (config.profileId.trim() === "conflict-demo" && mockSyncConflicts.length === 0) {
@@ -4266,6 +4292,9 @@ export function createMockServices(): AppServices {
           pulledChunks: 0,
           pushedChunks: 0,
           invalidatedDates: [],
+          localChanged: false,
+          pulledWorks: 0,
+          pulledSessions: 0,
         };
       }
       mockRemoteGeneration = (mockRemoteGeneration ?? 0) + 1;
@@ -4278,6 +4307,9 @@ export function createMockServices(): AppServices {
         pulledChunks: 0,
         pushedChunks: 1,
         invalidatedDates: [today],
+        localChanged: false,
+        pulledWorks: 0,
+        pulledSessions: 0,
       };
     },
 
@@ -4291,6 +4323,7 @@ export function createMockServices(): AppServices {
         throw new Error(`Unknown sync conflict '${req.conflictId}'`);
       }
       const conflict = mockSyncConflicts[idx];
+      let localChanged = false;
       if (
         req.resolution.action === "keep_remote" &&
         conflict.kind === "media_field" &&
@@ -4301,6 +4334,7 @@ export function createMockServices(): AppServices {
       ) {
         const w = works.get(conflict.workUid)!;
         works.set(w.uid, { ...w, description: conflict.remoteValue, updatedAt: Date.now() });
+        localChanged = true;
       }
       mockSyncConflicts.splice(idx, 1);
       let pushedGeneration: number | null = null;
@@ -4316,6 +4350,9 @@ export function createMockServices(): AppServices {
         pulledChunks: 0,
         pushedChunks: pushedGeneration ? 1 : 0,
         invalidatedDates: [],
+        localChanged,
+        pulledWorks: localChanged ? 1 : 0,
+        pulledSessions: 0,
       };
     },
 
@@ -4333,6 +4370,9 @@ export function createMockServices(): AppServices {
         pulledChunks: 1,
         pushedChunks: 0,
         invalidatedDates: [today],
+        localChanged: true,
+        pulledWorks: works.size,
+        pulledSessions: 0,
       };
     },
 
@@ -4348,17 +4388,24 @@ export function createMockServices(): AppServices {
         pulledChunks: 0,
         pushedChunks: 1,
         invalidatedDates: [],
+        localChanged: false,
+        pulledWorks: 0,
+        pulledSessions: 0,
       };
     },
 
     async updateGoogleDriveOAuthConfig(config) {
+      const trimmedClientId = config.clientId.trim();
       mockGoogleDriveAuth = {
         ...mockGoogleDriveAuth,
-        customClientId: config.clientId.trim(),
+        customClientId: trimmedClientId,
         hasCustomClientSecret:
           config.clientSecret !== undefined && config.clientSecret !== null
             ? config.clientSecret.trim().length > 0
             : mockGoogleDriveAuth.hasCustomClientSecret,
+        oauthProjectId:
+          extractMockOauthProjectId(trimmedClientId) ??
+          (trimmedClientId.length > 0 ? null : "123456789012"),
       };
       mockGoogleDriveAuth.oauthConfigured = true;
       mockGoogleDriveAuth.credentialSource =
@@ -4829,7 +4876,12 @@ export function createMockServices(): AppServices {
           .filter((u) => u.workUid === work.uid)
           .sort((a, b) => a.sortIndex - b.sortIndex || a.uid.localeCompare(b.uid));
 
-        const acc: Array<{ unit: BookshelfUnit; recency: number; shortLabel: string }> = [];
+        const acc: Array<{
+          unit: BookshelfUnit;
+          recency: number;
+          shortLabel: string;
+          isSyncedUnbound: boolean;
+        }> = [];
         for (const u of wUnits) {
           const trimmedUri = u.mediaAssetUri?.trim() || null;
           if (trimmedUri && avExtRe.test(trimmedUri)) {
@@ -4854,9 +4906,19 @@ export function createMockServices(): AppServices {
             }
           }
 
+          const hasSyncedSha = Boolean(u.mediaAssetSha256?.trim());
+          const hasReaderProgress = Boolean(
+            progress.epub ||
+              progress.manga ||
+              progress.activeSurface === "epub" ||
+              progress.activeSurface === "manga",
+          );
+          const isSyncedUnbound = !isBound && (hasSyncedSha || hasReaderProgress);
+
           const surface: BookshelfSurface =
             (trimmedUri && mangaExtRe.test(trimmedUri)) ||
             progress.activeSurface === "manga" ||
+            Boolean(progress.manga) ||
             isMangaSubcategory(work.subcategory)
               ? "manga"
               : "epub";
@@ -4883,7 +4945,7 @@ export function createMockServices(): AppServices {
           let progressLabel: string;
           if (isFinished) {
             progressLabel = "Finished";
-          } else if (!isBound) {
+          } else if (!isBound && percentComplete <= 0) {
             progressLabel = "No file";
           } else if (percentComplete > 0 || roundedPct > 0) {
             progressLabel = `${roundedPct}%`;
@@ -4904,7 +4966,11 @@ export function createMockServices(): AppServices {
               mediaAssetUri: trimmedUri,
               mediaAssetSha256: u.mediaAssetSha256,
               surface,
-              assetBadge: trimmedUri ? formatAssetBadge(trimmedUri, surface) : null,
+              assetBadge: trimmedUri
+                ? formatAssetBadge(trimmedUri, surface)
+                : isSyncedUnbound
+                  ? "Bind file"
+                  : null,
               percentComplete,
               progressLabel,
               lastOpenedAt: progress.lastOpenedAt ?? null,
@@ -4913,17 +4979,20 @@ export function createMockServices(): AppServices {
             },
             recency,
             shortLabel: formatUnitLabel(u),
+            isSyncedUnbound,
           });
         }
 
         const bound = acc.filter((item) => item.unit.isBound);
-        if (bound.length === 0) continue;
+        const syncedUnbound = acc.filter((item) => item.isSyncedUnbound);
+        if (bound.length === 0 && syncedUnbound.length === 0) continue;
 
-        const unfinishedBound = bound.filter((item) => !item.unit.isFinished);
-        const candidates = unfinishedBound.length > 0 ? unfinishedBound : bound;
+        const resumePool = bound.length > 0 ? bound : syncedUnbound;
+        const unfinishedPool = resumePool.filter((item) => !item.unit.isFinished);
+        const candidates = unfinishedPool.length > 0 ? unfinishedPool : resumePool;
         candidates.sort((a, b) => {
           if (b.recency !== a.recency) return b.recency - a.recency;
-          return unfinishedBound.length > 0
+          return unfinishedPool.length > 0
             ? a.unit.sortIndex - b.unit.sortIndex
             : b.unit.sortIndex - a.unit.sortIndex;
         });
@@ -4961,7 +5030,7 @@ export function createMockServices(): AppServices {
           description: work.description,
           coverBlobSha256: work.coverBlobSha256,
           updatedAt: work.updatedAt,
-          lastReadAt: bound.reduce((max, item) => Math.max(max, item.recency), 0),
+          lastReadAt: resumePool.reduce((max, item) => Math.max(max, item.recency), 0),
           resumeUnitUid: resume.unit.uid,
           resumeUnitLabel: resume.shortLabel,
           overallPercentComplete,
@@ -8553,12 +8622,25 @@ let mockEmbeddedHachidoriStatus: import("./types").EmbeddedHachidoriStatus = {
   lastError: null,
 };
 
+function extractMockOauthProjectId(clientId: string): string | null {
+  const trimmed = clientId.trim();
+  if (!trimmed) return null;
+  const dashIdx = trimmed.indexOf("-");
+  if (dashIdx > 0) {
+    const prefix = trimmed.slice(0, dashIdx);
+    if (/^\d+$/.test(prefix)) return prefix;
+  }
+  return null;
+}
+
 let mockSyncConfig: import("./types").SyncConfig = {
   enabled: false,
   transportKind: "disabled",
   profileId: "default",
   localFolderPath: "",
   syncCovers: true,
+  syncMediaServers: false,
+  syncJimaku: false,
   autoSyncIntervalMinutes: 0,
 };
 let mockGoogleDriveAuth: import("./types").GoogleDriveAuthStatus = {
@@ -8570,6 +8652,7 @@ let mockGoogleDriveAuth: import("./types").GoogleDriveAuthStatus = {
   credentialSource: "env",
   customClientId: "",
   hasCustomClientSecret: false,
+  oauthProjectId: "123456789012",
   authFlowState: "idle",
   authFlowError: null,
 };

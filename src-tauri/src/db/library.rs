@@ -529,6 +529,50 @@ pub fn save_library_ui_prefs(
     Ok(normalized)
 }
 
+pub const KEY_PORTABLE_UI_PREFS: &str = "ui_portable_prefs_v1";
+
+pub fn load_portable_ui_prefs(
+    conn: &Connection,
+) -> Result<BTreeMap<String, serde_json::Value>, DbError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![KEY_PORTABLE_UI_PREFS],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(json_str) = raw else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(
+        serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&json_str)
+            .unwrap_or_default(),
+    )
+}
+
+pub fn save_portable_ui_prefs(
+    conn: &Connection,
+    device_id: &str,
+    prefs: &BTreeMap<String, serde_json::Value>,
+) -> Result<BTreeMap<String, serde_json::Value>, DbError> {
+    let mut merged = load_portable_ui_prefs(conn)?;
+    for (key, value) in prefs {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            merged.insert(trimmed.to_string(), value.clone());
+        }
+    }
+    let serialized = serde_json::to_string(&merged)
+        .map_err(|e| DbError::Validation(format!("Failed to serialize portable UI prefs: {e}")))?;
+    let now = now_ms();
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value, updated_at, updated_by_device_id)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![KEY_PORTABLE_UI_PREFS, serialized, now, device_id],
+    )?;
+    Ok(merged)
+}
+
 pub fn get_work_detail(conn: &Connection, work_uid: &str) -> Result<WorkDetail, DbError> {
     let mut work_stmt = conn.prepare_cached("SELECT * FROM works WHERE uid = ?1")?;
     let work = work_stmt

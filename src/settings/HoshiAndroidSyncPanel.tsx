@@ -366,7 +366,7 @@ export function HoshiAndroidSyncPanel({
                 ) : (
                   <RefreshCw className="h-3 w-3" />
                 )}
-                Sync
+                Sync Hoshi Progress
               </button>
             </div>
           </div>
@@ -425,7 +425,7 @@ export function HoshiAndroidSyncPanel({
               ) : (
                 <RefreshCw className="h-3 w-3" />
               )}
-              Sync
+              Sync Hoshi Progress
             </button>
           </div>
         </div>

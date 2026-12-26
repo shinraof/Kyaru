@@ -331,6 +331,150 @@ describe("BookshelfView", () => {
     });
     expect(document.body.textContent).not.toMatch(/\b(chars|cph|pph|lookup)\b/i);
   });
+
+  it("shows synced digital books without local URI with a 'Bind file' badge and opens bind modal, while excluding manually tracked physical books", async () => {
+    const services = createMockServices();
+    const onOpenReader = vi.fn();
+
+    // Create a manually tracked physical book (no URI, no SHA-256, no reader progress)
+    const physical = await services.createWork({
+      title: "紙の文庫本",
+      variant: "",
+      category: "Reading",
+      subcategory: "Light Novel",
+      status: "Active",
+      trackingStatus: "Ongoing",
+      language: "Japanese",
+      description: "",
+      characterCountTarget: 100_000,
+      unitCountTarget: 1,
+      extraData: {},
+      tagUids: [],
+    });
+    await services.upsertUnit({
+      workUid: physical.work.uid,
+      unitKind: "volume",
+      sortIndex: 1,
+      numberLabel: "1",
+      title: "紙の文庫本 1",
+      characterCount: 100_000,
+      pageCount: 250,
+      durationSeconds: 0,
+      trackingStatus: "Ongoing",
+    });
+
+    // Create a synced digital book (has reader progress from another device, but no local mediaAssetUri)
+    const syncedDigital = await services.createWork({
+      title: "同期された電子書籍",
+      variant: "",
+      category: "Reading",
+      subcategory: "Light Novel",
+      status: "Active",
+      trackingStatus: "Ongoing",
+      language: "Japanese",
+      description: "",
+      characterCountTarget: 90_000,
+      unitCountTarget: 1,
+      extraData: {},
+      tagUids: [],
+    });
+    const syncedUnit = await services.upsertUnit({
+      workUid: syncedDigital.work.uid,
+      unitKind: "volume",
+      sortIndex: 1,
+      numberLabel: "1",
+      title: "同期された電子書籍 1",
+      characterCount: 90_000,
+      pageCount: 0,
+      durationSeconds: 0,
+      trackingStatus: "Ongoing",
+    });
+    await services.saveUnitReaderProgress({
+      unitUid: syncedUnit.uid,
+      progress: {
+        schemaVersion: 1,
+        activeSurface: "epub",
+        percentComplete: 35,
+        epub: {
+          bookmark: { chapterIndex: 2, progress: 0.35, characterCount: 31_500 },
+          highlights: [],
+        },
+        updatedAt: Date.now(),
+        lastOpenedAt: Date.now(),
+      },
+    });
+
+    render(
+      <BookshelfView
+        services={services}
+        onTitleChange={vi.fn()}
+        onOpenReader={onOpenReader}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("同期された電子書籍")).toBeTruthy();
+    });
+
+    // Manually tracked physical book stays excluded from Bookshelf
+    expect(screen.queryByText("紙の文庫本")).toBeNull();
+
+    // Synced-but-unbound digital book displays 'Bind file' cover badge and hover CTA
+    const bindBadges = screen.getAllByText("Bind file");
+    expect(bindBadges.length).toBeGreaterThanOrEqual(2);
+    expect(document.body.textContent).not.toMatch(/\b(chars|cph|pph|lookup)\b/i);
+
+    // Clicking the card opens MediaAssetBindModal instead of launching the reader
+    fireEvent.click(screen.getByText("同期された電子書籍"));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("region", { name: /Bind unit media asset/i }),
+      ).toBeTruthy();
+    });
+    expect(onOpenReader).not.toHaveBeenCalled();
+  });
+
+  it("hydrates and persists bookshelf preferences via portable UI prefs without clobbering sibling keys", async () => {
+    const services = createMockServices();
+    await services.savePortableUiPrefs({
+      themeMode: "kyaru-light",
+      bookshelfPrefs: {
+        formatFilter: "manga",
+        progressFilter: "all",
+        sortBy: "title",
+        gridZoom: 115,
+      },
+    });
+
+    render(
+      <BookshelfView
+        services={services}
+        onTitleChange={vi.fn()}
+        onOpenReader={vi.fn()}
+      />,
+    );
+
+    // Hydrates manga filter & 115% zoom from portable UI prefs
+    await waitFor(() => {
+      expect(screen.getByText("115%")).toBeTruthy();
+      expect(screen.getByText("よつばと!")).toBeTruthy();
+      expect(screen.queryByText("本好きの下剋上")).toBeNull();
+    });
+
+    // Changing zoom saves merged bookshelfPrefs while preserving themeMode
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in covers" }));
+    await waitFor(async () => {
+      const saved = await services.getPortableUiPrefs();
+      expect(saved.themeMode).toBe("kyaru-light");
+      expect(saved.bookshelfPrefs).toEqual(
+        expect.objectContaining({
+          formatFilter: "manga",
+          sortBy: "title",
+          gridZoom: 130,
+        }),
+      );
+    });
+  });
 });
 
 describe("EpubImportModal Bookshelf grouping", () => {

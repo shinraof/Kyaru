@@ -50,7 +50,9 @@ describe("HoshiAndroidSyncPanel", () => {
     expect(await screen.findByText(/Dry-run Preview/)).toBeTruthy();
     expect(screen.getByText(/Ascendance of a Bookworm Vol\. 1/i)).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /^Sync$/i }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Sync Hoshi Progress$/i }),
+    );
     await waitFor(() => {
       expect(runSpy).toHaveBeenCalledWith(
         expect.objectContaining({ targetKind: "google_drive" }),

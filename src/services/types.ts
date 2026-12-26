@@ -488,6 +488,11 @@ export interface AppServices {
   deleteSession(sessionUid: string): Promise<void>;
   getTelemetryConfig(): Promise<TelemetryConfigResponse>;
   updateTelemetryConfig(input: TelemetryConfig): Promise<TelemetryConfigResponse>;
+  getPortableUiPrefs(): Promise<Record<string, unknown>>;
+  savePortableUiPrefs(
+    prefs: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
+  subscribeDataChanged(cb: () => void): Promise<() => void>;
   fetchExternalText(
     url: string,
     method: "GET" | "POST",
@@ -1904,6 +1909,7 @@ export interface GoogleDriveAuthStatus {
   credentialSource: GoogleDriveCredentialSource;
   customClientId: string;
   hasCustomClientSecret: boolean;
+  oauthProjectId?: string | null;
   hoshiDriveScopeGranted?: boolean;
   authFlowState: GoogleDriveAuthFlowState;
   authFlowError: string | null;
@@ -1927,6 +1933,8 @@ export interface SyncConfig {
   profileId: string;
   localFolderPath: string;
   syncCovers: boolean;
+  syncMediaServers?: boolean;
+  syncJimaku?: boolean;
   autoSyncIntervalMinutes: number;
 }
 
@@ -1936,6 +1944,8 @@ export interface SyncConfigUpdate {
   profileId: string;
   localFolderPath: string;
   syncCovers: boolean;
+  syncMediaServers?: boolean;
+  syncJimaku?: boolean;
   autoSyncIntervalMinutes: number;
 }
 
@@ -2021,6 +2031,9 @@ export interface SyncRunResult {
   pulledChunks: number;
   pushedChunks: number;
   invalidatedDates: string[];
+  localChanged?: boolean;
+  pulledWorks?: number;
+  pulledSessions?: number;
 }
 
 export type BookshelfSurface = "epub" | "manga";

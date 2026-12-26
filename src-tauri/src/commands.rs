@@ -289,9 +289,27 @@ pub async fn save_library_ui_prefs_cmd(
     prefs: LibraryUiPreferences,
 ) -> Result<LibraryUiPreferences, DbError> {
     let device_id = db.device_id().to_string();
-    // Device-local UI preference (not in WHITELISTED_SYNC_SETTINGS), so use write_internal.
-    db.write_internal(DbPriority::Normal, move |conn| {
+    db.write(DbPriority::Normal, move |conn| {
         library::save_library_ui_prefs(conn, &device_id, &prefs)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_portable_ui_prefs(
+    db: State<'_, DbHandle>,
+) -> Result<std::collections::BTreeMap<String, serde_json::Value>, DbError> {
+    db.read(library::load_portable_ui_prefs).await
+}
+
+#[tauri::command]
+pub async fn save_portable_ui_prefs(
+    db: State<'_, DbHandle>,
+    prefs: std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<std::collections::BTreeMap<String, serde_json::Value>, DbError> {
+    let device_id = db.device_id().to_string();
+    db.write(DbPriority::Normal, move |conn| {
+        library::save_portable_ui_prefs(conn, &device_id, &prefs)
     })
     .await
 }
@@ -2428,17 +2446,23 @@ pub async fn list_media_servers_cmd(
 #[tauri::command]
 pub async fn save_media_server_cmd(
     media_servers: State<'_, crate::media_server::MediaServerController>,
+    sync: State<'_, crate::sync::SyncController>,
     input: crate::media_server::SaveMediaServerInput,
 ) -> Result<crate::media_server::MediaServerSummary, DbError> {
-    media_servers.save_server(input).await
+    let res = media_servers.save_server(input).await?;
+    sync.mark_dirty_if_opt_in(true, false).await;
+    Ok(res)
 }
 
 #[tauri::command]
 pub async fn delete_media_server_cmd(
     media_servers: State<'_, crate::media_server::MediaServerController>,
+    sync: State<'_, crate::sync::SyncController>,
     server_uid: String,
 ) -> Result<(), DbError> {
-    media_servers.delete_server(&server_uid).await
+    media_servers.delete_server(&server_uid).await?;
+    sync.mark_dirty_if_opt_in(true, false).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -2452,9 +2476,12 @@ pub async fn test_media_server_cmd(
 #[tauri::command]
 pub async fn sign_in_jellyfin_server_cmd(
     media_servers: State<'_, crate::media_server::MediaServerController>,
+    sync: State<'_, crate::sync::SyncController>,
     input: crate::media_server::JellyfinSignInInput,
 ) -> Result<crate::media_server::MediaServerSummary, DbError> {
-    media_servers.sign_in_jellyfin(input).await
+    let res = media_servers.sign_in_jellyfin(input).await?;
+    sync.mark_dirty_if_opt_in(true, false).await;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -2483,9 +2510,12 @@ pub async fn poll_plex_pin_auth_cmd(
 #[tauri::command]
 pub async fn complete_plex_pin_server_cmd(
     media_servers: State<'_, crate::media_server::MediaServerController>,
+    sync: State<'_, crate::sync::SyncController>,
     input: crate::media_server::CompletePlexPinServerInput,
 ) -> Result<crate::media_server::MediaServerSummary, DbError> {
-    media_servers.complete_plex_pin_server(input).await
+    let res = media_servers.complete_plex_pin_server(input).await?;
+    sync.mark_dirty_if_opt_in(true, false).await;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -2580,9 +2610,12 @@ pub async fn get_jimaku_config_cmd(
 #[tauri::command]
 pub async fn save_jimaku_config_cmd(
     db: State<'_, DbHandle>,
+    sync: State<'_, crate::sync::SyncController>,
     input: crate::jimaku::SaveJimakuConfigInput,
 ) -> Result<crate::jimaku::JimakuConfigSummary, DbError> {
-    crate::jimaku::save_config(db.inner(), input).await
+    let res = crate::jimaku::save_config(db.inner(), input).await?;
+    sync.mark_dirty_if_opt_in(false, true).await;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -2868,11 +2901,53 @@ pub(crate) fn open_external_url_in_os_browser(raw_url: &str) -> Result<(), DbErr
     }
 }
 
+pub(crate) fn open_external_url_with_app(
+    app: Option<&tauri::AppHandle>,
+    raw_url: &str,
+) -> Result<(), DbError> {
+    let url = validate_external_browser_url(raw_url)?;
+
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.ok_or_else(|| {
+            DbError::Io(std::io::Error::other(
+                "AppHandle is unavailable to launch external browser on Android",
+            ))
+        })?;
+        tauri_plugin_opener::OpenerExt::opener(handle)
+            .open_url(&url, None::<&str>)
+            .map_err(|e| {
+                DbError::Io(std::io::Error::other(format!(
+                    "Failed to launch Android browser via opener: {e}"
+                )))
+            })?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        open_external_url_in_os_browser(&url)
+    }
+}
+
 #[tauri::command]
-pub async fn open_external_url(url: String) -> Result<(), DbError> {
-    tokio::task::spawn_blocking(move || open_external_url_in_os_browser(&url))
-        .await
-        .map_err(|e| DbError::Io(std::io::Error::other(format!("Browser launch task failed: {e}"))))?
+pub async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), DbError> {
+    #[cfg(target_os = "android")]
+    {
+        open_external_url_with_app(Some(&app), &url)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        tokio::task::spawn_blocking(move || open_external_url_in_os_browser(&url))
+            .await
+            .map_err(|e| {
+                DbError::Io(std::io::Error::other(format!(
+                    "Browser launch task failed: {e}"
+                )))
+            })?
+    }
 }
 
 #[cfg(test)]

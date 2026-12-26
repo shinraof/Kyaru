@@ -449,6 +449,7 @@ pub struct NlpWorker {
     handle: tokio::runtime::Handle,
     tx: mpsc::Sender<String>,
     draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    app_handle: std::sync::Arc<std::sync::Mutex<Option<tauri::AppHandle>>>,
 }
 
 impl NlpWorker {
@@ -490,6 +491,21 @@ impl NlpWorker {
             handle,
             tx,
             draining: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            app_handle: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
+        if let Ok(mut guard) = self.app_handle.lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    fn emit_nlp_updated(&self) {
+        let handle = self.app_handle.lock().ok().and_then(|g| g.clone());
+        if let Some(app) = handle {
+            use tauri::Emitter;
+            let _ = app.emit("kyaru://nlp-updated", ());
         }
     }
 
@@ -515,13 +531,17 @@ impl NlpWorker {
                 }
             }
             let _guard = ResetGuard(worker.draining.clone());
-            loop {
-                match worker.backfill_untokenized(500).await {
-                    Ok(res) if res.remaining_untokenized > 0 && res.processed_events > 0 => {
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    }
-                    _ => break,
+            let mut total_processed = 0usize;
+            while let Ok(res) = worker.backfill_untokenized(500).await {
+                total_processed += res.processed_events;
+                if res.remaining_untokenized > 0 && res.processed_events > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                } else {
+                    break;
                 }
+            }
+            if total_processed > 0 {
+                worker.emit_nlp_updated();
             }
         });
     }

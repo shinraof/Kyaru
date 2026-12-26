@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::snapshot::{
-    tombstone_key, AggregateSnapshot, EventChunkPayload, GoalSnapshot, MilestoneSnapshot,
-    SessionSnapshot, SettingSnapshot, TagSnapshot, TombstoneSnapshot, UnitSnapshot, WorkSnapshot,
-    WHITELISTED_SYNC_SETTINGS,
+    allowed_sync_setting_keys, tombstone_key, AggregateSnapshot, EventChunkPayload, GoalSnapshot,
+    MilestoneSnapshot, SessionSnapshot, SettingSnapshot, SyncSettingsOptions, TagSnapshot,
+    TombstoneSnapshot, UnitSnapshot, WorkSnapshot, OPT_IN_JIMAKU_SETTING_KEY,
+    OPT_IN_MEDIA_SERVERS_SETTING_KEY,
 };
 use super::transport::SyncError;
 
@@ -527,9 +528,10 @@ fn merge_goals(
 fn merge_settings(
     local: &AggregateSnapshot,
     remote: &AggregateSnapshot,
+    settings_opts: SyncSettingsOptions,
 ) -> BTreeMap<String, SettingSnapshot> {
     let mut out = BTreeMap::new();
-    for key in WHITELISTED_SYNC_SETTINGS {
+    for key in allowed_sync_setting_keys(settings_opts) {
         match (local.settings.get(key), remote.settings.get(key)) {
             (Some(ls), Some(rs)) => {
                 let chosen = if lww_meta_wins(
@@ -550,6 +552,18 @@ fn merge_settings(
                 out.insert(key.to_string(), s.clone());
             }
             (None, None) => {}
+        }
+    }
+    // Preserve remote opt-in credentials verbatim when this device has not opted in,
+    // so non-opted-in devices neither clobber local state nor wipe remote credentials.
+    if !settings_opts.sync_media_servers {
+        if let Some(rs) = remote.settings.get(OPT_IN_MEDIA_SERVERS_SETTING_KEY) {
+            out.insert(OPT_IN_MEDIA_SERVERS_SETTING_KEY.to_string(), rs.clone());
+        }
+    }
+    if !settings_opts.sync_jimaku {
+        if let Some(rs) = remote.settings.get(OPT_IN_JIMAKU_SETTING_KEY) {
+            out.insert(OPT_IN_JIMAKU_SETTING_KEY.to_string(), rs.clone());
         }
     }
     out
@@ -1311,6 +1325,15 @@ pub fn three_way_merge(
     local: &AggregateSnapshot,
     remote: &AggregateSnapshot,
 ) -> MergeOutcome {
+    three_way_merge_with_options(base, local, remote, SyncSettingsOptions::default())
+}
+
+pub fn three_way_merge_with_options(
+    base: Option<&AggregateSnapshot>,
+    local: &AggregateSnapshot,
+    remote: &AggregateSnapshot,
+    settings_opts: SyncSettingsOptions,
+) -> MergeOutcome {
     let mut tombstones: BTreeMap<String, TombstoneSnapshot> = BTreeMap::new();
     for (k, t) in local.sync_tombstones.iter().chain(remote.sync_tombstones.iter()) {
         match tombstones.get(k) {
@@ -1326,7 +1349,7 @@ pub fn three_way_merge(
     let (tags, tag_uid_remap) = merge_tags(base, local, remote, &mut tombstones);
     let mut conflicts = Vec::new();
     let goals = merge_goals(base, local, remote, &mut tombstones, &mut conflicts);
-    let settings = merge_settings(local, remote);
+    let settings = merge_settings(local, remote, settings_opts);
 
     let mut uid_remap = EntityUidRemap::default();
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
   Cloud,
   CloudOff,
@@ -39,6 +40,8 @@ function configToUpdate(cfg: SyncConfig): SyncConfigUpdate {
     profileId: cfg.profileId || "default",
     localFolderPath: cfg.localFolderPath,
     syncCovers: cfg.syncCovers ?? true,
+    syncMediaServers: cfg.syncMediaServers ?? false,
+    syncJimaku: cfg.syncJimaku ?? false,
     autoSyncIntervalMinutes: cfg.autoSyncIntervalMinutes,
   };
 }
@@ -403,9 +406,26 @@ export function SyncSettingsPanel({
       );
     } else {
       const parts: string[] = [];
-      if (res.pulledChunks > 0) parts.push(`${res.pulledChunks} pulled`);
+      const pulledWorks = res.pulledWorks ?? 0;
+      const pulledSessions = res.pulledSessions ?? 0;
+      if (pulledWorks > 0) {
+        parts.push(`pulled ${pulledWorks} work${pulledWorks === 1 ? "" : "s"}`);
+      }
+      if (pulledSessions > 0) {
+        parts.push(
+          `pulled ${pulledSessions} session${pulledSessions === 1 ? "" : "s"}`,
+        );
+      }
+      if (res.pulledChunks > 0) {
+        parts.push(
+          `${res.pulledChunks} chunk${res.pulledChunks === 1 ? "" : "s"} pulled`,
+        );
+      }
       if (res.pushedGeneration !== null) parts.push(`pushed #${res.pushedGeneration}`);
       if (res.pushedChunks > 0) parts.push(`${res.pushedChunks} uploaded`);
+      if (parts.length === 0 && res.localChanged) {
+        parts.push("updated local library from remote");
+      }
       setNotice(
         parts.length > 0 ? `${verb}: ${parts.join(", ")}.` : `${verb}: up to date.`,
       );
@@ -485,6 +505,8 @@ export function SyncSettingsPanel({
     draft.profileId.trim() !== savedBaseline.profileId.trim() ||
     draft.localFolderPath.trim() !== savedBaseline.localFolderPath.trim() ||
     draft.syncCovers !== savedBaseline.syncCovers ||
+    (draft.syncMediaServers ?? false) !== (savedBaseline.syncMediaServers ?? false) ||
+    (draft.syncJimaku ?? false) !== (savedBaseline.syncJimaku ?? false) ||
     draft.autoSyncIntervalMinutes !== savedBaseline.autoSyncIntervalMinutes;
   const gdriveDisconnected =
     draft.transportKind === "google_drive" && !status.googleDrive.connected;
@@ -927,18 +949,6 @@ export function SyncSettingsPanel({
                     Sign out
                   </button>
                 </div>
-
-                <label className="flex cursor-pointer items-center gap-2 pt-1 text-[var(--text-primary)]">
-                  <input
-                    type="checkbox"
-                    checked={draft.syncCovers}
-                    onChange={(e) =>
-                      setDraft({ ...draft, syncCovers: e.target.checked })
-                    }
-                    className="accent-[var(--accent)]"
-                  />
-                  Sync covers
-                </label>
               </div>
             ) : (
               <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-2)] p-4">
@@ -1022,18 +1032,20 @@ export function SyncSettingsPanel({
                       </a>
                     )}
                 </div>
+              </div>
+            )}
 
-                <label className="flex cursor-pointer items-center gap-2 pt-1 text-[var(--text-primary)]">
-                  <input
-                    type="checkbox"
-                    checked={draft.syncCovers}
-                    onChange={(e) =>
-                      setDraft({ ...draft, syncCovers: e.target.checked })
-                    }
-                    className="accent-[var(--accent)]"
-                  />
-                  Sync covers
-                </label>
+            {status.googleDrive.oauthProjectId && (
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)]/70 px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-medium text-[var(--text-primary)]">
+                    OAuth Project: {status.googleDrive.oauthProjectId}
+                  </span>
+                </div>
+                <p className="mt-1 text-[10px] leading-relaxed text-[var(--text-secondary)]">
+                  Desktop and Android must use the same Google Cloud Project to share
+                  Drive <code className="font-mono">appDataFolder</code>.
+                </p>
               </div>
             )}
 
@@ -1133,6 +1145,65 @@ export function SyncSettingsPanel({
           </div>
         )}
 
+        {draft.transportKind !== "disabled" && (
+          <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)]/70 p-3">
+            <div className="text-[11px] font-semibold text-[var(--text-primary)]">
+              Sync Scope
+            </div>
+            <label className="flex cursor-pointer items-center gap-2 text-[var(--text-primary)]">
+              <input
+                type="checkbox"
+                checked={draft.syncCovers}
+                onChange={(e) =>
+                  setDraft({ ...draft, syncCovers: e.target.checked })
+                }
+                className="accent-[var(--accent)]"
+              />
+              <span>Sync cover images</span>
+            </label>
+
+            <label className="flex cursor-pointer items-start gap-2 text-[var(--text-primary)]">
+              <input
+                type="checkbox"
+                checked={draft.syncMediaServers ?? false}
+                onChange={(e) =>
+                  setDraft({ ...draft, syncMediaServers: e.target.checked })
+                }
+                className="mt-0.5 accent-[var(--accent)]"
+              />
+              <span>
+                <span className="block">Sync Jellyfin / Plex media servers</span>
+                <span className="block text-[10px] text-[var(--text-secondary)]">
+                  Includes server URLs &amp; access tokens; off by default.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex cursor-pointer items-start gap-2 text-[var(--text-primary)]">
+              <input
+                type="checkbox"
+                checked={draft.syncJimaku ?? false}
+                onChange={(e) =>
+                  setDraft({ ...draft, syncJimaku: e.target.checked })
+                }
+                className="mt-0.5 accent-[var(--accent)]"
+              />
+              <span>
+                <span className="block">Sync Jimaku API key</span>
+                <span className="block text-[10px] text-[var(--text-secondary)]">
+                  Includes personal Jimaku API key; off by default.
+                </span>
+              </span>
+            </label>
+
+            <p className="text-[10px] leading-relaxed text-[var(--text-secondary)]">
+              All portable preferences (telemetry rules, Library view/sort, custom
+              goals, Watch mining fields, EPUB title rules, theme &amp; reader defaults)
+              sync automatically across devices. Media Servers and Jimaku are opt-in.
+            </p>
+          </div>
+        )}
+
         <div className="flex justify-end pt-1">
           <button
             type="button"
@@ -1146,12 +1217,29 @@ export function SyncSettingsPanel({
         </div>
       </div>
 
-      {/* Hoshi-Reader-Android EPUB Progress Adapter */}
-      <HoshiAndroidSyncPanel
-        services={services}
-        googleDriveStatus={status.googleDrive}
-        onDataChanged={onDataChanged}
-      />
+      {/* Hoshi-Reader-Android EPUB Progress Adapter (collapsed by default) */}
+      <details
+        data-testid="hoshi-compatibility-details"
+        className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4"
+      >
+        <summary className="cursor-pointer list-none">
+          <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+            <BookOpen className="h-4 w-4 text-[var(--accent)]" />
+            <span>Hoshi Reader App Compatibility (External App Progress Only)</span>
+          </div>
+          <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+            Only for syncing progress with the separate Hoshi Reader app — not for
+            Kyaru-to-Kyaru sync (use Kyaru Sync above for Desktop &amp; Android).
+          </p>
+        </summary>
+        <div className="mt-3">
+          <HoshiAndroidSyncPanel
+            services={services}
+            googleDriveStatus={status.googleDrive}
+            onDataChanged={onDataChanged}
+          />
+        </div>
+      </details>
 
       {/* Overwrite Controls */}
       <details className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">

@@ -21,7 +21,7 @@ const THEME_STORAGE_KEY = "kyaru-theme";
 
 interface ThemeContextValue {
   themeId: KyaruThemeId;
-  setTheme: (themeId: KyaruThemeId) => void;
+  setTheme: (themeId: KyaruThemeId, options?: { persistPortable?: boolean }) => void;
   mode: ThemeMode;
   setMode: (mode: ThemeMode) => void;
   toggleMode: () => void;
@@ -34,22 +34,35 @@ interface ThemeContextValue {
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
-function readInitialTheme(): KyaruThemeId {
-  const saved = localStorage.getItem(THEME_STORAGE_KEY);
-  if (saved === "noctalia") {
+export function parseKyaruThemeId(value: unknown): KyaruThemeId | null {
+  if (value === "noctalia") {
     return "noctalia";
   }
-  if (saved === "kyaru-light" || saved === "light") {
+  if (value === "kyaru-light" || value === "light") {
     return "kyaru-light";
   }
-  return "kyaru-dark";
+  if (value === "kyaru-dark" || value === "dark") {
+    return "kyaru-dark";
+  }
+  return null;
+}
+
+function readInitialTheme(): KyaruThemeId {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    return parseKyaruThemeId(saved) ?? "kyaru-dark";
+  } catch {
+    return "kyaru-dark";
+  }
 }
 
 export function ThemeProvider({
   services,
+  onThemeChange,
   children,
 }: {
   services?: AppServices;
+  onThemeChange?: (themeId: KyaruThemeId) => void;
   children: ReactNode;
 }) {
   const [themeId, setThemeState] = useState<KyaruThemeId>(readInitialTheme);
@@ -73,10 +86,37 @@ export function ThemeProvider({
     };
   }, [services]);
 
-  const setTheme = useCallback((next: KyaruThemeId) => {
-    setThemeState(next);
-    localStorage.setItem(THEME_STORAGE_KEY, next);
-  }, []);
+  const setTheme = useCallback(
+    (next: KyaruThemeId, options?: { persistPortable?: boolean }) => {
+      setThemeState(next);
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {
+        // Non-fatal storage error
+      }
+      if (options?.persistPortable !== false) {
+        onThemeChange?.(next);
+        if (
+          services &&
+          typeof services.getPortableUiPrefs === "function" &&
+          typeof services.savePortableUiPrefs === "function"
+        ) {
+          void services
+            .getPortableUiPrefs()
+            .then((existing) =>
+              services.savePortableUiPrefs({
+                ...(existing && typeof existing === "object" ? existing : {}),
+                themeMode: next,
+              }),
+            )
+            .catch(() => {
+              // Non-fatal portable UI prefs sync failure
+            });
+        }
+      }
+    },
+    [services, onThemeChange],
+  );
 
   const mode: ThemeMode =
     themeId === "noctalia"

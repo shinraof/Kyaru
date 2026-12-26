@@ -187,6 +187,29 @@ export function createDesktopServices(): AppServices {
         input,
       });
     },
+    getPortableUiPrefs(): Promise<Record<string, unknown>> {
+      return invoke<Record<string, unknown>>("get_portable_ui_prefs");
+    },
+    savePortableUiPrefs(
+      prefs: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> {
+      return invoke<Record<string, unknown>>("save_portable_ui_prefs", { prefs });
+    },
+    async subscribeDataChanged(cb: () => void): Promise<() => void> {
+      const [unlistenSync, unlistenNlp] = await Promise.all([
+        listen("kyaru://sync-completed", () => {
+          clearDesktopCoverCache();
+          cb();
+        }),
+        listen("kyaru://nlp-updated", () => {
+          cb();
+        }),
+      ]);
+      return () => {
+        unlistenSync();
+        unlistenNlp();
+      };
+    },
     fetchExternalText(
       url: string,
       method: "GET" | "POST",

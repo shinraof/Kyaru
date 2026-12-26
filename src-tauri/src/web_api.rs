@@ -314,12 +314,18 @@ pub fn build_router_with_services(
     } else {
         get(get_library_ui_prefs_handler)
     };
+    let portable_ui_prefs_route = if opts.scope == ApiScope::Full {
+        get(get_portable_ui_prefs_handler).put(save_portable_ui_prefs_handler)
+    } else {
+        get(get_portable_ui_prefs_handler)
+    };
 
     let mut router = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/theme/system", get(get_system_theme_palette_handler))
         .route("/api/v1/library/snapshot", get(get_library_snapshot))
         .route("/api/v1/library/preferences", library_prefs_route)
+        .route("/api/v1/settings/portable-ui", portable_ui_prefs_route)
         .route("/api/v1/works", post(create_work))
         .route("/api/v1/works/import", post(apply_metadata_import))
         .route("/api/v1/works/merge", post(merge_works))
@@ -1210,8 +1216,29 @@ async fn save_library_ui_prefs_handler(
     let device_id = state.db.device_id().to_string();
     let saved = state
         .db
-        .write_internal(DbPriority::Normal, move |conn| {
+        .write(DbPriority::Normal, move |conn| {
             library::save_library_ui_prefs(conn, &device_id, &prefs)
+        })
+        .await?;
+    Ok(Json(saved))
+}
+
+async fn get_portable_ui_prefs_handler(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let prefs = state.db.read(library::load_portable_ui_prefs).await?;
+    Ok(Json(prefs))
+}
+
+async fn save_portable_ui_prefs_handler(
+    State(state): State<AppState>,
+    Json(prefs): Json<std::collections::BTreeMap<String, serde_json::Value>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let device_id = state.db.device_id().to_string();
+    let saved = state
+        .db
+        .write(DbPriority::Normal, move |conn| {
+            library::save_portable_ui_prefs(conn, &device_id, &prefs)
         })
         .await?;
     Ok(Json(saved))
@@ -4034,7 +4061,9 @@ async fn save_media_server_handler(
     State(state): State<AppState>,
     Json(input): Json<crate::media_server::SaveMediaServerInput>,
 ) -> Result<Json<crate::media_server::MediaServerSummary>, ApiError> {
-    Ok(Json(state.media_servers.save_server(input).await?))
+    let res = state.media_servers.save_server(input).await?;
+    state.sync.mark_dirty_if_opt_in(true, false).await;
+    Ok(Json(res))
 }
 
 async fn delete_media_server_handler(
@@ -4042,6 +4071,7 @@ async fn delete_media_server_handler(
     Path(server_uid): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     state.media_servers.delete_server(&server_uid).await?;
+    state.sync.mark_dirty_if_opt_in(true, false).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4056,7 +4086,9 @@ async fn sign_in_jellyfin_server_handler(
     State(state): State<AppState>,
     Json(input): Json<crate::media_server::JellyfinSignInInput>,
 ) -> Result<Json<crate::media_server::MediaServerSummary>, ApiError> {
-    Ok(Json(state.media_servers.sign_in_jellyfin(input).await?))
+    let res = state.media_servers.sign_in_jellyfin(input).await?;
+    state.sync.mark_dirty_if_opt_in(true, false).await;
+    Ok(Json(res))
 }
 
 async fn list_jellyfin_users_handler(
@@ -4083,9 +4115,9 @@ async fn complete_plex_pin_server_handler(
     State(state): State<AppState>,
     Json(input): Json<crate::media_server::CompletePlexPinServerInput>,
 ) -> Result<Json<crate::media_server::MediaServerSummary>, ApiError> {
-    Ok(Json(
-        state.media_servers.complete_plex_pin_server(input).await?,
-    ))
+    let res = state.media_servers.complete_plex_pin_server(input).await?;
+    state.sync.mark_dirty_if_opt_in(true, false).await;
+    Ok(Json(res))
 }
 
 async fn list_media_server_libraries_handler(
@@ -4228,7 +4260,9 @@ async fn save_jimaku_config_handler(
     State(state): State<AppState>,
     Json(input): Json<crate::jimaku::SaveJimakuConfigInput>,
 ) -> Result<Json<crate::jimaku::JimakuConfigSummary>, ApiError> {
-    Ok(Json(crate::jimaku::save_config(&state.db, input).await?))
+    let res = crate::jimaku::save_config(&state.db, input).await?;
+    state.sync.mark_dirty_if_opt_in(false, true).await;
+    Ok(Json(res))
 }
 
 async fn test_jimaku_connection_handler(
@@ -7196,6 +7230,7 @@ mod tests {
         assert_eq!(put_prefs.status(), StatusCode::OK);
 
         let get_prefs = full_app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -7216,6 +7251,7 @@ mod tests {
         assert_eq!(prefs_json["groupByCategory"], true);
 
         let auto_put = auto_app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("PUT")
@@ -7230,6 +7266,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(auto_put.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let put_portable_1 = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/settings/portable-ui")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "themeMode": "dark",
+                            "bookshelfPrefs": { "zoom": 120 }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_portable_1.status(), StatusCode::OK);
+
+        let put_portable_2 = full_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/settings/portable-ui")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "mokuroCatalogUrl": "https://catalog.mokuro.moe/"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_portable_2.status(), StatusCode::OK);
+
+        let get_portable = full_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/settings/portable-ui")
+                    .header("x-kyaru-api", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_portable.status(), StatusCode::OK);
+        let portable_json: serde_json::Value = serde_json::from_slice(
+            &get_portable.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(portable_json["themeMode"], "dark");
+        assert_eq!(portable_json["bookshelfPrefs"]["zoom"], 120);
+        assert_eq!(
+            portable_json["mokuroCatalogUrl"],
+            "https://catalog.mokuro.moe/"
+        );
+
+        let auto_portable_put = auto_app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/settings/portable-ui")
+                    .header("x-kyaru-api", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "themeMode": "light" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_portable_put.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     #[tokio::test]

@@ -54,6 +54,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          KYARU_GOOGLE_CLIENT_ID: ${{ secrets.KYARU_GOOGLE_CLIENT_ID }}
+          KYARU_GOOGLE_CLIENT_SECRET: ${{ secrets.KYARU_GOOGLE_CLIENT_SECRET }}
+          HOSHI_GOOGLE_CLIENT_ID: ${{ secrets.HOSHI_GOOGLE_CLIENT_ID }}
+          HOSHI_GOOGLE_CLIENT_SECRET: ${{ secrets.HOSHI_GOOGLE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
@@ -76,6 +80,10 @@ jobs:
             -e ARCH_PKGVER="${ARCH_PKGVER}" \
             -e HOST_UID="${HOST_UID}" \
             -e HOST_GID="${HOST_GID}" \
+            -e KYARU_GOOGLE_CLIENT_ID \
+            -e KYARU_GOOGLE_CLIENT_SECRET \
+            -e HOSHI_GOOGLE_CLIENT_ID \
+            -e HOSHI_GOOGLE_CLIENT_SECRET \
             -v "${PWD}:/repo:ro" \
             -v "${RUNNER_TEMP}/lindera-cache:/cache/lindera" \
             -v "${RUNNER_TEMP}/arch-cargo-cache:/cache/cargo" \
@@ -91,7 +99,7 @@ jobs:
               cp -a /repo/packaging/arch/. /build/pkg/
               sed -i "s/^pkgver=.*/pkgver=${ARCH_PKGVER}/" /build/pkg/PKGBUILD
               chown -R builder:builder /build /cache /out
-              su - builder -c "cd /build/pkg && KYARU_SRC_DIR=/build/kyaru CARGO_HOME=/cache/cargo LINDERA_BUILD_DICTIONARY_CACHE_DIR=/cache/lindera PKGEXT=.pkg.tar.zst PKGDEST=/out makepkg --noconfirm"
+              su -w KYARU_GOOGLE_CLIENT_ID,KYARU_GOOGLE_CLIENT_SECRET,HOSHI_GOOGLE_CLIENT_ID,HOSHI_GOOGLE_CLIENT_SECRET - builder -c "cd /build/pkg && KYARU_SRC_DIR=/build/kyaru CARGO_HOME=/cache/cargo LINDERA_BUILD_DICTIONARY_CACHE_DIR=/cache/lindera PKGEXT=.pkg.tar.zst PKGDEST=/out makepkg --noconfirm"
               ls -lh /out/kyaru-*.pkg.tar.zst
             '
 
@@ -171,6 +179,10 @@ jobs:
           LINDERA_BUILD_DICTIONARY_CACHE_DIR: ${{ runner.temp }}/lindera-cache
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
+          KYARU_GOOGLE_CLIENT_ID: ${{ secrets.KYARU_GOOGLE_CLIENT_ID }}
+          KYARU_GOOGLE_CLIENT_SECRET: ${{ secrets.KYARU_GOOGLE_CLIENT_SECRET }}
+          HOSHI_GOOGLE_CLIENT_ID: ${{ secrets.HOSHI_GOOGLE_CLIENT_ID }}
+          HOSHI_GOOGLE_CLIENT_SECRET: ${{ secrets.HOSHI_GOOGLE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           mkdir -p "${LINDERA_BUILD_DICTIONARY_CACHE_DIR}" release-artifacts
@@ -373,6 +385,10 @@ jobs:
       - name: Build Android release APK (arm64-v8a)
         env:
           LINDERA_BUILD_DICTIONARY_CACHE_DIR: ${{ runner.temp }}/lindera-cache
+          KYARU_GOOGLE_CLIENT_ID: ${{ secrets.KYARU_GOOGLE_CLIENT_ID }}
+          KYARU_GOOGLE_CLIENT_SECRET: ${{ secrets.KYARU_GOOGLE_CLIENT_SECRET }}
+          HOSHI_GOOGLE_CLIENT_ID: ${{ secrets.HOSHI_GOOGLE_CLIENT_ID }}
+          HOSHI_GOOGLE_CLIENT_SECRET: ${{ secrets.HOSHI_GOOGLE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           mkdir -p "${LINDERA_BUILD_DICTIONARY_CACHE_DIR}"

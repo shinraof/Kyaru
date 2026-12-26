@@ -50,27 +50,32 @@ function clampZoom(z: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(z)));
 }
 
+function parseBookshelfPrefs(raw: unknown): BookshelfPrefs | null {
+  if (!raw || typeof raw !== "object") return null;
+  const parsed = raw as Partial<BookshelfPrefs>;
+  return {
+    formatFilter:
+      parsed.formatFilter === "novel" || parsed.formatFilter === "manga"
+        ? parsed.formatFilter
+        : "all",
+    progressFilter:
+      parsed.progressFilter === "reading" ||
+      parsed.progressFilter === "unread" ||
+      parsed.progressFilter === "finished"
+        ? parsed.progressFilter
+        : "all",
+    sortBy: parsed.sortBy === "title" ? "title" : "recent",
+    gridZoom:
+      typeof parsed.gridZoom === "number" ? clampZoom(parsed.gridZoom) : 100,
+  };
+}
+
 function loadShelfPrefs(): BookshelfPrefs {
   try {
     if (typeof localStorage === "undefined") return DEFAULT_PREFS;
     const raw = localStorage.getItem(SHELF_PREFS_STORAGE_KEY);
     if (!raw) return DEFAULT_PREFS;
-    const parsed = JSON.parse(raw) as Partial<BookshelfPrefs>;
-    return {
-      formatFilter:
-        parsed.formatFilter === "novel" || parsed.formatFilter === "manga"
-          ? parsed.formatFilter
-          : "all",
-      progressFilter:
-        parsed.progressFilter === "reading" ||
-        parsed.progressFilter === "unread" ||
-        parsed.progressFilter === "finished"
-          ? parsed.progressFilter
-          : "all",
-      sortBy: parsed.sortBy === "title" ? "title" : "recent",
-      gridZoom:
-        typeof parsed.gridZoom === "number" ? clampZoom(parsed.gridZoom) : 100,
-    };
+    return parseBookshelfPrefs(JSON.parse(raw)) ?? DEFAULT_PREFS;
   } catch {
     return DEFAULT_PREFS;
   }
@@ -93,7 +98,7 @@ function isMangaWork(work: BookshelfWork): boolean {
     lower.includes("comic") ||
     lower.includes("manhwa") ||
     lower.includes("webtoon") ||
-    work.units.some((u) => u.isBound && u.surface === "manga")
+    work.units.some((u) => u.surface === "manga")
   );
 }
 
@@ -233,18 +238,37 @@ export function BookshelfView({
   const [relinkBusy, setRelinkBusy] = useState(false);
   const [relinkNotice, setRelinkNotice] = useState<string | null>(null);
 
-  const updatePrefs = useCallback((patch: Partial<BookshelfPrefs>) => {
-    setPrefs((prev) => {
-      const next: BookshelfPrefs = {
-        ...prev,
-        ...patch,
-        gridZoom:
-          patch.gridZoom !== undefined ? clampZoom(patch.gridZoom) : prev.gridZoom,
-      };
-      saveShelfPrefs(next);
-      return next;
-    });
-  }, []);
+  const updatePrefs = useCallback(
+    (patch: Partial<BookshelfPrefs>) => {
+      setPrefs((prev) => {
+        const next: BookshelfPrefs = {
+          ...prev,
+          ...patch,
+          gridZoom:
+            patch.gridZoom !== undefined ? clampZoom(patch.gridZoom) : prev.gridZoom,
+        };
+        saveShelfPrefs(next);
+        if (
+          typeof services.getPortableUiPrefs === "function" &&
+          typeof services.savePortableUiPrefs === "function"
+        ) {
+          void services
+            .getPortableUiPrefs()
+            .then((existing) =>
+              services.savePortableUiPrefs({
+                ...(existing && typeof existing === "object" ? existing : {}),
+                bookshelfPrefs: next,
+              }),
+            )
+            .catch(() => {
+              // Non-fatal portable UI prefs sync failure
+            });
+        }
+        return next;
+      });
+    },
+    [services],
+  );
 
   const loadBookshelf = useCallback(async () => {
     setError(null);
@@ -261,6 +285,27 @@ export function BookshelfView({
   useEffect(() => {
     void loadBookshelf();
   }, [loadBookshelf, refreshNonce]);
+
+  useEffect(() => {
+    if (typeof services.getPortableUiPrefs !== "function") return;
+    let cancelled = false;
+    void services
+      .getPortableUiPrefs()
+      .then((remote) => {
+        if (cancelled || !remote || typeof remote !== "object") return;
+        const parsed = parseBookshelfPrefs(remote.bookshelfPrefs);
+        if (parsed) {
+          saveShelfPrefs(parsed);
+          setPrefs(parsed);
+        }
+      })
+      .catch(() => {
+        // Non-fatal portable UI prefs hydration failure
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [services, refreshNonce]);
 
   const selectedSeries = useMemo(
     () =>
@@ -445,16 +490,49 @@ export function BookshelfView({
               </p>
             )}
             <div className="flex flex-wrap items-center gap-3 pt-1">
-              <button
-                type="button"
-                onClick={() =>
-                  onOpenReader(selectedSeries.uid, selectedSeries.resumeUnitUid)
-                }
-                className="inline-flex h-10 items-center gap-2 rounded-full bg-[var(--m3-primary)] px-5 text-xs font-semibold text-[var(--m3-on-primary)] shadow-md transition hover:opacity-90 cursor-pointer"
-              >
-                <Play className="h-3.5 w-3.5" />
-                <span>Read {selectedSeries.resumeUnitLabel}</span>
-              </button>
+              {(() => {
+                const heroUnit =
+                  selectedSeries.units.find(
+                    (u) => u.uid === selectedSeries.resumeUnitUid,
+                  ) ??
+                  selectedSeries.units[0] ??
+                  null;
+                const heroBound = Boolean(heroUnit?.isBound);
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (heroUnit && !heroBound) {
+                        setBindTarget({
+                          work: {
+                            uid: selectedSeries.uid,
+                            title: selectedSeries.title,
+                          },
+                          unit: heroUnit,
+                        });
+                      } else {
+                        onOpenReader(
+                          selectedSeries.uid,
+                          selectedSeries.resumeUnitUid,
+                        );
+                      }
+                    }}
+                    className="inline-flex h-10 items-center gap-2 rounded-full bg-[var(--m3-primary)] px-5 text-xs font-semibold text-[var(--m3-on-primary)] shadow-md transition hover:opacity-90 cursor-pointer"
+                  >
+                    {heroUnit && !heroBound ? (
+                      <>
+                        <Link2 className="h-3.5 w-3.5" />
+                        <span>Bind file ({selectedSeries.resumeUnitLabel})</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="h-3.5 w-3.5" />
+                        <span>Read {selectedSeries.resumeUnitLabel}</span>
+                      </>
+                    )}
+                  </button>
+                );
+              })()}
               <span className="text-xs text-[var(--m3-on-surface-variant)]">
                 Progress: {formatBookshelfSummary(selectedSeries)}
               </span>
@@ -836,6 +914,12 @@ export function BookshelfView({
             {filteredBooks.map((book) => {
               const isSingle = book.units.length <= 1;
               const singleUnit = isSingle ? book.units[0] ?? null : null;
+              const isSyncedUnbound =
+                book.units.length > 0 &&
+                book.units.every((u) => !u.isBound && u.assetBadge === "Bind file");
+              const singleNeedsBind = Boolean(
+                isSingle && singleUnit && !singleUnit.isBound,
+              );
               const effectivePct = isSingle && singleUnit
                 ? effectiveUnitPercent(singleUnit)
                 : effectiveWorkPercent(book);
@@ -845,16 +929,20 @@ export function BookshelfView({
               const topBadge = book.isFinished
                 ? "Finished"
                 : isSingle
-                  ? ""
+                  ? isSyncedUnbound
+                    ? "Bind file"
+                    : ""
                   : isMangaWork(book)
                     ? `${book.units.length} vols`
                     : `${book.units.length} books`;
               const hoverLabel = isSingle
-                ? book.isFinished
-                  ? "Read again"
-                  : effectivePct > 0
-                    ? `Read · ${Math.max(1, Math.round(effectivePct))}%`
-                    : "Read"
+                ? singleNeedsBind
+                  ? "Bind file"
+                  : book.isFinished
+                    ? "Read again"
+                    : effectivePct > 0
+                      ? `Read · ${Math.max(1, Math.round(effectivePct))}%`
+                      : "Read"
                 : "Open Bookshelf";
               const progressSummary = formatBookshelfSummary(book);
 
@@ -894,7 +982,9 @@ export function BookshelfView({
                           className={`absolute left-2.5 top-2.5 rounded-full px-2.5 py-0.5 text-xs font-semibold backdrop-blur-md ${
                             book.isFinished
                               ? "bg-emerald-500/85 text-white"
-                              : "bg-black/65 text-white"
+                              : isSyncedUnbound && isSingle
+                                ? "bg-black/60 text-white/90"
+                                : "bg-black/65 text-white"
                           }`}
                         >
                           {topBadge}
@@ -902,7 +992,11 @@ export function BookshelfView({
                       )}
                       <div className="pointer-events-none absolute inset-x-3 bottom-5 flex translate-y-1.5 items-center justify-center opacity-0 transition-all duration-200 group-hover:translate-y-0 group-hover:opacity-100">
                         <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-3.5 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] shadow-lg">
-                          <Play className="h-3.5 w-3.5" />
+                          {singleNeedsBind ? (
+                            <Link2 className="h-3.5 w-3.5" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5" />
+                          )}
                           <span>{hoverLabel}</span>
                         </span>
                       </div>

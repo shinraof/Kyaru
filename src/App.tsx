@@ -21,7 +21,11 @@ import {
   TelemetrySettingsModal,
   type SettingsTab,
 } from "./settings/TelemetrySettingsModal";
-import { ThemeProvider, useTheme } from "./theme/ThemeContext";
+import {
+  ThemeProvider,
+  parseKyaruThemeId,
+  useTheme,
+} from "./theme/ThemeContext";
 import { WatchView } from "./watch/WatchView";
 
 type AppTab = "collection" | "watch" | "dashboard";
@@ -50,7 +54,7 @@ export default function App() {
 }
 
 function AppShell({ services }: { services: AppServices }) {
-  const { mode, toggleMode } = useTheme();
+  const { mode, setTheme, toggleMode } = useTheme();
   const [activeTab, setActiveTab] = useState<AppTab>("collection");
   const [statsSubTab, setStatsSubTab] = useState<StatsTabId>("overview");
   const [showSettings, setShowSettings] = useState(false);
@@ -118,6 +122,82 @@ function AppShell({ services }: { services: AppServices }) {
       window.clearInterval(interval);
     };
   }, [services]);
+
+  useEffect(() => {
+    if (typeof services.subscribeDataChanged !== "function") return;
+    let active = true;
+    let unsub: (() => void) | null = null;
+    void services
+      .subscribeDataChanged(() => {
+        if (active) {
+          setRefreshNonce((n) => n + 1);
+        }
+      })
+      .then((fn) => {
+        if (active) {
+          unsub = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [services]);
+
+  useEffect(() => {
+    if (typeof services.getPortableUiPrefs !== "function") return;
+    let active = true;
+    void services
+      .getPortableUiPrefs()
+      .then((prefs) => {
+        if (!active || !prefs || typeof prefs !== "object") return;
+        const nextTheme = parseKyaruThemeId(prefs.themeMode);
+        if (nextTheme) {
+          setTheme(nextTheme, { persistPortable: false });
+        }
+        if (typeof localStorage === "undefined") return;
+        try {
+          if (prefs.bookshelfPrefs && typeof prefs.bookshelfPrefs === "object") {
+            localStorage.setItem(
+              "kyaru:bookshelf:prefs:v1",
+              JSON.stringify(prefs.bookshelfPrefs),
+            );
+          }
+          if (prefs.epubChromePrefs && typeof prefs.epubChromePrefs === "object") {
+            localStorage.setItem(
+              "kyaru-epub-ui-prefs-v1",
+              JSON.stringify(prefs.epubChromePrefs),
+            );
+          }
+          if (prefs.mangaChromePrefs && typeof prefs.mangaChromePrefs === "object") {
+            localStorage.setItem(
+              "kyaru-manga-ui-prefs-v1",
+              JSON.stringify(prefs.mangaChromePrefs),
+            );
+          }
+          if (
+            typeof prefs.mokuroCatalogUrl === "string" &&
+            prefs.mokuroCatalogUrl.trim()
+          ) {
+            localStorage.setItem(
+              "kyaru:mokuro:catalogBaseUrl:v1",
+              prefs.mokuroCatalogUrl.trim(),
+            );
+          }
+        } catch {
+          // Non-fatal localStorage write failure
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [services, refreshNonce, setTheme]);
 
   useEffect(() => {
     const handleDocumentClick = (e: MouseEvent) => {

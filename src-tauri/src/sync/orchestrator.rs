@@ -22,13 +22,14 @@ use super::google_drive::{
 };
 use super::local_folder::LocalFolderTransport;
 use super::merge::{
-    apply_conflict_resolutions, remap_event_payload, three_way_merge, EntityUidRemap, MergeOutcome,
-    SyncConflict, SyncConflictResolution,
+    apply_conflict_resolutions, remap_event_payload, three_way_merge_with_options, EntityUidRemap,
+    MergeOutcome, SyncConflict, SyncConflictResolution,
 };
 use super::snapshot::{
-    build_incremental_event_chunks, capture_aggregate_snapshot_conn, compress_json_gzip,
-    decompress_json_gzip, load_local_events_conn, materialize_snapshot_to_db_conn,
-    AggregateSnapshot, EventChunkPayload, SyncManifest, SYNC_PROTOCOL_VERSION,
+    allowed_sync_setting_keys, build_incremental_event_chunks,
+    capture_aggregate_snapshot_conn_with_options, compress_json_gzip, decompress_json_gzip,
+    load_local_events_conn, materialize_snapshot_to_db_conn_with_options, AggregateSnapshot,
+    EventChunkPayload, SyncManifest, SyncSettingsOptions, SYNC_PROTOCOL_VERSION,
 };
 use super::transport::{RemoteFileMeta, SyncError, SyncTransport};
 
@@ -60,6 +61,19 @@ struct StoredSyncConfig {
     pub sync_covers: bool,
     #[serde(default)]
     pub auto_sync_interval_minutes: u32,
+    #[serde(default)]
+    pub sync_media_servers: bool,
+    #[serde(default)]
+    pub sync_jimaku: bool,
+}
+
+impl StoredSyncConfig {
+    fn settings_options(&self) -> SyncSettingsOptions {
+        SyncSettingsOptions {
+            sync_media_servers: self.sync_media_servers,
+            sync_jimaku: self.sync_jimaku,
+        }
+    }
 }
 
 fn default_profile_id() -> String {
@@ -79,6 +93,8 @@ impl Default for StoredSyncConfig {
             local_folder_path: String::new(),
             sync_covers: true,
             auto_sync_interval_minutes: 0,
+            sync_media_servers: false,
+            sync_jimaku: false,
         }
     }
 }
@@ -92,6 +108,10 @@ pub struct SyncConfig {
     pub local_folder_path: String,
     pub sync_covers: bool,
     pub auto_sync_interval_minutes: u32,
+    #[serde(default)]
+    pub sync_media_servers: bool,
+    #[serde(default)]
+    pub sync_jimaku: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +127,10 @@ pub struct SyncConfigUpdate {
     pub sync_covers: bool,
     #[serde(default)]
     pub auto_sync_interval_minutes: u32,
+    #[serde(default)]
+    pub sync_media_servers: bool,
+    #[serde(default)]
+    pub sync_jimaku: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +178,12 @@ pub struct SyncRunResult {
     pub pulled_chunks: usize,
     pub pushed_chunks: usize,
     pub invalidated_dates: Vec<String>,
+    #[serde(default)]
+    pub local_changed: bool,
+    #[serde(default)]
+    pub pulled_works: usize,
+    #[serde(default)]
+    pub pulled_sessions: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,7 +294,38 @@ fn normalize_stored_config(update: &SyncConfigUpdate) -> Result<StoredSyncConfig
         local_folder_path: update.local_folder_path.trim().to_string(),
         sync_covers: update.sync_covers,
         auto_sync_interval_minutes: update.auto_sync_interval_minutes,
+        sync_media_servers: update.sync_media_servers,
+        sync_jimaku: update.sync_jimaku,
     })
+}
+
+fn count_pulled_works_and_sessions(
+    local: &AggregateSnapshot,
+    merged: &AggregateSnapshot,
+) -> (usize, usize) {
+    let mut pulled_works = 0usize;
+    let mut pulled_sessions = 0usize;
+    for (w_uid, m_work) in &merged.works {
+        match local.works.get(w_uid) {
+            None => {
+                pulled_works += 1;
+                pulled_sessions += m_work.sessions.len();
+            }
+            Some(l_work) => {
+                if l_work != m_work {
+                    pulled_works += 1;
+                }
+                for (s_uid, m_sess) in &m_work.sessions {
+                    match l_work.sessions.get(s_uid) {
+                        None => pulled_sessions += 1,
+                        Some(l_sess) if l_sess != m_sess => pulled_sessions += 1,
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    (pulled_works, pulled_sessions)
 }
 
 fn manifest_key(profile_id: &str) -> String {
@@ -303,6 +364,7 @@ struct SharedSyncCoord {
     auto_notify: tokio::sync::Notify,
     auto_started: std::sync::atomic::AtomicBool,
     gdrive_auth_runtime: Arc<Mutex<GoogleDriveAuthRuntime>>,
+    app_handle: std::sync::Mutex<Option<tauri::AppHandle>>,
 }
 
 fn shared_sync_coord(app_data_dir: &Path) -> Arc<SharedSyncCoord> {
@@ -319,6 +381,7 @@ fn shared_sync_coord(app_data_dir: &Path) -> Arc<SharedSyncCoord> {
                 auto_notify: tokio::sync::Notify::new(),
                 auto_started: std::sync::atomic::AtomicBool::new(false),
                 gdrive_auth_runtime: Arc::new(Mutex::new(GoogleDriveAuthRuntime::default())),
+                app_handle: StdMutex::new(None),
             })
         })
         .clone()
@@ -339,6 +402,27 @@ impl SyncController {
             telemetry,
             coord,
             gdrive_endpoints: None,
+        }
+    }
+
+    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
+        if let Ok(mut guard) = self.coord.app_handle.lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    fn app_handle(&self) -> Option<tauri::AppHandle> {
+        self.coord
+            .app_handle
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    fn emit_sync_completed(&self) {
+        if let Some(app) = self.app_handle() {
+            use tauri::Emitter;
+            let _ = app.emit("kyaru://sync-completed", ());
         }
     }
 
@@ -571,6 +655,8 @@ impl SyncController {
                 local_folder_path: cfg.local_folder_path,
                 sync_covers: cfg.sync_covers,
                 auto_sync_interval_minutes: cfg.auto_sync_interval_minutes,
+                sync_media_servers: cfg.sync_media_servers,
+                sync_jimaku: cfg.sync_jimaku,
             },
             state,
             dirty,
@@ -587,6 +673,14 @@ impl SyncController {
         self.compute_status().await
     }
 
+    pub async fn mark_dirty_if_opt_in(&self, media_servers: bool, jimaku: bool) {
+        if let Ok((cfg, _)) = self.load_config().await {
+            if (media_servers && cfg.sync_media_servers) || (jimaku && cfg.sync_jimaku) {
+                let _ = self.db.set_sync_dirty_persisted().await;
+            }
+        }
+    }
+
     pub async fn update_google_drive_oauth_config(
         &self,
         update: GoogleDriveOAuthConfigUpdate,
@@ -596,15 +690,67 @@ impl SyncController {
         self.compute_status().await
     }
 
+    async fn auto_enable_google_drive_after_oauth(&self) -> Result<(), SyncError> {
+        let _guard = self.coord.lock.lock().await;
+        let (mut cfg, _) = self.load_config().await?;
+        if cfg.transport_kind == SyncTransportKind::Disabled || !cfg.enabled {
+            cfg.transport_kind = SyncTransportKind::GoogleDrive;
+            cfg.enabled = true;
+            let cfg_json = serde_json::to_string(&cfg)
+                .map_err(|e| SyncError::Validation(format!("Serialize config failed: {e}")))?;
+            self.db
+                .write_internal(DbPriority::High, move |conn| {
+                    let tx = conn.transaction()?;
+                    let now = Utc::now().timestamp_millis();
+                    let device_id: String = tx
+                        .query_row(
+                            "SELECT value FROM settings WHERE key = 'device_id'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_else(|_| "local".to_string());
+                    tx.execute(
+                        "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(key) DO UPDATE SET
+                           value = excluded.value,
+                           updated_at = excluded.updated_at,
+                           updated_by_device_id = excluded.updated_by_device_id",
+                        params![SETTINGS_SYNC_CONFIG, cfg_json, now, device_id],
+                    )?;
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await?;
+            let mut meta = self.read_runtime_meta();
+            meta.last_error = None;
+            meta.incompatible_remote = false;
+            let _ = self.write_runtime_meta(&meta);
+            self.coord.auto_notify.notify_one();
+        }
+        Ok(())
+    }
+
     pub async fn start_google_drive_auth(
         &self,
         open_browser: bool,
     ) -> Result<GoogleDriveAuthStartResult, SyncError> {
-        google_drive::start_auth_flow(
+        let ctrl_for_cb = self.clone();
+        let on_connected: google_drive::OnConnectedCallback = Arc::new(move || {
+            let ctrl = ctrl_for_cb.clone();
+            Box::pin(async move {
+                if let Err(e) = ctrl.auto_enable_google_drive_after_oauth().await {
+                    eprintln!("[kyaru-sync] auto-enable Google Drive after OAuth failed: {e}");
+                }
+            })
+        });
+        google_drive::start_auth_flow_with_hooks(
             self.google_drive_auth_path(),
             self.coord.gdrive_auth_runtime.clone(),
             self.google_drive_endpoints(),
             open_browser,
+            self.app_handle(),
+            Some(on_connected),
         )
         .await
     }
@@ -628,6 +774,7 @@ impl SyncController {
 
     pub async fn update_config(&self, update: SyncConfigUpdate) -> Result<SyncStatus, SyncError> {
         let _guard = self.coord.lock.lock().await;
+        let (prev_cfg, _) = self.load_config().await?;
         let normalized = normalize_stored_config(&update)?;
         if normalized.enabled
             && normalized.transport_kind == SyncTransportKind::LocalFolder
@@ -637,6 +784,11 @@ impl SyncController {
                 "Local folder path is required for folder sync".into(),
             ));
         }
+
+        let opt_in_changed = prev_cfg.sync_media_servers != normalized.sync_media_servers
+            || prev_cfg.sync_jimaku != normalized.sync_jimaku;
+        let opt_in_enabled = (!prev_cfg.sync_media_servers && normalized.sync_media_servers)
+            || (!prev_cfg.sync_jimaku && normalized.sync_jimaku);
 
         let cfg_json = serde_json::to_string(&normalized)
             .map_err(|e| SyncError::Validation(format!("Serialize config failed: {e}")))?;
@@ -666,12 +818,18 @@ impl SyncController {
             })
             .await?;
 
+        if opt_in_enabled {
+            let _ = self.db.set_sync_dirty_persisted().await;
+        }
+
         let mut meta = self.read_runtime_meta();
         meta.last_error = None;
         meta.incompatible_remote = false;
         if meta.profile_id != normalized.profile_id {
             meta.profile_id = normalized.profile_id.clone();
             meta.remote_generation = None;
+            meta.last_snapshot_sha256 = None;
+        } else if opt_in_changed {
             meta.last_snapshot_sha256 = None;
         }
         let _ = self.write_runtime_meta(&meta);
@@ -840,6 +998,9 @@ impl SyncController {
                     pulled_chunks: 0,
                     pushed_chunks: 0,
                     invalidated_dates: Vec::new(),
+                    local_changed: false,
+                    pulled_works: 0,
+                    pulled_sessions: 0,
                 });
             }
             if pending.phase == PendingSyncPhase::ApplyingLocal {
@@ -851,6 +1012,7 @@ impl SyncController {
         if !cfg.enabled || cfg.transport_kind == SyncTransportKind::Disabled {
             return Err(SyncError::Validation("Sync is disabled".into()));
         }
+        let settings_opts = cfg.settings_options();
         let transport = self.build_transport(&cfg)?;
 
         for attempt in 0..MAX_CAS_RETRIES {
@@ -876,6 +1038,9 @@ impl SyncController {
                             pulled_chunks: 0,
                             pushed_chunks: 0,
                             invalidated_dates: Vec::new(),
+                            local_changed: false,
+                            pulled_works: 0,
+                            pulled_sessions: 0,
                         });
                     }
                 }
@@ -891,8 +1056,12 @@ impl SyncController {
             let (local_snapshot, local_events) = self
                 .db
                 .read(move |conn| {
-                    let snap = capture_aggregate_snapshot_conn(conn, existing_chunk_index)
-                        .map_err(|e| DbError::Validation(e.to_string()))?;
+                    let snap = capture_aggregate_snapshot_conn_with_options(
+                        conn,
+                        existing_chunk_index,
+                        settings_opts,
+                    )
+                    .map_err(|e| DbError::Validation(e.to_string()))?;
                     let evs = load_local_events_conn(conn)
                         .map_err(|e| DbError::Validation(e.to_string()))?;
                     Ok((snap, evs))
@@ -900,10 +1069,11 @@ impl SyncController {
                 .await?;
 
             let outcome = if let Some(ref rem_snap) = remote_snapshot {
-                three_way_merge(
+                three_way_merge_with_options(
                     base_opt.as_ref().map(|b| &b.snapshot),
                     &local_snapshot,
                     rem_snap,
+                    settings_opts,
                 )
             } else {
                 MergeOutcome {
@@ -943,6 +1113,9 @@ impl SyncController {
                     pulled_chunks: 0,
                     pushed_chunks: 0,
                     invalidated_dates: Vec::new(),
+                    local_changed: false,
+                    pulled_works: 0,
+                    pulled_sessions: 0,
                 });
             }
 
@@ -959,6 +1132,7 @@ impl SyncController {
                     remote_snapshot.as_ref(),
                     captured_gen,
                     cfg.sync_covers,
+                    settings_opts,
                 )
                 .await
             {
@@ -1020,6 +1194,9 @@ impl SyncController {
                 pulled_chunks: 0,
                 pushed_chunks: 0,
                 invalidated_dates: Vec::new(),
+                local_changed: false,
+                pulled_works: 0,
+                pulled_sessions: 0,
             });
         }
 
@@ -1040,15 +1217,20 @@ impl SyncController {
         if !cfg.enabled || cfg.transport_kind == SyncTransportKind::Disabled {
             return Err(SyncError::Validation("Sync is disabled".into()));
         }
+        let settings_opts = cfg.settings_options();
         let transport = self.build_transport(&cfg)?;
 
         for attempt in 0..MAX_CAS_RETRIES {
             let captured_gen = self.db.write_generation();
             let (live_local_snapshot, live_events) = self
                 .db
-                .read(|conn| {
-                    let snap = capture_aggregate_snapshot_conn(conn, BTreeMap::new())
-                        .map_err(|e| DbError::Validation(e.to_string()))?;
+                .read(move |conn| {
+                    let snap = capture_aggregate_snapshot_conn_with_options(
+                        conn,
+                        BTreeMap::new(),
+                        settings_opts,
+                    )
+                    .map_err(|e| DbError::Validation(e.to_string()))?;
                     let evs = load_local_events_conn(conn)
                         .map_err(|e| DbError::Validation(e.to_string()))?;
                     Ok((snap, evs))
@@ -1063,10 +1245,11 @@ impl SyncController {
 
             let mut combined_remap = resolved_outcome.uid_remap.clone();
             let final_outcome = if live_local_snapshot != pending.local_baseline {
-                let rebased = three_way_merge(
+                let rebased = three_way_merge_with_options(
                     Some(&pending.local_baseline),
                     &live_local_snapshot,
                     &resolved_outcome.merged,
+                    settings_opts,
                 );
                 if !rebased.conflicts.is_empty() {
                     let next_pending = PendingSyncState {
@@ -1094,6 +1277,9 @@ impl SyncController {
                         pulled_chunks: 0,
                         pushed_chunks: 0,
                         invalidated_dates: Vec::new(),
+                        local_changed: false,
+                        pulled_works: 0,
+                        pulled_sessions: 0,
                     });
                 }
                 for (k, v) in rebased.uid_remap.work_uid_map {
@@ -1123,10 +1309,11 @@ impl SyncController {
             let (publish_outcome, publish_remote_snap, publish_manifest, publish_etag) =
                 if remote_changed_during_resolve {
                     if let Some(ref new_rem_snap) = latest_remote_snap {
-                        let remerged = three_way_merge(
+                        let remerged = three_way_merge_with_options(
                             pending.remote_snapshot.as_ref(),
                             &final_outcome.merged,
                             new_rem_snap,
+                            settings_opts,
                         );
                         if !remerged.conflicts.is_empty() {
                             let next_pending = PendingSyncState {
@@ -1154,6 +1341,9 @@ impl SyncController {
                                 pulled_chunks: 0,
                                 pushed_chunks: 0,
                                 invalidated_dates: Vec::new(),
+                                local_changed: false,
+                                pulled_works: 0,
+                                pulled_sessions: 0,
                             });
                         }
                         let mut remap_merged = final_outcome.uid_remap;
@@ -1213,6 +1403,7 @@ impl SyncController {
                     publish_remote_snap.as_ref(),
                     captured_gen,
                     cfg.sync_covers,
+                    settings_opts,
                 )
                 .await
             {
@@ -1233,6 +1424,7 @@ impl SyncController {
     pub async fn replace_local_from_remote(&self) -> Result<SyncRunResult, SyncError> {
         let _guard = self.coord.lock.lock().await;
         let (cfg, device_id) = self.load_config().await?;
+        let settings_opts = cfg.settings_options();
         let transport = self.build_transport(&cfg)?;
 
         let (remote_manifest, _remote_etag, remote_snapshot) =
@@ -1273,17 +1465,21 @@ impl SyncController {
         })
         .map_err(|e| SyncError::Transport(format!("Commit marker serialize failed: {e}")))?;
 
+        let pulled_works = snapshot.works.len();
+        let pulled_sessions: usize = snapshot.works.values().map(|w| w.sessions.len()).sum();
+
         let snap_clone = snapshot.clone();
         let db_for_gen = self.db.clone();
         let (invalidated_dates, captured_gen) = self
             .db
             .write_internal(DbPriority::High, move |conn| {
-                let dates = materialize_snapshot_to_db_conn(
+                let dates = materialize_snapshot_to_db_conn_with_options(
                     conn,
                     &snap_clone,
                     &chunk_events,
                     Some(&marker_json),
                     true,
+                    settings_opts,
                 )
                 .map_err(|e| DbError::Validation(e.to_string()))?;
                 Ok((dates, db_for_gen.write_generation()))
@@ -1306,10 +1502,7 @@ impl SyncController {
 
         self.prune_unreferenced_covers().await;
         self.telemetry.reset_cache();
-        let db_bg = self.db.clone();
-        tokio::spawn(async move {
-            let _ = rebuild_stale_rollups(&db_bg).await;
-        });
+        let _ = rebuild_stale_rollups(&self.db).await;
         if let Some(worker) = self.telemetry.nlp_worker() {
             worker.spawn_drain_untokenized();
         }
@@ -1332,6 +1525,8 @@ impl SyncController {
             last_error: None,
         })?;
 
+        self.emit_sync_completed();
+
         let status = self.compute_status().await?;
         Ok(SyncRunResult {
             status,
@@ -1340,12 +1535,16 @@ impl SyncController {
             pulled_chunks,
             pushed_chunks: 0,
             invalidated_dates,
+            local_changed: true,
+            pulled_works,
+            pulled_sessions,
         })
     }
 
     pub async fn force_publish_local(&self) -> Result<SyncRunResult, SyncError> {
         let _guard = self.coord.lock.lock().await;
         let (cfg, device_id) = self.load_config().await?;
+        let settings_opts = cfg.settings_options();
         let transport = self.build_transport(&cfg)?;
 
         // Always create an atomic emergency ZIP backup before force-overwriting remote state.
@@ -1383,9 +1582,13 @@ impl SyncController {
         let captured_gen = self.db.write_generation();
         let (mut local_snapshot, local_events) = self
             .db
-            .read(|conn| {
-                let snap = capture_aggregate_snapshot_conn(conn, BTreeMap::new())
-                    .map_err(|e| DbError::Validation(e.to_string()))?;
+            .read(move |conn| {
+                let snap = capture_aggregate_snapshot_conn_with_options(
+                    conn,
+                    BTreeMap::new(),
+                    settings_opts,
+                )
+                .map_err(|e| DbError::Validation(e.to_string()))?;
                 let evs = load_local_events_conn(conn)
                     .map_err(|e| DbError::Validation(e.to_string()))?;
                 Ok((snap, evs))
@@ -1460,6 +1663,9 @@ impl SyncController {
             pulled_chunks: 0,
             pushed_chunks,
             invalidated_dates: Vec::new(),
+            local_changed: false,
+            pulled_works: 0,
+            pulled_sessions: 0,
         })
     }
 
@@ -1767,6 +1973,7 @@ impl SyncController {
         remote_snapshot: Option<&AggregateSnapshot>,
         captured_gen: u64,
         sync_covers: bool,
+        settings_opts: SyncSettingsOptions,
     ) -> Result<SyncRunResult, SyncError> {
         let mut merged_snapshot = outcome.merged;
         let uid_remap = outcome.uid_remap;
@@ -1797,11 +2004,28 @@ impl SyncController {
         merged_snapshot.event_chunk_index = next_chunk_index;
 
         // 4. Materialize merged snapshot + newly pulled/remapped events into SQLite atomically if changed.
+        let allowed_keys = allowed_sync_setting_keys(settings_opts);
+        let settings_changed = allowed_keys
+            .iter()
+            .any(|k| local_snapshot.settings.get(*k) != merged_snapshot.settings.get(*k));
+        let snapshot_data_changed = local_snapshot.works != merged_snapshot.works
+            || local_snapshot.tags != merged_snapshot.tags
+            || local_snapshot.goals != merged_snapshot.goals
+            || settings_changed
+            || local_snapshot.sync_tombstones != merged_snapshot.sync_tombstones
+            || local_snapshot.cover_blobs != merged_snapshot.cover_blobs;
         let local_changed = remote_snapshot.is_some()
-            && (*local_snapshot != merged_snapshot
+            && (snapshot_data_changed
                 || pulled_chunks > 0
+                || combined_events != *local_events
                 || remapped
                 || !uid_remap.is_empty());
+
+        let (pulled_works, pulled_sessions) = if local_changed {
+            count_pulled_works_and_sessions(local_snapshot, &merged_snapshot)
+        } else {
+            (0, 0)
+        };
 
         let mut invalidated_dates = Vec::new();
         if local_changed {
@@ -1828,12 +2052,13 @@ impl SyncController {
                             "Local database changed during sync; retrying merge".into(),
                         ));
                     }
-                    materialize_snapshot_to_db_conn(
+                    materialize_snapshot_to_db_conn_with_options(
                         conn,
                         &snap_for_db,
                         &events_for_db,
                         Some(&marker_json),
                         false,
+                        settings_opts,
                     )
                     .map_err(|e| DbError::Validation(e.to_string()))
                 })
@@ -1874,10 +2099,7 @@ impl SyncController {
 
             self.prune_unreferenced_covers().await;
             self.telemetry.reset_cache();
-            let db_bg = self.db.clone();
-            tokio::spawn(async move {
-                let _ = rebuild_stale_rollups(&db_bg).await;
-            });
+            let _ = rebuild_stale_rollups(&self.db).await;
             if let Some(worker) = self.telemetry.nlp_worker() {
                 worker.spawn_drain_untokenized();
             }
@@ -1952,6 +2174,10 @@ impl SyncController {
             last_error: None,
         })?;
 
+        if local_changed {
+            self.emit_sync_completed();
+        }
+
         let status = self.compute_status().await?;
         Ok(SyncRunResult {
             status,
@@ -1960,6 +2186,9 @@ impl SyncController {
             pulled_chunks,
             pushed_chunks,
             invalidated_dates,
+            local_changed,
+            pulled_works,
+            pulled_sessions,
         })
     }
 
@@ -2118,6 +2347,7 @@ mod tests {
     use image::{ImageBuffer, ImageFormat, Rgba};
     use tempfile::tempdir;
 
+    use super::super::snapshot::capture_aggregate_snapshot_conn;
     use super::*;
     use crate::db::library::{create_work, get_library_snapshot, get_work_detail, update_work};
     use crate::db::models::{
@@ -2155,6 +2385,8 @@ mod tests {
                 local_folder_path: sync_folder.to_string_lossy().to_string(),
                 sync_covers: true,
                 auto_sync_interval_minutes: 0,
+                sync_media_servers: false,
+                sync_jimaku: false,
             })
             .await
             .unwrap();
@@ -2708,6 +2940,8 @@ mod tests {
                     local_folder_path: sync_dir.path().to_string_lossy().to_string(),
                     sync_covers: true,
                     auto_sync_interval_minutes: 0,
+                    sync_media_servers: false,
+                    sync_jimaku: false,
                 })
                 .await
                 .unwrap();
@@ -2865,6 +3099,8 @@ mod tests {
                 local_folder_path: sync_dir.path().to_string_lossy().to_string(),
                 sync_covers: true,
                 auto_sync_interval_minutes: 5,
+                sync_media_servers: false,
+                sync_jimaku: false,
             })
             .await
             .unwrap();
@@ -3126,6 +3362,8 @@ mod tests {
                 local_folder_path: String::new(),
                 sync_covers: true,
                 auto_sync_interval_minutes: 0,
+                sync_media_servers: false,
+                sync_jimaku: false,
             })
             .await
             .unwrap();
@@ -3141,6 +3379,8 @@ mod tests {
                 local_folder_path: String::new(),
                 sync_covers: false,
                 auto_sync_interval_minutes: 0,
+                sync_media_servers: false,
+                sync_jimaku: false,
             })
             .await
             .unwrap();
@@ -3152,6 +3392,8 @@ mod tests {
                 local_folder_path: String::new(),
                 sync_covers: false,
                 auto_sync_interval_minutes: 0,
+                sync_media_servers: false,
+                sync_jimaku: false,
             })
             .await
             .unwrap();
@@ -3187,6 +3429,9 @@ mod tests {
         let pull1 = ctrl_b.run_sync().await.unwrap();
         assert_eq!(pull1.pushed_generation, None);
         assert_eq!(pull1.pulled_chunks, 1);
+        assert!(pull1.local_changed);
+        assert_eq!(pull1.pulled_works, 1);
+        assert_eq!(pull1.pulled_sessions, 1);
         assert!(covers_b.list_all_covers().unwrap().is_empty());
 
         let has_work_b: bool = db_b
@@ -3210,6 +3455,8 @@ mod tests {
                 local_folder_path: String::new(),
                 sync_covers: true,
                 auto_sync_interval_minutes: 0,
+                sync_media_servers: false,
+                sync_jimaku: false,
             })
             .await
             .unwrap();
@@ -3221,6 +3468,8 @@ mod tests {
                 local_folder_path: String::new(),
                 sync_covers: true,
                 auto_sync_interval_minutes: 0,
+                sync_media_servers: false,
+                sync_jimaku: false,
             })
             .await
             .unwrap();
@@ -3244,5 +3493,389 @@ mod tests {
         ctrl_b.run_sync().await.unwrap();
         let covers_after = covers_b.list_all_covers().unwrap();
         assert!(covers_after.iter().any(|(sha, _, _)| sha == &cover_sha));
+    }
+
+    #[tokio::test]
+    async fn syncs_all_portable_preferences_across_two_devices() {
+        let sync_dir = tempdir().unwrap();
+        let dev_a = TestDevice::new(sync_dir.path()).await;
+        let dev_b = TestDevice::new(sync_dir.path()).await;
+
+        let portable_settings: &[(&str, &str)] = &[
+            ("epub_strip_publisher_tags", "false"),
+            ("epub_custom_strip_patterns", "[\"【限定版】\"]"),
+            (
+                "library_ui_prefs",
+                r#"{"viewMode":"list","gridZoom":125,"includeArchived":true,"groupByCategory":false,"sortConfig":null}"#,
+            ),
+            ("goal_custom_meta_v1", r#"{"g-1":{"notes":"JLPT N1"}}"#),
+            ("watch_mining.audio_pad_start_ms", "250"),
+            ("watch_mining.audio_pad_end_ms", "300"),
+            ("watch_mining.audio_format", "opus"),
+            ("watch_mining.screenshot_mode", "animated_avif"),
+            ("watch_mining.animated_avif_fps", "12"),
+            ("watch_mining.animated_avif_max_width", "640"),
+            ("watch_mining.animated_avif_max_duration_sec", "6"),
+            ("watch_mining.picture_field", "Picture"),
+            ("watch_mining.sentence_audio_field", "SentenceAudio"),
+            ("watch_mining.sentence_field", "Sentence"),
+            ("watch_mining.update_last_card_overwrite", "true"),
+            (
+                "ui_portable_prefs_v1",
+                r#"{"bookshelfPrefs":{"zoom":115},"themeMode":"dark"}"#,
+            ),
+        ];
+
+        dev_a
+            .db
+            .write(DbPriority::High, move |conn| {
+                for (k, v) in portable_settings {
+                    conn.execute(
+                        "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
+                         VALUES (?1, ?2, 5000, 'dev-a')
+                         ON CONFLICT(key) DO UPDATE SET
+                           value = excluded.value,
+                           updated_at = excluded.updated_at,
+                           updated_by_device_id = excluded.updated_by_device_id",
+                        params![k, v],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let push = dev_a.ctrl.run_sync().await.unwrap();
+        assert_eq!(push.pushed_generation, Some(1));
+        assert!(!push.local_changed);
+
+        let pull = dev_b.ctrl.run_sync().await.unwrap();
+        assert!(pull.local_changed);
+        assert_eq!(pull.pulled_works, 0);
+        assert_eq!(pull.pulled_sessions, 0);
+
+        let b_map: HashMap<String, String> = dev_b
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                let mut out = HashMap::new();
+                for r in rows {
+                    let (k, v) = r?;
+                    out.insert(k, v);
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap();
+
+        for (k, expected) in portable_settings {
+            assert_eq!(
+                b_map.get(*k).map(String::as_str),
+                Some(*expected),
+                "portable setting '{k}' did not sync"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn media_servers_and_jimaku_are_opt_in_only_and_never_clobber_local_when_disabled() {
+        let sync_dir = tempdir().unwrap();
+        let dev_a = TestDevice::new(sync_dir.path()).await;
+        let dev_b = TestDevice::new(sync_dir.path()).await;
+
+        let a_media = r#"[{"uid":"srv-a","name":"Home Jellyfin","token":"secret-a"}]"#;
+        let a_jimaku = r#"{"apiKey":"jmk_secret_a"}"#;
+        let b_media = r#"[{"uid":"srv-b","name":"Local Plex","token":"secret-b"}]"#;
+        let b_jimaku = r#"{"apiKey":"jmk_secret_b"}"#;
+
+        dev_a
+            .db
+            .write(DbPriority::High, move |conn| {
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
+                     VALUES ('media_servers_config_v1', ?1, 2000, 'dev-a'),
+                            ('jimaku_config_v1', ?2, 2000, 'dev-a')",
+                    params![a_media, a_jimaku],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        dev_b
+            .db
+            .write(DbPriority::High, move |conn| {
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
+                     VALUES ('media_servers_config_v1', ?1, 1000, 'dev-b'),
+                            ('jimaku_config_v1', ?2, 1000, 'dev-b')",
+                    params![b_media, b_jimaku],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // 1. Default (both opt-ins false): neither key is exported or overwritten on B.
+        dev_a.ctrl.run_sync().await.unwrap();
+        dev_b.ctrl.run_sync().await.unwrap();
+
+        let (b_media_after_off, b_jimaku_after_off): (String, String) = dev_b
+            .db
+            .read(|conn| {
+                let m: String = conn.query_row(
+                    "SELECT value FROM settings WHERE key = 'media_servers_config_v1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let j: String = conn.query_row(
+                    "SELECT value FROM settings WHERE key = 'jimaku_config_v1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((m, j))
+            })
+            .await
+            .unwrap();
+        assert_eq!(b_media_after_off, b_media);
+        assert_eq!(b_jimaku_after_off, b_jimaku);
+
+        // 2. Device A opts in and pushes, while Device B remains opted out:
+        //    B must NOT push (preserving remote opt-in credentials!), must report !local_changed,
+        //    and B's local credentials must stay untouched.
+        dev_a
+            .ctrl
+            .update_config(SyncConfigUpdate {
+                enabled: true,
+                transport_kind: SyncTransportKind::LocalFolder,
+                profile_id: "default".into(),
+                local_folder_path: sync_dir.path().to_string_lossy().to_string(),
+                sync_covers: true,
+                auto_sync_interval_minutes: 0,
+                sync_media_servers: true,
+                sync_jimaku: true,
+            })
+            .await
+            .unwrap();
+        let push_a_opt_in = dev_a.ctrl.run_sync().await.unwrap();
+        assert!(push_a_opt_in.pushed_generation.is_some());
+
+        let pull_b_off = dev_b.ctrl.run_sync().await.unwrap();
+        assert_eq!(pull_b_off.pushed_generation, None);
+        assert!(!pull_b_off.local_changed);
+
+        let (b_media_still_local, b_jimaku_still_local): (String, String) = dev_b
+            .db
+            .read(|conn| {
+                let m: String = conn.query_row(
+                    "SELECT value FROM settings WHERE key = 'media_servers_config_v1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let j: String = conn.query_row(
+                    "SELECT value FROM settings WHERE key = 'jimaku_config_v1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((m, j))
+            })
+            .await
+            .unwrap();
+        assert_eq!(b_media_still_local, b_media);
+        assert_eq!(b_jimaku_still_local, b_jimaku);
+
+        // 3. Opt in on B WITHOUT A re-publishing: B pulls A's preserved remote credentials cleanly!
+        dev_b
+            .ctrl
+            .update_config(SyncConfigUpdate {
+                enabled: true,
+                transport_kind: SyncTransportKind::LocalFolder,
+                profile_id: "default".into(),
+                local_folder_path: sync_dir.path().to_string_lossy().to_string(),
+                sync_covers: true,
+                auto_sync_interval_minutes: 0,
+                sync_media_servers: true,
+                sync_jimaku: true,
+            })
+            .await
+            .unwrap();
+        let pull_opt_in = dev_b.ctrl.run_sync().await.unwrap();
+        assert!(pull_opt_in.local_changed);
+
+        let (b_media_synced, b_jimaku_synced): (String, String) = dev_b
+            .db
+            .read(|conn| {
+                let m: String = conn.query_row(
+                    "SELECT value FROM settings WHERE key = 'media_servers_config_v1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let j: String = conn.query_row(
+                    "SELECT value FROM settings WHERE key = 'jimaku_config_v1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((m, j))
+            })
+            .await
+            .unwrap();
+        assert_eq!(b_media_synced, a_media);
+        assert_eq!(b_jimaku_synced, a_jimaku);
+
+        // 4. Subsequent write_internal edit to Jimaku on clean opted-in Device A marks dirty via mark_dirty_if_opt_in and syncs to B.
+        assert!(!dev_a.db.is_sync_dirty());
+        let a_jimaku_v2 = r#"{"apiKey":"jmk_secret_a_v2"}"#;
+        dev_a
+            .db
+            .write_internal(DbPriority::High, move |conn| {
+                conn.execute(
+                    "UPDATE settings SET value = ?1, updated_at = 9500 WHERE key = 'jimaku_config_v1'",
+                    params![a_jimaku_v2],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        dev_a.ctrl.mark_dirty_if_opt_in(false, true).await;
+        assert!(dev_a.db.is_sync_dirty());
+
+        let push_a_v2 = dev_a.ctrl.run_sync().await.unwrap();
+        assert!(push_a_v2.pushed_generation.is_some());
+        let pull_b_v2 = dev_b.ctrl.run_sync().await.unwrap();
+        assert!(pull_b_v2.local_changed);
+        let b_jimaku_v2: String = dev_b
+            .db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT value FROM settings WHERE key = 'jimaku_config_v1'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(b_jimaku_v2, a_jimaku_v2);
+    }
+
+    #[tokio::test]
+    async fn run_sync_rebuilds_rollups_synchronously_and_reports_pulled_counts() {
+        let sync_dir = tempdir().unwrap();
+        let dev_a = TestDevice::new(sync_dir.path()).await;
+        let dev_b = TestDevice::new(sync_dir.path()).await;
+
+        // Log a historical day session (strictly < today) on Device A so daily_rollups must materialize it.
+        let work_uid = create_sample_work_with_event(
+            &dev_a,
+            "HistoricalRollupBook",
+            "",
+            None,
+            "昨日の読書記録",
+        )
+        .await;
+        dev_a
+            .db
+            .write(DbPriority::High, move |conn| {
+                let work_id: i64 = conn.query_row(
+                    "SELECT id FROM works WHERE uid = ?1",
+                    params![work_uid],
+                    |r| r.get(0),
+                )?;
+                conn.execute(
+                    "INSERT INTO sessions (
+                        uid, work_id, work_uid, source, source_external_id, category,
+                        started_at_ms, ended_at_ms, anchor_date, date_precision,
+                        active_reading_seconds, lookup_seconds, raw_seconds, media_duration_seconds,
+                        characters_read, pages_read, lines_count, lookups_count, cards_mined,
+                        notes, is_event_backed, updated_at, updated_by_device_id
+                     ) VALUES (
+                        'hist-sess-1', ?1, ?2, 'manual', '', 'Reading',
+                        NULL, NULL, '2025-01-15', 'day',
+                        1800.0, 0.0, 1800.0, 0.0,
+                        12000, 0, 0, 0, 0,
+                        '', 0, 5000, 'dev-a'
+                     )",
+                    params![work_id, work_uid],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let push = dev_a.ctrl.run_sync().await.unwrap();
+        assert_eq!(push.pushed_generation, Some(1));
+        assert!(!push.local_changed);
+        assert_eq!(push.pulled_works, 0);
+        assert_eq!(push.pulled_sessions, 0);
+
+        let pull = dev_b.ctrl.run_sync().await.unwrap();
+        assert!(pull.local_changed);
+        assert_eq!(pull.pulled_works, 1);
+        assert_eq!(pull.pulled_sessions, 2);
+
+        // Immediately upon run_sync returning (no sleep!), daily_rollups for 2025-01-15 must already be populated.
+        let rollup_chars: i64 = dev_b
+            .db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT reading_prose_chars FROM daily_rollups WHERE logical_date = '2025-01-15'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rollup_chars, 12000);
+    }
+
+    #[tokio::test]
+    async fn google_drive_oauth_completion_auto_enables_google_drive_sync() {
+        let server = crate::sync::google_drive::test_support::FakeDriveServer::start().await;
+        let dir = tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
+        let covers = CoverStore::new(dir.path().join("covers")).unwrap();
+        let tel = TelemetryRuntime::new(db.clone());
+        let ctrl = SyncController::new(dir.path().to_path_buf(), db, covers, tel)
+            .with_google_drive_endpoints(server.endpoints.clone());
+
+        ctrl.update_google_drive_oauth_config(GoogleDriveOAuthConfigUpdate {
+            client_id: "123456789012-android.apps.googleusercontent.com".into(),
+            client_secret: Some("secret".into()),
+        })
+        .await
+        .unwrap();
+
+        let before = ctrl.get_status().await.unwrap();
+        assert!(!before.config.enabled);
+        assert_eq!(before.config.transport_kind, SyncTransportKind::Disabled);
+        assert_eq!(
+            before.google_drive.oauth_project_id.as_deref(),
+            Some("123456789012")
+        );
+
+        let started = ctrl.start_google_drive_auth(false).await.unwrap();
+        let parsed = url::Url::parse(&started.auth_url).unwrap();
+        let state = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .to_string();
+
+        let cb_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = cb_client
+            .get(format!("{}?code=auth-ok&state={state}", started.redirect_uri))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let after = ctrl.get_status().await.unwrap();
+        assert!(after.google_drive.connected);
+        assert!(after.config.enabled);
+        assert_eq!(after.config.transport_kind, SyncTransportKind::GoogleDrive);
+        assert_ne!(after.state, SyncLifecycleState::Unconfigured);
     }
 }

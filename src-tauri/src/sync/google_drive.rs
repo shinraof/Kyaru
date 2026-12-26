@@ -98,6 +98,8 @@ pub struct GoogleDriveAuthStatus {
     pub account_name: Option<String>,
     pub token_expires_at_ms: Option<i64>,
     pub oauth_configured: bool,
+    #[serde(default)]
+    pub oauth_project_id: Option<String>,
     pub credential_source: GoogleDriveCredentialSource,
     pub custom_client_id: String,
     pub has_custom_client_secret: bool,
@@ -355,14 +357,44 @@ where
     (None, GoogleDriveCredentialSource::None)
 }
 
+pub fn extract_oauth_project_id(client_id: &str) -> Option<String> {
+    let trimmed = client_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let prefix = trimmed.split('-').next()?.trim();
+    if prefix.is_empty() {
+        None
+    } else {
+        Some(prefix.to_string())
+    }
+}
+
+fn bundled_oauth_credentials() -> (Option<&'static str>, Option<&'static str>) {
+    let kyaru_id = option_env!("KYARU_GOOGLE_CLIENT_ID")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if kyaru_id.is_some() {
+        return (kyaru_id, option_env!("KYARU_GOOGLE_CLIENT_SECRET"));
+    }
+    let hoshi_id = option_env!("HOSHI_GOOGLE_CLIENT_ID")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if hoshi_id.is_some() {
+        return (hoshi_id, option_env!("HOSHI_GOOGLE_CLIENT_SECRET"));
+    }
+    (None, None)
+}
+
 pub fn resolve_oauth_credentials(
     stored: &StoredGoogleDriveAuth,
 ) -> (Option<(String, String)>, GoogleDriveCredentialSource) {
+    let (bundled_id, bundled_secret) = bundled_oauth_credentials();
     resolve_oauth_credentials_with_env(
         stored,
         |key| std::env::var(key).ok(),
-        option_env!("KYARU_GOOGLE_CLIENT_ID"),
-        option_env!("KYARU_GOOGLE_CLIENT_SECRET"),
+        bundled_id,
+        bundled_secret,
     )
 }
 
@@ -376,6 +408,9 @@ pub fn build_auth_status(
 ) -> GoogleDriveAuthStatus {
     let stored = load_stored_auth(auth_path);
     let (creds, credential_source) = resolve_oauth_credentials(&stored);
+    let oauth_project_id = creds
+        .as_ref()
+        .and_then(|(id, _)| extract_oauth_project_id(id));
     let connected = stored.is_connected();
     GoogleDriveAuthStatus {
         connected,
@@ -395,6 +430,7 @@ pub fn build_auth_status(
             None
         },
         oauth_configured: creds.is_some(),
+        oauth_project_id,
         credential_source,
         custom_client_id: stored.custom_client_id.clone(),
         has_custom_client_secret: !stored.custom_client_secret.trim().is_empty(),
@@ -557,6 +593,10 @@ async fn fetch_account_profile(
     }
 }
 
+pub type OnConnectedCallback = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
 struct CallbackState {
     expected_state: String,
     client_id: String,
@@ -567,6 +607,7 @@ struct CallbackState {
     endpoints: GoogleDriveEndpoints,
     runtime: Arc<Mutex<GoogleDriveAuthRuntime>>,
     done_tx: Mutex<Option<oneshot::Sender<()>>>,
+    on_connected: Option<OnConnectedCallback>,
 }
 
 async fn oauth_callback_handler(
@@ -731,6 +772,10 @@ async fn oauth_callback_handler(
         );
     }
 
+    if let Some(ref on_connected) = state.on_connected {
+        on_connected().await;
+    }
+
     {
         let mut rt = state.runtime.lock().await;
         rt.flow_state = GoogleDriveAuthFlowState::Succeeded;
@@ -748,8 +793,8 @@ async fn oauth_callback_handler(
     )
 }
 
-fn open_system_browser(url: &str) -> bool {
-    crate::commands::open_external_url_in_os_browser(url).is_ok()
+fn open_system_browser(url: &str, app_handle: Option<&tauri::AppHandle>) -> bool {
+    crate::commands::open_external_url_with_app(app_handle, url).is_ok()
 }
 
 pub async fn start_auth_flow(
@@ -757,6 +802,17 @@ pub async fn start_auth_flow(
     runtime: Arc<Mutex<GoogleDriveAuthRuntime>>,
     endpoints: GoogleDriveEndpoints,
     open_browser: bool,
+) -> Result<GoogleDriveAuthStartResult, SyncError> {
+    start_auth_flow_with_hooks(auth_path, runtime, endpoints, open_browser, None, None).await
+}
+
+pub async fn start_auth_flow_with_hooks(
+    auth_path: PathBuf,
+    runtime: Arc<Mutex<GoogleDriveAuthRuntime>>,
+    endpoints: GoogleDriveEndpoints,
+    open_browser: bool,
+    app_handle: Option<tauri::AppHandle>,
+    on_connected: Option<OnConnectedCallback>,
 ) -> Result<GoogleDriveAuthStartResult, SyncError> {
     let stored = load_stored_auth(&auth_path);
     let (creds, _) = resolve_oauth_credentials(&stored);
@@ -817,6 +873,7 @@ pub async fn start_auth_flow(
         endpoints,
         runtime: runtime.clone(),
         done_tx: Mutex::new(Some(done_tx)),
+        on_connected,
     });
     let router = Router::new()
         .route("/oauth2/callback", get(oauth_callback_handler))
@@ -845,7 +902,7 @@ pub async fn start_auth_flow(
     });
 
     let opened_browser = if open_browser {
-        open_system_browser(&auth_url_str)
+        open_system_browser(&auth_url_str, app_handle.as_ref())
     } else {
         false
     };
@@ -2555,5 +2612,34 @@ mod tests {
             load_stored_auth(&auth_path).access_token,
             "refreshed-access-2"
         );
+    }
+
+    #[test]
+    fn extracts_oauth_project_id_prefix_from_google_client_id() {
+        assert_eq!(
+            extract_oauth_project_id("123456789012-abcxyz.apps.googleusercontent.com"),
+            Some("123456789012".to_string())
+        );
+        assert_eq!(
+            extract_oauth_project_id("  9876543210-def.apps.googleusercontent.com  "),
+            Some("9876543210".to_string())
+        );
+        assert_eq!(extract_oauth_project_id(""), None);
+        assert_eq!(extract_oauth_project_id("   "), None);
+        assert_eq!(extract_oauth_project_id("-missing-prefix"), None);
+
+        let dir = tempdir().unwrap();
+        let auth_path = dir.path().join("google_drive_auth.json");
+        update_oauth_config(
+            &auth_path,
+            &GoogleDriveOAuthConfigUpdate {
+                client_id: "123456789012-abc.apps.googleusercontent.com".into(),
+                client_secret: None,
+            },
+        )
+        .unwrap();
+        let rt = GoogleDriveAuthRuntime::default();
+        let status = build_auth_status(&auth_path, &rt);
+        assert_eq!(status.oauth_project_id.as_deref(), Some("123456789012"));
     }
 }

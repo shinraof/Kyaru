@@ -92,6 +92,21 @@ export function createAutoWebServices(options?: {
     getTelemetryConfig: () => resolveBackend().then((s) => s.getTelemetryConfig()),
     updateTelemetryConfig: (input) =>
       resolveBackend().then((s) => s.updateTelemetryConfig(input)),
+    getPortableUiPrefs: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getPortableUiPrefs();
+      }),
+    savePortableUiPrefs: (prefs) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.savePortableUiPrefs(prefs);
+      }),
+    subscribeDataChanged: (cb) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.subscribeDataChanged(cb);
+      }),
     fetchExternalText: (url, method, body, headers) =>
       resolveBackend().then((s) => s.fetchExternalText(url, method, body, headers)),
     downloadAndStoreCover: (url, headers) =>

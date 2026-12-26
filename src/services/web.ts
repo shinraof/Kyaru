@@ -236,6 +236,20 @@ export function createWebServices(baseUrl = ""): AppServices {
         body: JSON.stringify(input),
       });
     },
+    getPortableUiPrefs(): Promise<Record<string, unknown>> {
+      return requestJson<Record<string, unknown>>(api("/settings/portable-ui"));
+    },
+    savePortableUiPrefs(
+      prefs: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> {
+      return requestJson<Record<string, unknown>>(api("/settings/portable-ui"), {
+        method: "PUT",
+        body: JSON.stringify(prefs),
+      });
+    },
+    subscribeDataChanged(): Promise<() => void> {
+      return Promise.resolve(() => {});
+    },
     async fetchExternalText(
       url: string,
       method: "GET" | "POST",

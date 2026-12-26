@@ -653,6 +653,7 @@ async fn serve_torrent_stream_range(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("kyaru-media", |ctx, request, responder| {
             handle_kyaru_media_protocol(ctx, request, responder);
         })
@@ -671,12 +672,16 @@ pub fn run() {
                 db.clone(),
                 tauri::async_runtime::handle().inner().clone(),
             );
+            if let Some(worker) = telemetry.nlp_worker() {
+                worker.set_app_handle(app.handle().clone());
+            }
             let sync = crate::sync::SyncController::new(
                 app_data_dir.clone(),
                 db.clone(),
                 covers.clone(),
                 telemetry.clone(),
             );
+            sync.set_app_handle(app.handle().clone());
             let _ = tauri::async_runtime::block_on(sync.recover_on_startup());
             let http_server = HttpServerController::new(
                 db.clone(),
@@ -849,6 +854,8 @@ pub fn run() {
             commands::get_library_snapshot,
             commands::get_library_ui_prefs_cmd,
             commands::save_library_ui_prefs_cmd,
+            commands::get_portable_ui_prefs,
+            commands::save_portable_ui_prefs,
             commands::get_work_detail,
             commands::create_work,
             commands::update_work,

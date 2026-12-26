@@ -2023,7 +2023,7 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
         cover_blob_sha256: Option<String>,
         extra_data_json: String,
         updated_at: i64,
-        units: Vec<(BookshelfUnit, i64, String)>, // (unit, recency_ts, short_label)
+        units: Vec<(BookshelfUnit, i64, String, bool)>, // (unit, recency_ts, short_label, is_synced_digital)
     }
 
     let mut order: Vec<String> = Vec::new();
@@ -2046,8 +2046,17 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
 
         let is_bound = trimmed_uri.is_some();
         let progress = parse_unit_progress(&raw.unit.reader_progress_json);
+        let has_asset_sha256 = raw
+            .unit
+            .media_asset_sha256
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let is_synced_digital = !is_bound
+            && (has_asset_sha256 || progress.epub.is_some() || progress.manga.is_some());
         let surface = if matches!(asset_meta, Some((MediaAssetKind::Manga, _, _)))
             || progress.active_surface.as_deref() == Some("manga")
+            || progress.manga.is_some()
             || is_manga_subcategory(&raw.subcategory)
         {
             BookshelfSurface::Manga
@@ -2084,16 +2093,19 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
         let rounded_pct = percent_complete.round() as i64;
         let progress_label = if is_finished {
             "Finished".to_string()
-        } else if !is_bound {
+        } else if !is_bound && !is_synced_digital {
             "No file".to_string()
         } else if percent_complete > 0.0 || rounded_pct > 0 {
             format!("{}%", rounded_pct)
+        } else if !is_bound {
+            "No file".to_string()
         } else {
             "Unread".to_string()
         };
 
-        let asset_badge =
-            trimmed_uri.map(|u| format_bookshelf_asset_badge(u, asset_meta.map(|m| m.0)));
+        let asset_badge = trimmed_uri
+            .map(|u| format_bookshelf_asset_badge(u, asset_meta.map(|m| m.0)))
+            .or_else(|| is_synced_digital.then(|| "Bind file".to_string()));
         let recency = progress.last_opened_at.unwrap_or(0).max(progress.updated_at);
         let short_label = format_bookshelf_unit_label(&raw.unit);
 
@@ -2130,7 +2142,9 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
                 units: Vec::new(),
             }
         });
-        entry.units.push((bs_unit, recency, short_label));
+        entry
+            .units
+            .push((bs_unit, recency, short_label, is_synced_digital));
     }
 
     let mut result = Vec::new();
@@ -2142,9 +2156,15 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
             .units
             .iter()
             .enumerate()
-            .filter_map(|(idx, (u, _, _))| u.is_bound.then_some(idx))
+            .filter_map(|(idx, (u, _, _, _))| u.is_bound.then_some(idx))
             .collect();
-        if bound_indices.is_empty() {
+        let synced_indices: Vec<usize> = acc
+            .units
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (_, _, _, is_synced))| (*is_synced).then_some(idx))
+            .collect();
+        if bound_indices.is_empty() && synced_indices.is_empty() {
             continue;
         }
 
@@ -2152,41 +2172,79 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
         let last_read_at = acc
             .units
             .iter()
-            .filter(|(u, _, _)| u.is_bound)
-            .map(|(_, ts, _)| *ts)
+            .filter(|(u, _, _, is_synced)| u.is_bound || *is_synced)
+            .map(|(_, ts, _, _)| *ts)
             .max()
             .unwrap_or(0);
 
-        let resume_idx = bound_indices
-            .iter()
-            .copied()
-            .filter(|&i| !acc.units[i].0.is_finished)
-            .max_by(|&a, &b| {
-                acc.units[a]
-                    .1
-                    .cmp(&acc.units[b].1)
-                    .then_with(|| acc.units[b].0.sort_index.cmp(&acc.units[a].0.sort_index))
-            })
-            .or_else(|| {
-                bound_indices
-                    .iter()
-                    .copied()
-                    .max_by(|&a, &b| {
-                        acc.units[a]
-                            .1
-                            .cmp(&acc.units[b].1)
-                            .then_with(|| acc.units[a].0.sort_index.cmp(&acc.units[b].0.sort_index))
-                    })
-            })
-            .unwrap_or(bound_indices[0]);
+        let resume_idx = if !bound_indices.is_empty() {
+            bound_indices
+                .iter()
+                .copied()
+                .filter(|&i| !acc.units[i].0.is_finished)
+                .max_by(|&a, &b| {
+                    acc.units[a]
+                        .1
+                        .cmp(&acc.units[b].1)
+                        .then_with(|| acc.units[b].0.sort_index.cmp(&acc.units[a].0.sort_index))
+                })
+                .or_else(|| {
+                    bound_indices
+                        .iter()
+                        .copied()
+                        .max_by(|&a, &b| {
+                            acc.units[a].1.cmp(&acc.units[b].1).then_with(|| {
+                                acc.units[a].0.sort_index.cmp(&acc.units[b].0.sort_index)
+                            })
+                        })
+                })
+                .unwrap_or(bound_indices[0])
+        } else {
+            synced_indices
+                .iter()
+                .copied()
+                .filter(|&i| !acc.units[i].0.is_finished)
+                .max_by(|&a, &b| {
+                    acc.units[a]
+                        .1
+                        .cmp(&acc.units[b].1)
+                        .then_with(|| {
+                            acc.units[a]
+                                .0
+                                .percent_complete
+                                .total_cmp(&acc.units[b].0.percent_complete)
+                        })
+                        .then_with(|| acc.units[b].0.sort_index.cmp(&acc.units[a].0.sort_index))
+                })
+                .or_else(|| {
+                    synced_indices
+                        .iter()
+                        .copied()
+                        .max_by(|&a, &b| {
+                            acc.units[a]
+                                .1
+                                .cmp(&acc.units[b].1)
+                                .then_with(|| {
+                                    acc.units[a]
+                                        .0
+                                        .percent_complete
+                                        .total_cmp(&acc.units[b].0.percent_complete)
+                                })
+                                .then_with(|| {
+                                    acc.units[a].0.sort_index.cmp(&acc.units[b].0.sort_index)
+                                })
+                        })
+                })
+                .unwrap_or(0)
+        };
 
         let resume_unit = &acc.units[resume_idx].0;
         let resume_unit_label = acc.units[resume_idx].2.clone();
-        let all_finished = acc.units.iter().all(|(u, _, _)| u.is_finished);
+        let all_finished = acc.units.iter().all(|(u, _, _, _)| u.is_finished);
         let overall_percent_complete = if acc.units.len() <= 1 {
             resume_unit.percent_complete
         } else {
-            let sum: f64 = acc.units.iter().map(|(u, _, _)| u.percent_complete).sum();
+            let sum: f64 = acc.units.iter().map(|(u, _, _, _)| u.percent_complete).sum();
             (sum / acc.units.len() as f64).clamp(0.0, 100.0)
         };
 
@@ -2234,7 +2292,7 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
             bookmark_summary,
             is_finished: all_finished,
             bound_unit_count,
-            units: acc.units.into_iter().map(|(u, _, _)| u).collect(),
+            units: acc.units.into_iter().map(|(u, _, _, _)| u).collect(),
             webnovel_provider,
             webnovel_url,
             webnovel_chapters_count,
@@ -3395,5 +3453,327 @@ mod tests {
         assert_eq!(series_manga.units[0].progress_label, "50%");
         assert_eq!(series_manga.units[1].progress_label, "Unread");
         assert_eq!(series_manga.bookmark_summary, "Vol. 1 · 50%");
+    }
+
+    #[tokio::test]
+    async fn list_reading_bookshelf_includes_synced_digital_books_and_excludes_physical_books() {
+        let (db, _default_work_uid, _default_unit_uid, _dir) = setup_db_and_work();
+        let dev = db.device_id().to_string();
+        let synced_sha = "a".repeat(64);
+        let synced_sha_clone = synced_sha.clone();
+
+        let (synced_series_v2_uid, mixed_bound_v1_uid) = db
+            .write(DbPriority::High, move |conn| {
+                // 1. Synced digital single-volume EPUB (local URI stripped on sync, SHA-256 + 42% EPUB progress present)
+                let synced_epub = create_work(
+                    conn,
+                    &dev,
+                    CreateWorkInput {
+                        title: "Synced Digital EPUB".to_string(),
+                        variant: String::new(),
+                        category: MediaCategory::Reading,
+                        subcategory: "Light Novel".to_string(),
+                        status: WorkStatus::Active,
+                        tracking_status: TrackingStatus::Ongoing,
+                        language: "Japanese".to_string(),
+                        description: String::new(),
+                        cover_blob_sha256: None,
+                        character_count_target: 0,
+                        unit_count_target: 0,
+                        extra_data: BTreeMap::new(),
+                        tag_uids: Vec::new(),
+                    },
+                )?;
+                let synced_epub_u = upsert_unit(
+                    conn,
+                    &dev,
+                    UpsertUnitInput {
+                        uid: None,
+                        work_uid: synced_epub.work.uid,
+                        unit_kind: UnitKind::Volume,
+                        sort_index: 1,
+                        number_label: "1".to_string(),
+                        title: "Vol 1".to_string(),
+                        character_count: 100_000,
+                        page_count: 0,
+                        duration_seconds: 0,
+                        cover_blob_sha256: None,
+                        tracking_status: TrackingStatus::Ongoing,
+                    },
+                )?;
+                let synced_epub_progress = serde_json::to_string(&UnitReaderProgress {
+                    active_surface: Some("epub".to_string()),
+                    percent_complete: 42.0,
+                    last_opened_at: Some(9_000),
+                    epub: Some(HoshiEpubProgress {
+                        bookmark: Some(HoshiEpubBookmark {
+                            chapter_index: 5,
+                            progress: 0.42,
+                            character_count: 42_000,
+                        }),
+                        ..HoshiEpubProgress::default()
+                    }),
+                    ..UnitReaderProgress::default()
+                })
+                .expect("json");
+                conn.execute(
+                    "UPDATE units SET media_asset_uri = NULL, media_asset_sha256 = ?2, reader_progress_json = ?3 WHERE uid = ?1",
+                    params![synced_epub_u.uid, synced_sha_clone, synced_epub_progress],
+                )?;
+
+                // 2. Manually tracked physical book (no URI, no SHA-256, empty {} progress -> MUST stay excluded)
+                let physical_book = create_work(
+                    conn,
+                    &dev,
+                    CreateWorkInput {
+                        title: "Physical Paper Novel".to_string(),
+                        variant: String::new(),
+                        category: MediaCategory::Reading,
+                        subcategory: "Novel".to_string(),
+                        status: WorkStatus::Active,
+                        tracking_status: TrackingStatus::Ongoing,
+                        language: "Japanese".to_string(),
+                        description: String::new(),
+                        cover_blob_sha256: None,
+                        character_count_target: 0,
+                        unit_count_target: 0,
+                        extra_data: BTreeMap::new(),
+                        tag_uids: Vec::new(),
+                    },
+                )?;
+                upsert_unit(
+                    conn,
+                    &dev,
+                    UpsertUnitInput {
+                        uid: None,
+                        work_uid: physical_book.work.uid,
+                        unit_kind: UnitKind::Volume,
+                        sort_index: 1,
+                        number_label: "1".to_string(),
+                        title: "Vol 1".to_string(),
+                        character_count: 90_000,
+                        page_count: 250,
+                        duration_seconds: 0,
+                        cover_blob_sha256: None,
+                        tracking_status: TrackingStatus::Ongoing,
+                    },
+                )?;
+
+                // 3. Multi-volume synced digital series: Vol 1 unread with SHA-256, Vol 2 at 42% (no local files yet)
+                let synced_series = create_work(
+                    conn,
+                    &dev,
+                    CreateWorkInput {
+                        title: "Synced Digital Series".to_string(),
+                        variant: String::new(),
+                        category: MediaCategory::Reading,
+                        subcategory: "Light Novel".to_string(),
+                        status: WorkStatus::Active,
+                        tracking_status: TrackingStatus::Ongoing,
+                        language: "Japanese".to_string(),
+                        description: String::new(),
+                        cover_blob_sha256: None,
+                        character_count_target: 0,
+                        unit_count_target: 0,
+                        extra_data: BTreeMap::new(),
+                        tag_uids: Vec::new(),
+                    },
+                )?;
+                let ss_v1 = upsert_unit(
+                    conn,
+                    &dev,
+                    UpsertUnitInput {
+                        uid: None,
+                        work_uid: synced_series.work.uid.clone(),
+                        unit_kind: UnitKind::Volume,
+                        sort_index: 1,
+                        number_label: "1".to_string(),
+                        title: "Vol 1".to_string(),
+                        character_count: 100_000,
+                        page_count: 0,
+                        duration_seconds: 0,
+                        cover_blob_sha256: None,
+                        tracking_status: TrackingStatus::NotStarted,
+                    },
+                )?;
+                let ss_v2 = upsert_unit(
+                    conn,
+                    &dev,
+                    UpsertUnitInput {
+                        uid: None,
+                        work_uid: synced_series.work.uid,
+                        unit_kind: UnitKind::Volume,
+                        sort_index: 2,
+                        number_label: "2".to_string(),
+                        title: "Vol 2".to_string(),
+                        character_count: 100_000,
+                        page_count: 0,
+                        duration_seconds: 0,
+                        cover_blob_sha256: None,
+                        tracking_status: TrackingStatus::Ongoing,
+                    },
+                )?;
+                let ss_v2_progress = serde_json::to_string(&UnitReaderProgress {
+                    active_surface: Some("epub".to_string()),
+                    percent_complete: 42.0,
+                    last_opened_at: Some(7_000),
+                    epub: Some(HoshiEpubProgress {
+                        bookmark: Some(HoshiEpubBookmark {
+                            chapter_index: 4,
+                            progress: 0.42,
+                            character_count: 42_000,
+                        }),
+                        ..HoshiEpubProgress::default()
+                    }),
+                    ..UnitReaderProgress::default()
+                })
+                .expect("json");
+                conn.execute(
+                    "UPDATE units SET media_asset_sha256 = ?2 WHERE uid = ?1",
+                    params![ss_v1.uid, "b".repeat(64)],
+                )?;
+                conn.execute(
+                    "UPDATE units SET media_asset_sha256 = ?2, reader_progress_json = ?3 WHERE uid = ?1",
+                    params![ss_v2.uid, "c".repeat(64), ss_v2_progress],
+                )?;
+
+                // 4. Mixed series: Vol 1 locally bound (10%), Vol 2 synced-unbound (50%, newer timestamp)
+                //    resume_unit must still prefer the bound unit first.
+                let mixed_series = create_work(
+                    conn,
+                    &dev,
+                    CreateWorkInput {
+                        title: "Mixed Bound And Synced".to_string(),
+                        variant: String::new(),
+                        category: MediaCategory::Reading,
+                        subcategory: "Light Novel".to_string(),
+                        status: WorkStatus::Active,
+                        tracking_status: TrackingStatus::Ongoing,
+                        language: "Japanese".to_string(),
+                        description: String::new(),
+                        cover_blob_sha256: None,
+                        character_count_target: 0,
+                        unit_count_target: 0,
+                        extra_data: BTreeMap::new(),
+                        tag_uids: Vec::new(),
+                    },
+                )?;
+                let m_v1 = upsert_unit(
+                    conn,
+                    &dev,
+                    UpsertUnitInput {
+                        uid: None,
+                        work_uid: mixed_series.work.uid.clone(),
+                        unit_kind: UnitKind::Volume,
+                        sort_index: 1,
+                        number_label: "1".to_string(),
+                        title: "Vol 1".to_string(),
+                        character_count: 100_000,
+                        page_count: 0,
+                        duration_seconds: 0,
+                        cover_blob_sha256: None,
+                        tracking_status: TrackingStatus::Ongoing,
+                    },
+                )?;
+                let m_v2 = upsert_unit(
+                    conn,
+                    &dev,
+                    UpsertUnitInput {
+                        uid: None,
+                        work_uid: mixed_series.work.uid,
+                        unit_kind: UnitKind::Volume,
+                        sort_index: 2,
+                        number_label: "2".to_string(),
+                        title: "Vol 2".to_string(),
+                        character_count: 100_000,
+                        page_count: 0,
+                        duration_seconds: 0,
+                        cover_blob_sha256: None,
+                        tracking_status: TrackingStatus::Ongoing,
+                    },
+                )?;
+                let m_v1_progress = serde_json::to_string(&UnitReaderProgress {
+                    active_surface: Some("epub".to_string()),
+                    percent_complete: 10.0,
+                    last_opened_at: Some(2_000),
+                    epub: Some(HoshiEpubProgress::default()),
+                    ..UnitReaderProgress::default()
+                })
+                .expect("json");
+                let m_v2_progress = serde_json::to_string(&UnitReaderProgress {
+                    active_surface: Some("epub".to_string()),
+                    percent_complete: 50.0,
+                    last_opened_at: Some(8_000),
+                    epub: Some(HoshiEpubProgress::default()),
+                    ..UnitReaderProgress::default()
+                })
+                .expect("json");
+                conn.execute(
+                    "UPDATE units SET media_asset_uri = '/books/mixed_v1.epub', reader_progress_json = ?2 WHERE uid = ?1",
+                    params![m_v1.uid, m_v1_progress],
+                )?;
+                conn.execute(
+                    "UPDATE units SET media_asset_uri = NULL, media_asset_sha256 = ?2, reader_progress_json = ?3 WHERE uid = ?1",
+                    params![m_v2.uid, "d".repeat(64), m_v2_progress],
+                )?;
+
+                Ok((ss_v2.uid, m_v1.uid))
+            })
+            .await
+            .expect("seed synced digital and physical books");
+
+        let shelf = db.read(list_reading_bookshelf).await.expect("list bookshelf");
+        let titles: Vec<&str> = shelf.iter().map(|w| w.title.as_str()).collect();
+        assert!(titles.contains(&"Synced Digital EPUB"));
+        assert!(titles.contains(&"Synced Digital Series"));
+        assert!(titles.contains(&"Mixed Bound And Synced"));
+        assert!(!titles.contains(&"Physical Paper Novel"));
+
+        let synced = shelf
+            .iter()
+            .find(|w| w.title == "Synced Digital EPUB")
+            .expect("Synced Digital EPUB");
+        assert_eq!(synced.bound_unit_count, 0);
+        assert_eq!(synced.last_read_at, 9_000);
+        assert!((synced.overall_percent_complete - 42.0).abs() < 1e-6);
+        assert_eq!(synced.bookmark_summary, "42%");
+        assert!(!synced.units[0].is_bound);
+        assert_eq!(synced.units[0].media_asset_uri, None);
+        assert_eq!(
+            synced.units[0].media_asset_sha256.as_deref(),
+            Some(synced_sha.as_str())
+        );
+        assert_eq!(synced.units[0].asset_badge.as_deref(), Some("Bind file"));
+        assert_eq!(synced.units[0].progress_label, "42%");
+
+        let synced_series = shelf
+            .iter()
+            .find(|w| w.title == "Synced Digital Series")
+            .expect("Synced Digital Series");
+        assert_eq!(synced_series.bound_unit_count, 0);
+        assert_eq!(synced_series.resume_unit_uid, synced_series_v2_uid);
+        assert_eq!(synced_series.bookmark_summary, "Vol. 2 · 42%");
+        assert!((synced_series.overall_percent_complete - 21.0).abs() < 1e-6);
+        assert_eq!(
+            synced_series.units[0].asset_badge.as_deref(),
+            Some("Bind file")
+        );
+        assert_eq!(synced_series.units[0].progress_label, "No file");
+        assert_eq!(
+            synced_series.units[1].asset_badge.as_deref(),
+            Some("Bind file")
+        );
+        assert_eq!(synced_series.units[1].progress_label, "42%");
+
+        let mixed = shelf
+            .iter()
+            .find(|w| w.title == "Mixed Bound And Synced")
+            .expect("Mixed Bound And Synced");
+        assert_eq!(mixed.bound_unit_count, 1);
+        assert_eq!(mixed.resume_unit_uid, mixed_bound_v1_uid);
+        assert!(mixed.units[0].is_bound);
+        assert!(!mixed.units[1].is_bound);
+        assert_eq!(mixed.units[1].asset_badge.as_deref(), Some("Bind file"));
+        assert_eq!(mixed.units[1].progress_label, "50%");
     }
 }

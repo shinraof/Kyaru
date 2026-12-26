@@ -18,7 +18,7 @@ use super::transport::SyncError;
 pub const SYNC_PROTOCOL_VERSION: u32 = 1;
 pub const EVENT_CHUNK_MAX_EVENTS: usize = 2000;
 
-pub const WHITELISTED_SYNC_SETTINGS: [&str; 7] = [
+pub const WHITELISTED_SYNC_SETTINGS: [&str; 23] = [
     "day_rollover_hour",
     "timezone_id",
     "session_gap_seconds",
@@ -26,7 +26,44 @@ pub const WHITELISTED_SYNC_SETTINGS: [&str; 7] = [
     "max_lookup_credit_seconds",
     "clamp_repetitions",
     "extra_punctuation_regex",
+    "epub_strip_publisher_tags",
+    "epub_custom_strip_patterns",
+    "library_ui_prefs",
+    "goal_custom_meta_v1",
+    "watch_mining.audio_pad_start_ms",
+    "watch_mining.audio_pad_end_ms",
+    "watch_mining.audio_format",
+    "watch_mining.screenshot_mode",
+    "watch_mining.animated_avif_fps",
+    "watch_mining.animated_avif_max_width",
+    "watch_mining.animated_avif_max_duration_sec",
+    "watch_mining.picture_field",
+    "watch_mining.sentence_audio_field",
+    "watch_mining.sentence_field",
+    "watch_mining.update_last_card_overwrite",
+    "ui_portable_prefs_v1",
 ];
+
+pub const OPT_IN_MEDIA_SERVERS_SETTING_KEY: &str = "media_servers_config_v1";
+pub const OPT_IN_JIMAKU_SETTING_KEY: &str = "jimaku_config_v1";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncSettingsOptions {
+    pub sync_media_servers: bool,
+    pub sync_jimaku: bool,
+}
+
+pub fn allowed_sync_setting_keys(opts: SyncSettingsOptions) -> Vec<&'static str> {
+    let mut keys = Vec::with_capacity(WHITELISTED_SYNC_SETTINGS.len() + 2);
+    keys.extend_from_slice(&WHITELISTED_SYNC_SETTINGS);
+    if opts.sync_media_servers {
+        keys.push(OPT_IN_MEDIA_SERVERS_SETTING_KEY);
+    }
+    if opts.sync_jimaku {
+        keys.push(OPT_IN_JIMAKU_SETTING_KEY);
+    }
+    keys
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -350,6 +387,18 @@ pub fn decompress_json_gzip<T: for<'de> Deserialize<'de>>(
 pub fn capture_aggregate_snapshot_conn(
     conn: &Connection,
     existing_chunk_index: BTreeMap<String, EventChunkMeta>,
+) -> Result<AggregateSnapshot, SyncError> {
+    capture_aggregate_snapshot_conn_with_options(
+        conn,
+        existing_chunk_index,
+        SyncSettingsOptions::default(),
+    )
+}
+
+pub fn capture_aggregate_snapshot_conn_with_options(
+    conn: &Connection,
+    existing_chunk_index: BTreeMap<String, EventChunkMeta>,
+    settings_opts: SyncSettingsOptions,
 ) -> Result<AggregateSnapshot, SyncError> {
     let db_schema_version: u32 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
@@ -787,18 +836,14 @@ pub fn capture_aggregate_snapshot_conn(
         }
     }
 
-    // Strictly whitelisted settings only
+    // Strictly allowed settings (whitelisted portable prefs + opt-in media servers / Jimaku)
+    let allowed_setting_keys = allowed_sync_setting_keys(settings_opts);
     let mut settings = BTreeMap::new();
     {
         let mut stmt = conn
             .prepare(
                 "SELECT key, value, updated_at, updated_by_device_id
                  FROM settings
-                 WHERE key IN (
-                    'day_rollover_hour', 'timezone_id', 'session_gap_seconds',
-                    'adaptive_tolerance', 'max_lookup_credit_seconds', 'clamp_repetitions',
-                    'extra_punctuation_regex'
-                 )
                  ORDER BY key ASC",
             )
             .map_err(crate::db::DbError::Sqlite)?;
@@ -814,7 +859,7 @@ pub fn capture_aggregate_snapshot_conn(
             .map_err(crate::db::DbError::Sqlite)?;
         for r in rows {
             let s = r.map_err(crate::db::DbError::Sqlite)?;
-            if WHITELISTED_SYNC_SETTINGS.contains(&s.key.as_str()) {
+            if allowed_setting_keys.contains(&s.key.as_str()) {
                 settings.insert(s.key.clone(), s);
             }
         }
@@ -1246,6 +1291,24 @@ pub fn materialize_snapshot_to_db_conn(
     events: &EventChunkPayload,
     commit_marker_json: Option<&str>,
     strict_replace: bool,
+) -> Result<Vec<String>, SyncError> {
+    materialize_snapshot_to_db_conn_with_options(
+        conn,
+        snapshot,
+        events,
+        commit_marker_json,
+        strict_replace,
+        SyncSettingsOptions::default(),
+    )
+}
+
+pub fn materialize_snapshot_to_db_conn_with_options(
+    conn: &mut Connection,
+    snapshot: &AggregateSnapshot,
+    events: &EventChunkPayload,
+    commit_marker_json: Option<&str>,
+    strict_replace: bool,
+    settings_opts: SyncSettingsOptions,
 ) -> Result<Vec<String>, SyncError> {
     let tx = conn.transaction().map_err(crate::db::DbError::Sqlite)?;
     let now = chrono::Utc::now().timestamp_millis();
@@ -1731,9 +1794,10 @@ pub fn materialize_snapshot_to_db_conn(
         .map_err(crate::db::DbError::Sqlite)?;
     }
 
-    // 5. Reconcile whitelisted settings
+    // 5. Reconcile allowed settings (never deleting/overwriting un-opted-in local credentials)
+    let allowed_setting_keys = allowed_sync_setting_keys(settings_opts);
     for setting in snapshot.settings.values() {
-        if WHITELISTED_SYNC_SETTINGS.contains(&setting.key.as_str()) {
+        if allowed_setting_keys.contains(&setting.key.as_str()) {
             tx.execute(
                 "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
                  VALUES (?1, ?2, ?3, ?4)
