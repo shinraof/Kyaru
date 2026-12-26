@@ -891,4 +891,136 @@ describe("EpubImportModal Bookshelf grouping", () => {
     const nameInput = screen.getByLabelText(/Bookshelf Name/i) as HTMLInputElement;
     expect(nameInput.value).toBe("人間失格");
   });
+
+  it("shows All / On Device chip and unboxed Host · Name label for Host-available books, downloading and opening ReaderShell on tap while staying stat-free", async () => {
+    const services = createMockServices();
+    const onOpenReader = vi.fn();
+    const shelfWorks: BookshelfWork[] = [
+      {
+        uid: "work-local-book",
+        title: "ローカル小説",
+        variant: "",
+        subcategory: "Light Novel",
+        description: "",
+        coverBlobSha256: null,
+        updatedAt: 2000,
+        lastReadAt: 2000,
+        resumeUnitUid: "u-local-1",
+        resumeUnitLabel: "Vol. 1",
+        overallPercentComplete: 25,
+        bookmarkSummary: "25%",
+        isFinished: false,
+        boundUnitCount: 1,
+        units: [
+          {
+            uid: "u-local-1",
+            workUid: "work-local-book",
+            unitKind: "volume",
+            sortIndex: 1,
+            numberLabel: "1",
+            title: "ローカル小説 1",
+            coverBlobSha256: null,
+            mediaAssetUri: "managed://local.epub",
+            mediaAssetSha256: "sha-local",
+            surface: "epub",
+            assetBadge: "EPUB",
+            percentComplete: 25,
+            progressLabel: "25%",
+            lastOpenedAt: 2000,
+            isBound: true,
+            isFinished: false,
+          },
+        ],
+      },
+      {
+        uid: "work-host-manga",
+        title: "ホスト漫画",
+        variant: "",
+        subcategory: "Manga",
+        description: "",
+        coverBlobSha256: null,
+        updatedAt: 1500,
+        lastReadAt: 1500,
+        resumeUnitUid: "u-host-m1",
+        resumeUnitLabel: "Vol. 1",
+        overallPercentComplete: 0,
+        bookmarkSummary: "Unread",
+        isFinished: false,
+        boundUnitCount: 0,
+        units: [
+          {
+            uid: "u-host-m1",
+            workUid: "work-host-manga",
+            unitKind: "volume",
+            sortIndex: 1,
+            numberLabel: "1",
+            title: "ホスト漫画 1",
+            coverBlobSha256: null,
+            mediaAssetUri: null,
+            mediaAssetSha256: "sha-host-m1",
+            surface: "manga",
+            assetBadge: "CBZ",
+            percentComplete: 0,
+            progressLabel: "Unread",
+            lastOpenedAt: null,
+            isBound: false,
+            isFinished: false,
+            connectHostAvailable: true,
+            connectHostName: "Meiya PC",
+            cloudSizeBytes: 42 * 1024 * 1024,
+          },
+        ],
+      },
+    ];
+    vi.spyOn(services, "getReadingBookshelf").mockResolvedValue(shelfWorks);
+    const dlSpy = vi
+      .spyOn(services, "downloadSyncedUnitMedia")
+      .mockResolvedValue({
+        unitUid: "u-host-m1",
+        mediaAssetUri: "managed://sha-host-m1.cbz",
+        mediaAssetSha256: "sha-host-m1",
+        mokuroAssetUri: null,
+        bytesDownloaded: 42 * 1024 * 1024,
+      });
+
+    render(
+      <BookshelfView
+        services={services}
+        onTitleChange={vi.fn()}
+        onOpenReader={onOpenReader}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("ローカル小説")).toBeTruthy();
+      expect(screen.getByText("ホスト漫画")).toBeTruthy();
+      expect(screen.getByText(/Host · Meiya PC · 42\.0 MB/i)).toBeTruthy();
+    });
+
+    // Shelf stays 100% stat-free
+    expect(document.body.textContent).not.toMatch(/\b(chars|cph|pph|lookup)\b/i);
+
+    // Filter to On Device hides remote-only Host book
+    const storageGroup = screen.getByRole("group", {
+      name: "Bookshelf storage filter",
+    });
+    const onDeviceBtn = storageGroup.querySelectorAll("button")[1];
+    fireEvent.click(onDeviceBtn);
+    await waitFor(() => {
+      expect(screen.getByText("ローカル小説")).toBeTruthy();
+      expect(screen.queryByText("ホスト漫画")).toBeNull();
+    });
+
+    // Back to All and tap the Host book -> downloads via downloadSyncedUnitMedia and opens ReaderShell
+    fireEvent.click(storageGroup.querySelectorAll("button")[0]);
+    await waitFor(() => {
+      expect(screen.getByText("ホスト漫画")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByText("ホスト漫画"));
+    await waitFor(() => {
+      expect(dlSpy).toHaveBeenCalledWith("u-host-m1");
+      expect(onOpenReader).toHaveBeenCalledWith("work-host-manga", "u-host-m1");
+    });
+  });
 });

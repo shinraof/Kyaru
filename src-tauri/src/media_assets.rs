@@ -309,6 +309,10 @@ pub struct BookshelfUnit {
     pub cloud_available: bool,
     pub cloud_size_bytes: Option<u64>,
     pub cloud_mokuro_sha256: Option<String>,
+    #[serde(default)]
+    pub connect_host_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_host_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2165,6 +2169,8 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
             cloud_available,
             cloud_size_bytes,
             cloud_mokuro_sha256,
+            connect_host_available: false,
+            connect_host_name: None,
         };
 
         let entry = grouped.entry(raw.work_uid.clone()).or_insert_with(|| {
@@ -2346,6 +2352,24 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
             .then_with(|| a.title.cmp(&b.title))
     });
     Ok(result)
+}
+
+pub fn annotate_bookshelf_with_connect_host(
+    works: &mut [BookshelfWork],
+    active_host_name: Option<&str>,
+) {
+    let Some(host_name) = active_host_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    for work in works {
+        for unit in &mut work.units {
+            if !unit.is_bound && unit.cloud_available {
+                unit.connect_host_available = true;
+                unit.connect_host_name = Some(host_name.to_string());
+                unit.asset_badge = Some(format!("Host · {host_name}"));
+            }
+        }
+    }
 }
 
 /// Parses an RFC 7233 single byte range (`bytes=START-END`, `bytes=START-`, `bytes=-SUFFIX`).

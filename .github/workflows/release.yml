@@ -382,6 +382,150 @@ jobs:
           print(final_kt)
           PY
 
+      - name: Patch AndroidManifest.xml for Kyaru Connect (camera permission and deep link)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import xml.etree.ElementTree as ET
+
+          ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+          manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          if not manifest.is_file():
+              raise SystemExit(f"AndroidManifest.xml not found at {manifest}")
+
+          original_text = manifest.read_text(encoding="utf-8")
+          text = original_text
+
+          # 1. Ensure CAMERA permission (for Kyaru Connect QR code pairing scanner).
+          has_camera_attr = re.search(
+              r'<uses-permission\b[^>]*android:name\s*=\s*["\']android\.permission\.CAMERA["\']',
+              text,
+          )
+          if has_camera_attr is None:
+              manifest_open = re.search(r"<manifest\b[^>]*>", text)
+              if manifest_open is None:
+                  raise SystemExit(f"Could not locate <manifest> opening tag in {manifest}")
+              camera_perm = '\n    <uses-permission android:name="android.permission.CAMERA" />'
+              text = text[:manifest_open.end()] + camera_perm + text[manifest_open.end():]
+
+          # 2. Locate <activity ... MainActivity> and ensure kyaru://pair deep-link intent-filter.
+          main_activity_matches = [
+              m
+              for m in re.finditer(r"<activity\b[^>]*>", text)
+              if re.search(
+                  r'android:name\s*=\s*["\'](?:[^"\']*\.)?MainActivity["\']',
+                  m.group(0),
+              )
+          ]
+          if len(main_activity_matches) != 1:
+              raise SystemExit(
+                  f"Expected exactly 1 <activity ... MainActivity> tag in {manifest}, "
+                  f"found {len(main_activity_matches)}"
+              )
+
+          open_match = main_activity_matches[0]
+          if open_match.group(0).rstrip().endswith("/>"):
+              raise SystemExit(
+                  f"MainActivity <activity> tag in {manifest} is self-closing and cannot hold an <intent-filter>"
+              )
+
+          close_idx = text.find("</activity>", open_match.end())
+          next_open = re.search(r"<activity\b", text[open_match.end():])
+          if close_idx == -1 or (next_open is not None and open_match.end() + next_open.start() < close_idx):
+              raise SystemExit(f"Could not locate closing </activity> for MainActivity in {manifest}")
+
+          if 'android:scheme="kyaru"' not in text and "android:scheme='kyaru'" not in text:
+              line_start = text.rfind("\n", 0, close_idx)
+              prefix_on_line = text[line_start + 1:close_idx] if line_start != -1 else ""
+              if line_start != -1 and (prefix_on_line == "" or prefix_on_line.isspace()):
+                  activity_indent = prefix_on_line
+                  insert_at = line_start + 1
+                  leading = ""
+                  trailing = ""
+              else:
+                  activity_indent = "        "
+                  insert_at = close_idx
+                  leading = "\n"
+                  trailing = activity_indent
+
+              child_indent = activity_indent + "    "
+              inner_indent = child_indent + "    "
+              intent_filter = (
+                  f"{leading}{child_indent}<intent-filter>\n"
+                  f'{inner_indent}<action android:name="android.intent.action.VIEW" />\n'
+                  f'{inner_indent}<category android:name="android.intent.category.DEFAULT" />\n'
+                  f'{inner_indent}<category android:name="android.intent.category.BROWSABLE" />\n'
+                  f'{inner_indent}<data android:scheme="kyaru" android:host="pair" />\n'
+                  f"{child_indent}</intent-filter>\n{trailing}"
+              )
+              text = text[:insert_at] + intent_filter + text[insert_at:]
+
+          if text != original_text:
+              manifest.write_text(text, encoding="utf-8")
+
+          # 3. Validate resulting XML with ElementTree and verify required elements.
+          final_text = manifest.read_text(encoding="utf-8")
+          try:
+              root = ET.fromstring(final_text)
+          except ET.ParseError as exc:
+              raise SystemExit(f"Patched {manifest} is not valid XML: {exc}") from exc
+
+          if root.tag != "manifest":
+              raise SystemExit(f"Expected <manifest> root element in {manifest}, got <{root.tag}>")
+
+          has_camera_perm = any(
+              elem.attrib.get(f"{ANDROID_NS}name") == "android.permission.CAMERA"
+              for elem in root.findall("uses-permission")
+          )
+          if not has_camera_perm:
+              raise SystemExit(
+                  f"Post-patch verification failed in {manifest}: "
+                  'missing <uses-permission android:name="android.permission.CAMERA" />'
+              )
+
+          def is_main_activity_name(name):
+              return bool(name) and (name == "MainActivity" or name.endswith(".MainActivity"))
+
+          main_activities = [
+              act
+              for act in root.findall("./application/activity")
+              if is_main_activity_name(act.attrib.get(f"{ANDROID_NS}name"))
+          ]
+          if len(main_activities) != 1:
+              raise SystemExit(
+                  f"Post-patch verification failed in {manifest}: "
+                  f"expected 1 MainActivity <activity>, found {len(main_activities)}"
+              )
+
+          has_deep_link = False
+          for flt in main_activities[0].findall("intent-filter"):
+              actions = {a.attrib.get(f"{ANDROID_NS}name") for a in flt.findall("action")}
+              categories = {c.attrib.get(f"{ANDROID_NS}name") for c in flt.findall("category")}
+              datas = {
+                  (d.attrib.get(f"{ANDROID_NS}scheme"), d.attrib.get(f"{ANDROID_NS}host"))
+                  for d in flt.findall("data")
+              }
+              if (
+                  "android.intent.action.VIEW" in actions
+                  and "android.intent.category.DEFAULT" in categories
+                  and "android.intent.category.BROWSABLE" in categories
+                  and ("kyaru", "pair") in datas
+              ):
+                  has_deep_link = True
+                  break
+
+          if not has_deep_link:
+              raise SystemExit(
+                  f"Post-patch verification failed in {manifest}: "
+                  "missing kyaru://pair <intent-filter> inside MainActivity"
+              )
+
+          print(f"Verified Kyaru Connect AndroidManifest.xml patch in {manifest}:")
+          print(final_text)
+          PY
+
       - name: Build Android release APK (arm64-v8a)
         env:
           LINDERA_BUILD_DICTIONARY_CACHE_DIR: ${{ runner.temp }}/lindera-cache

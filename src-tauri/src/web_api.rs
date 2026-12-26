@@ -64,6 +64,8 @@ pub(crate) struct AppState {
     pub(crate) manga_cache: crate::manga::MangaCache,
     pub(crate) webnovels: crate::webnovel::WebnovelController,
     pub(crate) media_servers: crate::media_server::MediaServerController,
+    pub(crate) connect: crate::connect::ConnectController,
+    pub(crate) local_media_server: crate::media_stream_server::LocalMediaStreamServer,
     pub(crate) telemetry: TelemetryRuntime,
     pub(crate) sync: crate::sync::SyncController,
     pub(crate) hachidori_root: std::path::PathBuf,
@@ -253,6 +255,32 @@ pub fn build_router_with_services(
     sync: crate::sync::SyncController,
     opts: WebApiOptions,
 ) -> Router {
+    let app_data_root = db
+        .path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| FsPath::new("."))
+        .to_path_buf();
+    let connect = crate::connect::ConnectController::new(
+        app_data_root,
+        db.clone(),
+        covers.clone(),
+        media_assets.clone(),
+        telemetry.clone(),
+        sync.clone(),
+    );
+    build_router_with_connect(db, covers, media_assets, telemetry, sync, connect, opts)
+}
+
+pub fn build_router_with_connect(
+    db: DbHandle,
+    covers: CoverStore,
+    media_assets: MediaAssetStore,
+    telemetry: TelemetryRuntime,
+    sync: crate::sync::SyncController,
+    connect: crate::connect::ConnectController,
+    opts: WebApiOptions,
+) -> Router {
     let http_client = reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(10))
@@ -268,7 +296,7 @@ pub fn build_router_with_services(
     let hachidori_token = crate::hachidori::new_session_token();
     let epub_cache = crate::epub::EpubCache::new();
     let webnovels = crate::webnovel::WebnovelController::new(
-        app_data_root,
+        app_data_root.clone(),
         db.clone(),
         media_assets.clone(),
         covers.clone(),
@@ -279,6 +307,19 @@ pub fn build_router_with_services(
         covers.clone(),
         media_assets.clone(),
     );
+    let torrents = crate::torrent::TorrentController::new(
+        app_data_root.join("torrents"),
+        db.clone(),
+        media_assets.clone(),
+    );
+    let local_media_server =
+        crate::media_stream_server::LocalMediaStreamServer::with_media_servers(
+            db.clone(),
+            media_assets.clone(),
+            torrents,
+            media_servers.clone(),
+        )
+        .with_connect(connect.clone());
     let state = AppState {
         db,
         covers,
@@ -287,6 +328,8 @@ pub fn build_router_with_services(
         manga_cache: crate::manga::MangaCache::new(),
         webnovels,
         media_servers,
+        connect,
+        local_media_server,
         telemetry,
         sync,
         hachidori_root: hachidori_root.clone(),
@@ -730,6 +773,10 @@ pub fn build_router_with_services(
                 get(resolve_unit_video_stream_handler),
             )
             .route(
+                "/api/v1/video/units/{uid}/stream",
+                get(resolve_unit_video_stream_handler),
+            )
+            .route(
                 "/api/v1/video/import/local",
                 post(import_local_video_handler),
             )
@@ -800,6 +847,73 @@ pub fn build_router_with_services(
             .route(
                 "/api/v1/hoshi-android/export-archive",
                 post(export_hoshi_android_archive_handler),
+            )
+            // Kyaru Connect routes
+            .route("/api/v1/connect/status", get(get_connect_status_handler))
+            .route("/api/v1/connect/config", put(update_connect_config_handler))
+            .route(
+                "/api/v1/connect/host/ticket",
+                post(create_connect_pairing_ticket_handler),
+            )
+            .route(
+                "/api/v1/connect/host/approve",
+                post(respond_connect_pairing_request_handler),
+            )
+            .route(
+                "/api/v1/connect/host/clients/{device_id}",
+                delete(revoke_connect_client_handler),
+            )
+            .route(
+                "/api/v1/connect/host/regenerate-cert",
+                post(regenerate_connect_host_cert_handler),
+            )
+            .route(
+                "/api/v1/connect/client/discover",
+                get(discover_connect_lan_hosts_handler),
+            )
+            .route(
+                "/api/v1/connect/client/pair-uri",
+                post(pair_connect_with_uri_handler),
+            )
+            .route(
+                "/api/v1/connect/client/pair-request",
+                post(request_connect_pairing_handler),
+            )
+            .route(
+                "/api/v1/connect/client/pair-poll",
+                post(poll_connect_pairing_handler),
+            )
+            .route(
+                "/api/v1/connect/client/pair-pin",
+                post(complete_connect_pin_pairing_handler),
+            )
+            .route(
+                "/api/v1/connect/client/select-host",
+                post(switch_connect_host_handler),
+            )
+            .route(
+                "/api/v1/connect/client/hosts/{host_id}",
+                delete(remove_connect_host_handler),
+            )
+            .route(
+                "/api/v1/connect/client/sync-now",
+                post(run_connect_sync_now_handler),
+            )
+            .route(
+                "/api/v1/connect/client/refresh-watch",
+                post(refresh_connect_watch_shelf_handler),
+            )
+            .route(
+                "/api/v1/connect/client/video/{unit_uid}/download",
+                post(download_connect_video_handler),
+            )
+            .route(
+                "/api/v1/connect/client/dictionary/lookup",
+                post(lookup_connect_host_dictionary_handler),
+            )
+            .route(
+                "/api/v1/connect/host/dictionary/respond",
+                post(respond_connect_dictionary_lookup_handler),
             );
     }
 
@@ -1881,6 +1995,9 @@ async fn download_synced_unit_media_handler(
     State(state): State<AppState>,
     Path(unit_uid): Path<String>,
 ) -> Result<Response, SyncApiError> {
+    if let Some(Ok(res)) = state.connect.try_download_synced_unit_media(&unit_uid).await {
+        return Ok(Json(res).into_response());
+    }
     if let Some(resp) = reject_local_folder_over_lan(&state).await? {
         return Ok(resp);
     }
@@ -2378,10 +2495,23 @@ async fn inspect_unit_media_handler(
     Path(uid): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let store = state.media_assets.clone();
-    let mut info = state
+    let uid_c = uid.clone();
+    let local_res = state
         .db
-        .read(move |conn| media_assets::inspect_unit_asset(conn, &store, &uid))
-        .await?;
+        .read(move |conn| media_assets::inspect_unit_asset(conn, &store, &uid_c))
+        .await;
+    let mut info = match local_res {
+        Ok(info) if info.exists && info.media_asset_uri.is_some() => info,
+        Ok(info) => match state.connect.inspect_remote_video_asset(&uid).await? {
+            Some(remote) => remote,
+            None => info,
+        },
+        Err(DbError::NotFound(_)) => match state.connect.inspect_remote_video_asset(&uid).await? {
+            Some(remote) => remote,
+            None => return Err(ApiError(DbError::NotFound(format!("Unit '{uid}' not found")))),
+        },
+        Err(err) => return Err(ApiError(err)),
+    };
     if state.allow_lan {
         media_assets::sanitize_media_asset_info_for_lan(&mut info);
     }
@@ -2563,6 +2693,8 @@ async fn get_reading_bookshelf_handler(
         .db
         .read(media_assets::list_reading_bookshelf)
         .await?;
+    let host_name = state.connect.active_paired_host().map(|h| h.device_name);
+    media_assets::annotate_bookshelf_with_connect_host(&mut works, host_name.as_deref());
     if state.allow_lan {
         media_assets::sanitize_bookshelf_for_lan(&mut works);
     }
@@ -3485,15 +3617,7 @@ async fn lookup_dictionary_terms_handler(
     State(state): State<AppState>,
     Json(req): Json<crate::dictionary::DictionaryLookupRequest>,
 ) -> Result<Json<crate::dictionary::DictionaryLookupResponse>, ApiError> {
-    let cfg = state.db.read(crate::dictionary::DictionaryConfig::load).await?;
-    let endpoint = req
-        .endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&cfg.endpoint);
-    let scan_length = req.scan_length.unwrap_or(cfg.scan_length);
-    let res = crate::dictionary::lookup_dictionary_terms(endpoint, &req.text, scan_length).await?;
+    let res = state.connect.lookup_dictionary_with_policy(&req).await?;
     Ok(Json(res))
 }
 
@@ -3508,11 +3632,7 @@ async fn mine_dictionary_entry_handler(
 async fn list_watch_shelf_handler(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<crate::video::WatchShelfWork>>, ApiError> {
-    let redact_lan = state.allow_lan;
-    let items = state
-        .db
-        .read(move |conn| crate::video::list_watch_shelf(conn, redact_lan))
-        .await?;
+    let items = state.connect.list_merged_watch_shelf(state.allow_lan).await?;
     Ok(Json(items))
 }
 
@@ -3522,11 +3642,26 @@ async fn get_unit_subtitles_handler(
 ) -> Result<Json<crate::video::VideoSubtitleTrack>, ApiError> {
     let store = state.media_assets.clone();
     let redact_lan = state.allow_lan;
-    let track = state
+    let uid_c = uid.clone();
+    let local_res = state
         .db
-        .read(move |conn| crate::video::get_unit_subtitles(conn, &store, &uid, redact_lan))
-        .await?;
-    Ok(Json(track))
+        .read(move |conn| crate::video::get_unit_subtitles(conn, &store, &uid_c, redact_lan))
+        .await;
+    match local_res {
+        Ok(track) if !track.cues.is_empty() => Ok(Json(track)),
+        Ok(empty_track) => {
+            if let Ok(Some(remote)) = state.connect.fetch_unit_subtitles_fallback(&uid).await {
+                return Ok(Json(remote));
+            }
+            Ok(Json(empty_track))
+        }
+        Err(err) => {
+            if let Ok(Some(remote)) = state.connect.fetch_unit_subtitles_fallback(&uid).await {
+                return Ok(Json(remote));
+            }
+            Err(ApiError(err))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -3559,43 +3694,88 @@ async fn attach_unit_subtitle_handler(
     Ok(Json(track))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveVideoStreamQuery {
+    #[serde(default)]
+    quality: Option<String>,
+    #[serde(default)]
+    start: Option<f64>,
+}
+
 async fn resolve_unit_video_stream_handler(
     State(state): State<AppState>,
     Path(uid): Path<String>,
+    Query(query): Query<ResolveVideoStreamQuery>,
 ) -> Result<Json<crate::video::ResolvedVideoStream>, ApiError> {
-    let unit = state
+    let unit_opt = state
         .db
         .read({
             let u = uid.clone();
-            move |conn| crate::db::library::get_unit_by_uid(conn, &u)
+            move |conn| Ok(crate::db::library::get_unit_by_uid(conn, &u).ok())
         })
         .await?;
-    let uri = unit.media_asset_uri.unwrap_or_default();
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
+    let uri = unit_opt
+        .as_ref()
+        .and_then(|u| u.media_asset_uri.as_deref())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let is_explicit_connect = uri.starts_with("kyaru-connect://");
+    let has_local = !uri.is_empty() && !is_explicit_connect;
+    if !has_local {
+        if let Some(host) = state.connect.active_paired_host() {
+            let eff_quality = query
+                .quality
+                .as_deref()
+                .map(crate::connect::ConnectVideoQuality::from_query_str)
+                .unwrap_or_else(|| state.connect.current_config().video_quality);
+            let stream_url = state
+                .local_media_server
+                .connect_video_stream_url(&uid, Some(eff_quality), query.start)
+                .await?;
+            return Ok(Json(crate::video::ResolvedVideoStream {
+                unit_uid: uid,
+                stream_url,
+                is_external: false,
+                is_connect_host_stream: true,
+                connect_video_quality: Some(eff_quality),
+                supports_transcode: host.ffmpeg_available,
+            }));
+        }
         return Err(ApiError(DbError::Validation(
             "Unit has no bound video asset".into(),
         )));
     }
-    if crate::video::is_youtube_url(trimmed) {
-        let resolved = crate::video::resolve_youtube_stream_url(trimmed).await?;
+    if crate::video::is_youtube_url(&uri) {
+        let resolved = crate::video::resolve_youtube_stream_url(&uri).await?;
         return Ok(Json(crate::video::ResolvedVideoStream {
             unit_uid: uid,
             stream_url: resolved,
             is_external: true,
+            is_connect_host_stream: false,
+            connect_video_quality: None,
+            supports_transcode: false,
         }));
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if uri.starts_with("http://") || uri.starts_with("https://") {
         return Ok(Json(crate::video::ResolvedVideoStream {
             unit_uid: uid,
-            stream_url: trimmed.to_string(),
+            stream_url: uri,
             is_external: true,
+            is_connect_host_stream: false,
+            connect_video_quality: None,
+            supports_transcode: false,
         }));
     }
     Ok(Json(crate::video::ResolvedVideoStream {
         unit_uid: uid.clone(),
         stream_url: format!("/api/v1/units/{uid}/media"),
         is_external: false,
+        is_connect_host_stream: false,
+        connect_video_quality: None,
+        supports_transcode: false,
     }))
 }
 
@@ -4407,6 +4587,187 @@ async fn save_mpv_script_opt_handler(
             content: body.content,
         },
     )?))
+}
+
+// ---------------------------------------------------------------------------
+// Kyaru Connect HTTP Parity Handlers
+// ---------------------------------------------------------------------------
+
+async fn get_connect_status_handler(
+    State(state): State<AppState>,
+) -> Json<crate::connect::ConnectStatus> {
+    Json(state.connect.get_status().await)
+}
+
+async fn update_connect_config_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::connect::ConnectConfigUpdate>,
+) -> Result<Json<crate::connect::ConnectStatus>, ApiError> {
+    let status = state.connect.update_config(input).await?;
+    Ok(Json(status))
+}
+
+async fn create_connect_pairing_ticket_handler(
+    State(state): State<AppState>,
+) -> Result<Json<crate::connect::PairingTicketInfo>, ApiError> {
+    let ticket = state.connect.create_pairing_ticket().await?;
+    Ok(Json(ticket))
+}
+
+async fn respond_connect_pairing_request_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::connect::ConnectApprovePairingInput>,
+) -> Result<Json<crate::connect::PendingPairingRequest>, ApiError> {
+    let req = state.connect.respond_pairing_request(input).await?;
+    Ok(Json(req))
+}
+
+async fn revoke_connect_client_handler(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+) -> Result<Json<crate::connect::ConnectStatus>, ApiError> {
+    let status = state.connect.revoke_client(&device_id).await?;
+    Ok(Json(status))
+}
+
+async fn regenerate_connect_host_cert_handler(
+    State(state): State<AppState>,
+) -> Result<Json<crate::connect::ConnectStatus>, ApiError> {
+    let status = state.connect.regenerate_host_cert().await?;
+    Ok(Json(status))
+}
+
+async fn discover_connect_lan_hosts_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::connect::DiscoveredLanHost>>, ApiError> {
+    let hosts = state.connect.discover_lan_hosts().await?;
+    Ok(Json(hosts))
+}
+
+async fn pair_connect_with_uri_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::connect::ConnectPairingUriInput>,
+) -> Result<Json<crate::connect::PairedHostSummary>, ApiError> {
+    let host = state.connect.pair_with_uri(input).await?;
+    Ok(Json(host))
+}
+
+async fn request_connect_pairing_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::connect::ConnectPairRequestInput>,
+) -> Result<Json<crate::connect::ConnectPairRequestResult>, ApiError> {
+    let res = state.connect.request_pairing(input).await?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectPollBody {
+    host_url: String,
+    request_id: String,
+}
+
+async fn poll_connect_pairing_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectPollBody>,
+) -> Result<Json<crate::connect::ConnectPairRequestResult>, ApiError> {
+    let res = state
+        .connect
+        .poll_pairing(&body.host_url, &body.request_id)
+        .await?;
+    Ok(Json(res))
+}
+
+async fn complete_connect_pin_pairing_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::connect::ConnectCompletePinInput>,
+) -> Result<Json<crate::connect::PairedHostSummary>, ApiError> {
+    let host = state.connect.complete_pin_pairing(input).await?;
+    Ok(Json(host))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectSelectHostBody {
+    #[serde(default)]
+    host_id: Option<String>,
+}
+
+async fn switch_connect_host_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectSelectHostBody>,
+) -> Result<Json<crate::connect::ConnectStatus>, ApiError> {
+    let status = state.connect.switch_host(body.host_id).await?;
+    Ok(Json(status))
+}
+
+async fn remove_connect_host_handler(
+    State(state): State<AppState>,
+    Path(host_id): Path<String>,
+) -> Result<Json<crate::connect::ConnectStatus>, ApiError> {
+    let status = state.connect.remove_host(&host_id).await?;
+    Ok(Json(status))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectSyncNowBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn run_connect_sync_now_handler(
+    State(state): State<AppState>,
+    body: Option<Json<ConnectSyncNowBody>>,
+) -> Result<Json<crate::sync::SyncRunResult>, SyncApiError> {
+    let reason = body.and_then(|Json(b)| b.reason);
+    let res = state.connect.run_sync_now(reason).await?;
+    Ok(Json(res))
+}
+
+async fn refresh_connect_watch_shelf_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::video::WatchShelfWork>>, ApiError> {
+    let works = state
+        .connect
+        .refresh_watch_shelf(state.allow_lan)
+        .await?;
+    Ok(Json(works))
+}
+
+async fn download_connect_video_handler(
+    State(state): State<AppState>,
+    Path(unit_uid): Path<String>,
+) -> Result<Json<crate::connect::DownloadConnectVideoResult>, ApiError> {
+    let res = state.connect.download_connect_video(&unit_uid).await?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectHostDictLookupBody {
+    text: String,
+    #[serde(default)]
+    scan_length: Option<usize>,
+}
+
+async fn lookup_connect_host_dictionary_handler(
+    State(state): State<AppState>,
+    Json(body): Json<ConnectHostDictLookupBody>,
+) -> Result<Json<crate::dictionary::DictionaryLookupResponse>, ApiError> {
+    let res = state
+        .connect
+        .lookup_host_dictionary(&body.text, body.scan_length)
+        .await?;
+    Ok(Json(res))
+}
+
+async fn respond_connect_dictionary_lookup_handler(
+    State(state): State<AppState>,
+    Json(input): Json<crate::connect::ConnectDictLookupResponseInput>,
+) -> Result<Json<crate::connect::ConnectAck>, ApiError> {
+    state.connect.respond_dictionary_lookup(input)?;
+    Ok(Json(crate::connect::ConnectAck { ok: true }))
 }
 
 #[cfg(test)]

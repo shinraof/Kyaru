@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BarChart3,
   BookOpen,
+  Link2,
   Moon,
   Play,
   Radio,
   Settings,
   Sun,
+  X,
 } from "lucide-react";
 import { BookshelfView } from "./bookshelf/BookshelfView";
 import { KyaruLogo } from "./components/KyaruLogo";
@@ -15,7 +17,11 @@ import { HachidoriRuntimeProvider } from "./dictionary/embeddedRuntime";
 import { formatDuration } from "./dashboard/formatters";
 import { StatsView, type StatsTabId } from "./dashboard/StatsView";
 import { initServices } from "./services";
-import type { AppServices, LiveStatsSnapshot } from "./services/types";
+import type {
+  AppServices,
+  LiveStatsSnapshot,
+  PendingPairingRequest,
+} from "./services/types";
 import { ReaderShell } from "./reader/ReaderShell";
 import {
   TelemetrySettingsModal,
@@ -29,6 +35,34 @@ import {
 import { WatchView } from "./watch/WatchView";
 
 type AppTab = "collection" | "watch" | "dashboard";
+
+const CONNECT_RESUME_DEBOUNCE_MS = 15_000;
+
+function extractPairingUriFromLocation(): string | null {
+  if (typeof window === "undefined") return null;
+  const href = window.location.href ?? "";
+  if (href.startsWith("kyaru://pair?")) {
+    return href;
+  }
+  const hash = (window.location.hash ?? "").replace(/^#/, "");
+  if (hash.startsWith("kyaru://pair?")) {
+    return hash;
+  }
+  if (hash.startsWith("pair?")) {
+    return `kyaru://${hash}`;
+  }
+  try {
+    const params = new URLSearchParams(window.location.search ?? "");
+    const candidate =
+      params.get("pairingUri") ?? params.get("pair") ?? params.get("url");
+    if (candidate && candidate.trim().startsWith("kyaru://pair?")) {
+      return candidate.trim();
+    }
+  } catch {
+    // Ignore malformed query string
+  }
+  return null;
+}
 
 const TABS: Array<{
   id: AppTab;
@@ -60,6 +94,12 @@ function AppShell({ services }: { services: AppServices }) {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] =
     useState<SettingsTab>("appearance");
+  const [pendingDeepLinkPairUri, setPendingDeepLinkPairUri] = useState<
+    string | null
+  >(null);
+  const [incomingPairReq, setIncomingPairReq] =
+    useState<PendingPairingRequest | null>(null);
+  const [pairReqBusy, setPairReqBusy] = useState(false);
   const [showLogoStudio, setShowLogoStudio] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [externalOpenWorkUid, setExternalOpenWorkUid] = useState<string | null>(null);
@@ -69,6 +109,7 @@ function AppShell({ services }: { services: AppServices }) {
     unitUid: string;
     returnTab: "collection" | "watch";
   } | null>(null);
+  const lastConnectResumeSyncRef = useRef<number>(0);
 
   const handleWindowTitle = useCallback(
     (label: string) => {
@@ -224,6 +265,111 @@ function AppShell({ services }: { services: AppServices }) {
     return () => document.removeEventListener("click", handleDocumentClick);
   }, [services]);
 
+  const triggerConnectSync = useCallback(
+    async (reason: "resume" | "reader_close") => {
+      if (
+        typeof services.getConnectStatus !== "function" ||
+        typeof services.runConnectSyncNow !== "function"
+      ) {
+        return;
+      }
+      if (reason === "resume") {
+        const now = Date.now();
+        if (now - lastConnectResumeSyncRef.current < CONNECT_RESUME_DEBOUNCE_MS) {
+          return;
+        }
+        lastConnectResumeSyncRef.current = now;
+      }
+      try {
+        const st = await services.getConnectStatus();
+        if (st.config.role !== "client" || !st.activeHost) return;
+        const res = await services.runConnectSyncNow(reason);
+        if (res.localChanged) {
+          setRefreshNonce((n) => n + 1);
+        }
+      } catch {
+        // Non-fatal background Connect sync failure (e.g. Host offline)
+      }
+    },
+    [services],
+  );
+
+  // Trigger lightweight Connect sync on app launch & focus / visibility resume
+  useEffect(() => {
+    void triggerConnectSync("resume");
+    const onFocus = () => {
+      void triggerConnectSync("resume");
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void triggerConnectSync("resume");
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [triggerConnectSync]);
+
+  // Surface incoming Kyaru Connect pairing approval requests on the Host
+  useEffect(() => {
+    if (typeof services.subscribeConnectPairingRequests !== "function") return;
+    let active = true;
+    const unsub = services.subscribeConnectPairingRequests((req) => {
+      if (!active) return;
+      if (req.status === "pending" || req.status === "pin_required") {
+        setIncomingPairReq(req);
+      } else {
+        setIncomingPairReq((prev) =>
+          prev?.requestId === req.requestId ? null : prev,
+        );
+      }
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [services]);
+
+  // Detect kyaru://pair?... deep-link URI on launch or hash navigation
+  useEffect(() => {
+    const checkDeepLink = () => {
+      const uri = extractPairingUriFromLocation();
+      if (!uri) return;
+      setPendingDeepLinkPairUri(uri);
+      setSettingsInitialTab("connect");
+      setShowSettings(true);
+    };
+    checkDeepLink();
+    window.addEventListener("hashchange", checkDeepLink);
+    return () => window.removeEventListener("hashchange", checkDeepLink);
+  }, []);
+
+  const handleRespondIncomingPair = useCallback(
+    async (approve: boolean) => {
+      if (!incomingPairReq) return;
+      setPairReqBusy(true);
+      try {
+        const updated = await services.respondConnectPairingRequest({
+          requestId: incomingPairReq.requestId,
+          approve,
+        });
+        if (approve && updated.status === "pin_required" && updated.pinCode) {
+          setIncomingPairReq(updated);
+        } else {
+          setIncomingPairReq(null);
+        }
+      } catch {
+        setIncomingPairReq(null);
+      } finally {
+        setPairReqBusy(false);
+      }
+    },
+    [incomingPairReq, services],
+  );
+
   const hasActiveSession = Boolean(liveStats?.activeSessionUid && liveStats?.activeWorkUid);
 
   const handleJumpToActiveWork = () => {
@@ -260,6 +406,7 @@ function AppShell({ services }: { services: AppServices }) {
             setActiveTab(backTab);
             setRefreshNonce((n) => n + 1);
             handleWindowTitle(backTab === "watch" ? "Watch" : "Bookshelf");
+            void triggerConnectSync("reader_close");
           }}
         />
       </div>
@@ -368,6 +515,67 @@ function AppShell({ services }: { services: AppServices }) {
 
       {/* Main Content Stage */}
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+        {incomingPairReq && (
+          <div
+            role="status"
+            aria-label="Incoming Kyaru Connect pairing request"
+            className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--m3-surface-low)] px-4 py-2.5 text-xs text-[var(--m3-on-surface)]"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <Link2 className="h-4 w-4 shrink-0 text-[var(--m3-primary)]" />
+              <div className="min-w-0">
+                <span className="font-semibold">
+                  {incomingPairReq.clientDeviceName}
+                </span>{" "}
+                <span className="text-[var(--m3-on-surface-variant)]">
+                  ({incomingPairReq.clientPlatform} ·{" "}
+                  <span className="tabular-nums">{incomingPairReq.remoteIp}</span>)
+                  wants to pair with this Kyaru Host.
+                </span>
+                {incomingPairReq.status === "pin_required" &&
+                  incomingPairReq.pinCode && (
+                    <span className="ml-2 font-medium">
+                      PIN:{" "}
+                      <span className="font-mono text-sm font-bold tracking-[0.2em] tabular-nums text-[var(--m3-primary)]">
+                        {incomingPairReq.pinCode}
+                      </span>
+                    </span>
+                  )}
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {incomingPairReq.status === "pending" ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={pairReqBusy}
+                    onClick={() => void handleRespondIncomingPair(false)}
+                    className="h-7 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
+                  >
+                    Deny
+                  </button>
+                  <button
+                    type="button"
+                    disabled={pairReqBusy}
+                    onClick={() => void handleRespondIncomingPair(true)}
+                    className="h-7 rounded-xl bg-[var(--m3-primary)] px-3 text-xs font-semibold text-[var(--m3-on-primary)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  >
+                    Allow
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setIncomingPairReq(null)}
+                  aria-label="Dismiss pairing PIN banner"
+                  className="rounded-full p-1 text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         <main className="mobile-main-safe-bottom min-h-0 flex-1 overflow-y-auto">
           {activeTab === "collection" && (
             <BookshelfView
@@ -471,6 +679,8 @@ function AppShell({ services }: { services: AppServices }) {
         <TelemetrySettingsModal
           services={services}
           initialTab={settingsInitialTab}
+          initialPairingUri={pendingDeepLinkPairUri}
+          onInitialPairingUriHandled={() => setPendingDeepLinkPairUri(null)}
           onClose={() => setShowSettings(false)}
           onSaved={() => setRefreshNonce((n) => n + 1)}
         />

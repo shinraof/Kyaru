@@ -679,7 +679,11 @@ export interface AppServices {
   checkYtdlpStatus(): Promise<YtdlpStatus>;
   inspectYoutubeUrl(url: string): Promise<YoutubeInspectResult>;
   importYoutubeVideo(req: YoutubeImportRequest): Promise<YoutubeImportResult>;
-  resolveUnitVideoStream(unitUid: string): Promise<ResolvedVideoStream>;
+  resolveUnitVideoStream(
+    unitUid: string,
+    quality?: ConnectVideoQuality,
+    startSeconds?: number,
+  ): Promise<ResolvedVideoStream>;
   /** Torrent downloads are desktop-only; the web adapter reports `torrentsSupported = false`. */
   torrentsSupported: boolean;
   searchNyaa(input: NyaaSearchInput): Promise<NyaaSearchResult[]>;
@@ -842,6 +846,47 @@ export interface AppServices {
   uninstallMpvPlugin(pluginId: string): Promise<MpvPluginsOverview>;
   getMpvScriptOpt(name: string): Promise<MpvScriptOptFile>;
   saveMpvScriptOpt(input: SaveMpvScriptOptInput): Promise<MpvScriptOptFile>;
+
+  // Kyaru Connect (Direct Device-to-Device Sync, Streaming & Dictionary Bridge)
+  getConnectStatus(): Promise<ConnectStatus>;
+  updateConnectConfig(input: ConnectConfigUpdate): Promise<ConnectStatus>;
+  createConnectPairingTicket(): Promise<PairingTicketInfo>;
+  respondConnectPairingRequest(
+    input: ConnectApprovePairingInput,
+  ): Promise<PendingPairingRequest>;
+  revokeConnectClient(deviceId: string): Promise<ConnectStatus>;
+  regenerateConnectHostCert(): Promise<ConnectStatus>;
+  discoverConnectLanHosts(): Promise<DiscoveredLanHost[]>;
+  pairConnectWithUri(input: ConnectPairingUriInput): Promise<PairedHostSummary>;
+  requestConnectPairing(
+    input: ConnectPairRequestInput,
+  ): Promise<ConnectPairRequestResult>;
+  pollConnectPairing(
+    hostUrl: string,
+    requestId: string,
+  ): Promise<ConnectPairRequestResult>;
+  completeConnectPinPairing(
+    input: ConnectCompletePinInput,
+  ): Promise<PairedHostSummary>;
+  switchConnectHost(hostId: string | null): Promise<ConnectStatus>;
+  removeConnectHost(hostId: string): Promise<ConnectStatus>;
+  runConnectSyncNow(reason?: string): Promise<SyncRunResult>;
+  refreshConnectWatchShelf(): Promise<WatchShelfWork[]>;
+  downloadConnectVideo(unitUid: string): Promise<DownloadConnectVideoResult>;
+  lookupConnectHostDictionary(
+    text: string,
+    scanLength?: number,
+  ): Promise<DictionaryLookupResponse>;
+  respondConnectDictionaryLookup(
+    input: ConnectDictLookupResponseInput,
+  ): Promise<{ ok: boolean }>;
+  subscribeConnectPairingRequests?(
+    cb: (req: PendingPairingRequest) => void,
+  ): () => void;
+  subscribeConnectStatus?(cb: (status: ConnectStatus) => void): () => void;
+  subscribeConnectDictLookupRequests?(
+    cb: (req: ConnectDictLookupRequestEvent) => void,
+  ): () => void;
 }
 
 export type MediaAssetKind = "epub" | "manga" | "video" | "audio";
@@ -2038,6 +2083,8 @@ export interface BookshelfUnit {
   cloudAvailable?: boolean;
   cloudSizeBytes?: number | null;
   cloudMokuroSha256?: string | null;
+  connectHostAvailable?: boolean;
+  connectHostName?: string | null;
 }
 
 export interface BookshelfWork {
@@ -2308,6 +2355,10 @@ export interface WatchShelfUnit {
   sourceKind: MediaAssetSourceKind;
   isYoutubeStream: boolean;
   isMediaServerStream?: boolean;
+  isConnectHostStream?: boolean;
+  connectHostId?: string | null;
+  connectHostName?: string | null;
+  remoteFileSizeBytes?: number | null;
 }
 
 export interface WatchShelfWork {
@@ -2324,6 +2375,8 @@ export interface WatchShelfWork {
   units: WatchShelfUnit[];
   mediaServerUid?: string | null;
   mediaServerKind?: MediaServerKind | null;
+  connectHostId?: string | null;
+  connectHostName?: string | null;
 }
 
 export interface YtdlpStatus {
@@ -2450,6 +2503,9 @@ export interface ResolvedVideoStream {
   unitUid: string;
   streamUrl: string;
   isExternal: boolean;
+  isConnectHostStream?: boolean;
+  connectVideoQuality?: ConnectVideoQuality | null;
+  supportsTranscode?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -3271,3 +3327,167 @@ export interface SaveMpvScriptOptInput {
   name: string;
   content: string;
 }
+
+// ---------------------------------------------------------------------------
+// Kyaru Connect (Direct Device-to-Device Sync, Streaming & Dictionary Bridge)
+// ---------------------------------------------------------------------------
+
+export type ConnectRole = "off" | "host" | "client";
+export type ConnectRouteTier = "lan" | "overlay" | "public";
+export type ConnectDictionaryMode = "auto_fallback" | "prefer_host" | "off";
+export type ConnectVideoQuality = "original" | "720p" | "480p";
+export type ConnectPairRequestStatus =
+  | "pending"
+  | "approved"
+  | "pin_required"
+  | "denied"
+  | "completed"
+  | "expired";
+
+export interface ConnectAddressCandidate {
+  url: string;
+  tier: ConnectRouteTier;
+  label: string;
+}
+
+export interface PairedClientSummary {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  pairedAtMs: number;
+  lastSeenAtMs: number | null;
+  lastIp: string | null;
+}
+
+export interface PairedHostSummary {
+  hostId: string;
+  deviceName: string;
+  certFingerprint: string;
+  addresses: ConnectAddressCandidate[];
+  activeRouteUrl: string | null;
+  activeRouteTier: ConnectRouteTier | null;
+  pairedAtMs: number;
+  lastSyncedAtMs: number | null;
+  ffmpegAvailable: boolean;
+}
+
+export interface DiscoveredLanHost {
+  hostId: string;
+  deviceName: string;
+  shortFingerprint: string;
+  url: string;
+  port: number;
+  discoveredAtMs: number;
+}
+
+export interface PairingTicketInfo {
+  ticketId: string;
+  pairingUri: string;
+  expiresAtMs: number;
+  hostId: string;
+  deviceName: string;
+  certFingerprint: string;
+  addresses: ConnectAddressCandidate[];
+}
+
+export interface PendingPairingRequest {
+  requestId: string;
+  clientDeviceId: string;
+  clientDeviceName: string;
+  clientPlatform: string;
+  remoteIp: string;
+  isLan: boolean;
+  requiresPin: boolean;
+  pinCode: string | null;
+  status: ConnectPairRequestStatus;
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+export interface ConnectConfig {
+  role: ConnectRole;
+  deviceName: string;
+  hostPort: number;
+  publicUrls: string[];
+  activeHostId: string | null;
+  mediaPolicy: SyncMediaPolicy;
+  dictionaryMode: ConnectDictionaryMode;
+  videoQuality: ConnectVideoQuality;
+  heartbeatSeconds: number;
+  syncPreferences: boolean;
+  syncMediaServers: boolean;
+  syncJimaku: boolean;
+}
+
+export type ConnectConfigUpdate = Partial<ConnectConfig>;
+
+export interface ConnectStatus {
+  config: ConnectConfig;
+  deviceId: string;
+  hostRunning: boolean;
+  hostId: string;
+  hostCertFingerprint: string;
+  hostBindAddr: string | null;
+  hostAddresses: ConnectAddressCandidate[];
+  ffmpegAvailable: boolean;
+  pairedClients: PairedClientSummary[];
+  pendingPairingRequests: PendingPairingRequest[];
+  savedHosts: PairedHostSummary[];
+  activeHost: PairedHostSummary | null;
+  activeRouteUrl: string | null;
+  activeRouteTier: ConnectRouteTier | null;
+  hostReachable: boolean;
+  syncInProgress: boolean;
+  lastSyncAtMs: number | null;
+  lastError: string | null;
+}
+
+export interface ConnectPairRequestInput {
+  hostUrl: string;
+}
+
+export interface ConnectPairRequestResult {
+  requestId: string;
+  hostId: string;
+  hostName: string;
+  certFingerprint: string;
+  certChanged: boolean;
+  status: ConnectPairRequestStatus;
+  requiresPin: boolean;
+  host?: PairedHostSummary | null;
+}
+
+export interface ConnectCompletePinInput {
+  hostUrl: string;
+  requestId: string;
+  pin: string;
+}
+
+export interface ConnectPairingUriInput {
+  pairingUri: string;
+}
+
+export interface ConnectApprovePairingInput {
+  requestId: string;
+  approve: boolean;
+}
+
+export interface ConnectDictLookupRequestEvent {
+  requestId: string;
+  text: string;
+  scanLength: number;
+}
+
+export interface ConnectDictLookupResponseInput {
+  requestId: string;
+  response: DictionaryLookupResponse | null;
+  error: string | null;
+}
+
+export interface DownloadConnectVideoResult {
+  unitUid: string;
+  mediaAssetUri: string;
+  subtitleAssetUri: string | null;
+  bytesDownloaded: number;
+}
+

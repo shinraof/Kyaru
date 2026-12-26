@@ -1090,12 +1090,16 @@ export function createWebServices(baseUrl = ""): AppServices {
         body: JSON.stringify(req),
       });
     },
-    async resolveUnitVideoStream(unitUid) {
-      const res = await requestJson<{
-        unitUid: string;
-        streamUrl: string;
-        isExternal: boolean;
-      }>(api(`/units/${encodeURIComponent(unitUid)}/video-stream`));
+    async resolveUnitVideoStream(unitUid, quality, startSeconds) {
+      const params = new URLSearchParams();
+      if (quality) params.set("quality", quality);
+      if (startSeconds !== undefined && startSeconds !== null && startSeconds > 0) {
+        params.set("start", String(startSeconds));
+      }
+      const qs = params.toString();
+      const res = await requestJson<import("./types").ResolvedVideoStream>(
+        api(`/units/${encodeURIComponent(unitUid)}/video-stream${qs ? `?${qs}` : ""}`),
+      );
       if (baseUrl && res.streamUrl.startsWith("/api/v1/")) {
         return { ...res, streamUrl: `${baseUrl}${res.streamUrl}` };
       }
@@ -1495,6 +1499,112 @@ export function createWebServices(baseUrl = ""): AppServices {
           body: JSON.stringify({ content: input.content }),
         },
       );
+    },
+    getConnectStatus() {
+      return requestJson(api("/connect/status"));
+    },
+    updateConnectConfig(input) {
+      return requestJson(api("/connect/config"), {
+        method: "PUT",
+        body: JSON.stringify(input),
+      });
+    },
+    createConnectPairingTicket() {
+      return requestJson(api("/connect/host/ticket"), { method: "POST" });
+    },
+    respondConnectPairingRequest(input) {
+      return requestJson(api("/connect/host/approve"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    revokeConnectClient(deviceId) {
+      return requestJson(
+        api(`/connect/host/clients/${encodeURIComponent(deviceId)}`),
+        { method: "DELETE" },
+      );
+    },
+    regenerateConnectHostCert() {
+      return requestJson(api("/connect/host/regenerate-cert"), {
+        method: "POST",
+      });
+    },
+    discoverConnectLanHosts() {
+      return requestJson(api("/connect/client/discover"));
+    },
+    pairConnectWithUri(input) {
+      return requestJson(api("/connect/client/pair-uri"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    requestConnectPairing(input) {
+      return requestJson(api("/connect/client/pair-request"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    pollConnectPairing(hostUrl, requestId) {
+      return requestJson(api("/connect/client/pair-poll"), {
+        method: "POST",
+        body: JSON.stringify({ hostUrl, requestId }),
+      });
+    },
+    completeConnectPinPairing(input) {
+      return requestJson(api("/connect/client/pair-pin"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    switchConnectHost(hostId) {
+      return requestJson(api("/connect/client/select-host"), {
+        method: "POST",
+        body: JSON.stringify({ hostId }),
+      });
+    },
+    removeConnectHost(hostId) {
+      return requestJson(
+        api(`/connect/client/hosts/${encodeURIComponent(hostId)}`),
+        { method: "DELETE" },
+      );
+    },
+    runConnectSyncNow(reason) {
+      return requestJson(api("/connect/client/sync-now"), {
+        method: "POST",
+        body: JSON.stringify({ reason: reason ?? null }),
+      });
+    },
+    refreshConnectWatchShelf() {
+      return requestJson(api("/connect/client/refresh-watch"), {
+        method: "POST",
+      });
+    },
+    downloadConnectVideo(unitUid) {
+      return requestJson(
+        api(`/connect/client/video/${encodeURIComponent(unitUid)}/download`),
+        { method: "POST" },
+      );
+    },
+    lookupConnectHostDictionary(text, scanLength) {
+      return requestJson(api("/connect/client/dictionary/lookup"), {
+        method: "POST",
+        body: JSON.stringify({ text, scanLength: scanLength ?? null }),
+      });
+    },
+    respondConnectDictionaryLookup(input) {
+      return requestJson(api("/connect/host/dictionary/respond"), {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    subscribeConnectPairingRequests() {
+      return () => {};
+    },
+    subscribeConnectStatus() {
+      return () => {};
+    },
+    subscribeConnectDictLookupRequests() {
+      return () => {};
     },
   };
 }

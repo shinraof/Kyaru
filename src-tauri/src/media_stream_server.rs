@@ -11,17 +11,19 @@ use std::io::SeekFrom;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use futures_util::stream;
+use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
+use crate::connect::{ConnectController, ConnectVideoQuality};
 use crate::db::error::DbError;
 use crate::db::library::get_unit_by_uid;
 use crate::db::DbHandle;
@@ -45,6 +47,7 @@ struct Inner {
     store: MediaAssetStore,
     torrents: TorrentController,
     media_servers: Option<MediaServerController>,
+    connect: Option<ConnectController>,
     token: String,
     port: OnceCell<u16>,
 }
@@ -57,6 +60,7 @@ impl LocalMediaStreamServer {
                 store,
                 torrents,
                 media_servers: None,
+                connect: None,
                 token: Uuid::new_v4().simple().to_string(),
                 port: OnceCell::new(),
             }),
@@ -75,7 +79,22 @@ impl LocalMediaStreamServer {
                 store,
                 torrents,
                 media_servers: Some(media_servers),
+                connect: None,
                 token: Uuid::new_v4().simple().to_string(),
+                port: OnceCell::new(),
+            }),
+        }
+    }
+
+    pub fn with_connect(self, connect: ConnectController) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                db: self.inner.db.clone(),
+                store: self.inner.store.clone(),
+                torrents: self.inner.torrents.clone(),
+                media_servers: self.inner.media_servers.clone(),
+                connect: Some(connect),
+                token: self.inner.token.clone(),
                 port: OnceCell::new(),
             }),
         }
@@ -108,6 +127,31 @@ impl LocalMediaStreamServer {
         ))
     }
 
+    pub async fn connect_video_stream_url(
+        &self,
+        unit_uid: &str,
+        quality: Option<ConnectVideoQuality>,
+        start_seconds: Option<f64>,
+    ) -> Result<String, DbError> {
+        let port = self.ensure_port().await?;
+        let mut url = format!(
+            "http://127.0.0.1:{port}/stream/{}/connect-video/{unit_uid}",
+            self.inner.token
+        );
+        let mut params = Vec::new();
+        if let Some(q) = quality {
+            params.push(format!("quality={}", q.as_query_str()));
+        }
+        if let Some(s) = start_seconds.filter(|v| v.is_finite() && *v > 0.05) {
+            params.push(format!("start={s:.3}"));
+        }
+        if !params.is_empty() {
+            url.push('?');
+            url.push_str(&params.join("&"));
+        }
+        Ok(url)
+    }
+
     pub async fn poster_url(&self, server_uid: &str, item_id: &str) -> Result<String, DbError> {
         let port = self.ensure_port().await?;
         Ok(format!(
@@ -120,6 +164,10 @@ impl LocalMediaStreamServer {
 fn build_router(server: LocalMediaStreamServer) -> Router {
     Router::new()
         .route("/stream/{token}/unit/{unit_uid}", any(stream_unit_handler))
+        .route(
+            "/stream/{token}/connect-video/{unit_uid}",
+            any(stream_connect_video_handler),
+        )
         .route(
             "/stream/{token}/poster/{server_uid}/{item_id}",
             any(stream_poster_handler),
@@ -418,6 +466,135 @@ async fn proxy_media_server_unit(
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
+    let stream = upstream_resp.bytes_stream();
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectVideoProxyQuery {
+    #[serde(default)]
+    quality: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    start: Option<f64>,
+}
+
+async fn stream_connect_video_handler(
+    State(server): State<LocalMediaStreamServer>,
+    AxumPath((token, unit_uid)): AxumPath<(String, String)>,
+    Query(query): Query<ConnectVideoProxyQuery>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if method == Method::OPTIONS {
+        return with_cors(Response::builder().status(StatusCode::NO_CONTENT))
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response());
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !is_allowed_loopback_host(host) {
+        return text_response(StatusCode::FORBIDDEN, "Forbidden host header");
+    }
+    if !constant_time_eq(token.as_bytes(), server.inner.token.as_bytes()) {
+        return text_response(StatusCode::FORBIDDEN, "Invalid media stream token");
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
+    }
+    let Some(connect) = server.inner.connect.as_ref() else {
+        return text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Kyaru Connect controller unavailable",
+        );
+    };
+
+    let quality_override = query
+        .quality
+        .as_deref()
+        .map(ConnectVideoQuality::from_query_str);
+    let (upstream_url, cert_fp, bearer_token) = match connect
+        .resolve_video_proxy_target(
+            &unit_uid,
+            quality_override,
+            query.mode.as_deref(),
+            query.start,
+        )
+        .await
+    {
+        Ok(triple) => triple,
+        Err(err) => return text_response(StatusCode::BAD_GATEWAY, &err.to_string()),
+    };
+
+    let client = match crate::connect::tls::build_pinned_streaming_client(&cert_fp) {
+        Ok(c) => c,
+        Err(err) => return text_response(StatusCode::BAD_GATEWAY, &err),
+    };
+
+    let req_method = if method == Method::HEAD {
+        reqwest::Method::HEAD
+    } else {
+        reqwest::Method::GET
+    };
+    let mut upstream_req = client
+        .request(req_method, &upstream_url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {bearer_token}"));
+    if let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        upstream_req = upstream_req.header(header::RANGE, range);
+    }
+
+    let upstream_resp = match upstream_req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                &format!("Failed connecting to Kyaru Connect Host video stream: {err}"),
+            );
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from)
+        .unwrap_or_else(|| "video/mp4".to_string());
+    let content_length = upstream_resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let content_range = upstream_resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+
+    let mut builder = with_cors(
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CACHE_CONTROL, "no-store"),
+    );
+    if let Some(len) = content_length {
+        builder = builder.header(header::CONTENT_LENGTH, len);
+    }
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+    if method == Method::HEAD {
+        return builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     let stream = upstream_resp.bytes_stream();
     builder
         .body(Body::from_stream(stream))

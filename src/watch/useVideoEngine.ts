@@ -8,6 +8,7 @@ import {
 } from "react";
 import type {
   AppServices,
+  ConnectVideoQuality,
   MediaPlaybackProgress,
   NativeChapter,
   NativeMediaTrack,
@@ -20,6 +21,7 @@ import type {
 export interface UseVideoEngineOptions {
   services: AppServices;
   unitUid: string;
+  isConnectUnit?: boolean;
   initialPlayback?: MediaPlaybackProgress | null;
   fallbackDurationSeconds?: number;
   stageRef: RefObject<HTMLDivElement | null>;
@@ -35,6 +37,10 @@ export interface VideoEngineApi {
   error: string | null;
   streamUrl: string | null;
   isTorrentStream: boolean;
+  isConnectHostStream: boolean;
+  connectVideoQuality: ConnectVideoQuality;
+  supportsTranscode: boolean;
+  changingQuality: boolean;
   isPlaying: boolean;
   currentTime: number;
   duration: number;
@@ -54,6 +60,7 @@ export interface VideoEngineApi {
   pause: () => void;
   seekTo: (seconds: number) => void;
   setSpeed: (speed: number) => void;
+  setConnectQuality: (quality: ConnectVideoQuality) => Promise<void>;
   setAudioTrack: (trackId: number) => void;
   setNativeSubtitleTrack: (trackId: number | null) => void;
   sendKeypress: (key: string) => void;
@@ -99,6 +106,7 @@ function captureHtml5Frame(video: HTMLVideoElement | null): string | null {
 export function useVideoEngine({
   services,
   unitUid,
+  isConnectUnit = false,
   initialPlayback = null,
   fallbackDurationSeconds = 0,
   stageRef,
@@ -114,6 +122,13 @@ export function useVideoEngine({
   const [error, setError] = useState<string | null>(null);
   const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [isTorrentStream, setIsTorrentStream] = useState(false);
+  const [isConnectHostStream, setIsConnectHostStream] = useState(isConnectUnit);
+  const [connectVideoQuality, setConnectVideoQuality] =
+    useState<ConnectVideoQuality>("original");
+  const [supportsTranscode, setSupportsTranscode] = useState(isConnectUnit);
+  const [changingQuality, setChangingQuality] = useState(false);
+  const qualityResumePosRef = useRef<number | null>(null);
+  const qualityResumePlayRef = useRef(false);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(initialPlayback?.positionSeconds ?? 0);
@@ -178,6 +193,12 @@ export function useVideoEngine({
     setError(null);
     setStreamUrl(null);
     setIsTorrentStream(false);
+    setIsConnectHostStream(isConnectUnit);
+    setConnectVideoQuality("original");
+    setSupportsTranscode(isConnectUnit);
+    setChangingQuality(false);
+    qualityResumePosRef.current = null;
+    qualityResumePlayRef.current = false;
     setIsPlaying(false);
     setCurrentTime(unitInitialPlayback?.positionSeconds ?? 0);
     setDuration(unitInitialPlayback?.durationSeconds || fallbackDurationRef.current || 0);
@@ -292,7 +313,7 @@ export function useVideoEngine({
       if (!active) return;
       setCapabilities(caps);
 
-      if (caps.activeBackend === "libmpv" && caps.libmpvAvailable) {
+      if (!isConnectUnit && caps.activeBackend === "libmpv" && caps.libmpvAvailable) {
         try {
           const rect = readStageRect(stageRef.current) ?? {
             x: 0,
@@ -340,6 +361,13 @@ export function useVideoEngine({
         const resolved = await services.resolveUnitVideoStream(unitUid);
         if (!active) return;
         setStreamUrl(resolved.streamUrl || null);
+        setIsConnectHostStream(
+          Boolean(resolved.isConnectHostStream ?? isConnectUnit),
+        );
+        setConnectVideoQuality(resolved.connectVideoQuality ?? "original");
+        setSupportsTranscode(
+          Boolean(resolved.supportsTranscode ?? resolved.isConnectHostStream),
+        );
       } catch (err) {
         if (active) {
           setError(err instanceof Error ? err.message : String(err));
@@ -359,7 +387,7 @@ export function useVideoEngine({
         void services.nativeVideoUnmount().catch(() => {});
       }
     };
-  }, [services, stageRef, unitUid]);
+  }, [isConnectUnit, services, stageRef, unitUid]);
 
   // 2. Sync native underlay geometry on resize / fullscreen
   useEffect(() => {
@@ -530,6 +558,39 @@ export function useVideoEngine({
     [tracks],
   );
 
+  const setConnectQuality = useCallback(
+    async (quality: ConnectVideoQuality): Promise<void> => {
+      setChangingQuality(true);
+      setError(null);
+      const pos = Math.max(0, currentTime);
+      const wasPlaying = isPlaying;
+      try {
+        const resolved = await services.resolveUnitVideoStream(
+          unitUid,
+          quality,
+          pos > 0 ? pos : undefined,
+        );
+        setConnectVideoQuality(resolved.connectVideoQuality ?? quality);
+        setIsConnectHostStream(
+          Boolean(resolved.isConnectHostStream ?? true),
+        );
+        setSupportsTranscode(
+          Boolean(resolved.supportsTranscode ?? true),
+        );
+        if (resolved.streamUrl) {
+          qualityResumePosRef.current = quality === "original" ? pos : null;
+          qualityResumePlayRef.current = wasPlaying;
+          setStreamUrl(resolved.streamUrl);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setChangingQuality(false);
+      }
+    },
+    [currentTime, isPlaying, services, unitUid],
+  );
+
   const html5Handlers = useMemo(
     () => ({
       onLoadedMetadata: (v: HTMLVideoElement) => {
@@ -537,6 +598,22 @@ export function useVideoEngine({
           setDuration(v.duration);
         }
         v.playbackRate = playbackRate;
+        if (qualityResumePosRef.current != null) {
+          const target = qualityResumePosRef.current;
+          qualityResumePosRef.current = null;
+          if (target > 0) {
+            v.currentTime = target;
+          }
+          if (qualityResumePlayRef.current) {
+            qualityResumePlayRef.current = false;
+            void v.play().catch(() => {});
+          }
+          return;
+        }
+        if (qualityResumePlayRef.current) {
+          qualityResumePlayRef.current = false;
+          void v.play().catch(() => {});
+        }
         const initPlayback = initialPlaybackRef.current;
         if (
           !initialSeekDoneRef.current &&
@@ -578,6 +655,10 @@ export function useVideoEngine({
     error,
     streamUrl,
     isTorrentStream,
+    isConnectHostStream,
+    connectVideoQuality,
+    supportsTranscode,
+    changingQuality,
     isPlaying,
     currentTime,
     duration,
@@ -597,6 +678,7 @@ export function useVideoEngine({
     pause,
     seekTo,
     setSpeed,
+    setConnectQuality,
     setAudioTrack,
     setNativeSubtitleTrack,
     sendKeypress,

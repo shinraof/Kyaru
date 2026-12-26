@@ -255,6 +255,41 @@ export function HachidoriRuntimeProvider({
 
   const isEmbeddedMode = Boolean(config?.mode === "embedded");
 
+  const activeLookupTerms = testOverrideRuntime?.lookupTerms ?? lookupTerms;
+  useEffect(() => {
+    if (typeof services.subscribeConnectDictLookupRequests !== "function") {
+      return;
+    }
+    let active = true;
+    const unsub = services.subscribeConnectDictLookupRequests((req) => {
+      if (!active) return;
+      void activeLookupTerms(req.text, req.scanLength)
+        .then((response) => {
+          if (!active) return;
+          return services.respondConnectDictionaryLookup({
+            requestId: req.requestId,
+            response,
+            error: null,
+          });
+        })
+        .catch((err) => {
+          if (!active) return;
+          return services.respondConnectDictionaryLookup({
+            requestId: req.requestId,
+            response: null,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        })
+        .catch(() => {
+          // Ignore transport failure when replying to expired Host lookup request
+        });
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [activeLookupTerms, services]);
+
   const value = useMemo<HachidoriRuntimeContextValue>(
     () =>
       testOverrideRuntime ?? {

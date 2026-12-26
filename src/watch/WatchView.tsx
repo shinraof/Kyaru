@@ -21,6 +21,7 @@ import type {
   ImportMediaServerSeriesResult,
   ImportScannedVideoShowsResult,
   ImportTorrentResult,
+  SyncTransferProgress,
   TorrentJobSnapshot,
   WatchShelfUnit,
   WatchShelfWork,
@@ -29,6 +30,31 @@ import type {
 import { JimakuSearchModal } from "./JimakuSearchModal";
 import { VideoImportModal } from "./VideoImportModal";
 import { TorrentDownloadsDrawer } from "./TorrentDownloadsDrawer";
+
+type WatchStorageFilter = "all" | "on_device";
+
+function formatFileSize(bytes: number | null | undefined): string | null {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
+    return null;
+  }
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatConnectDownloadProgress(progress: SyncTransferProgress): string {
+  if (progress.totalBytes > 0 && progress.bytesTransferred > 0) {
+    const pct = Math.min(
+      100,
+      Math.round((progress.bytesTransferred / progress.totalBytes) * 100),
+    );
+    return `Downloading · ${pct}%`;
+  }
+  return "Downloading…";
+}
 
 export interface WatchViewProps {
   services: AppServices;
@@ -52,11 +78,15 @@ export function WatchView({
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [search, setSearch] = useState("");
+  const [storageFilter, setStorageFilter] = useState<WatchStorageFilter>("all");
   const [selectedWorkUid, setSelectedWorkUid] = useState<string | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
   const [relinking, setRelinking] = useState(false);
   const [refreshingServer, setRefreshingServer] = useState(false);
   const [attachingUnitUid, setAttachingUnitUid] = useState<string | null>(null);
+  const [connectDownloads, setConnectDownloads] = useState<
+    Record<string, SyncTransferProgress>
+  >({});
   const [jimakuTarget, setJimakuTarget] = useState<{
     workTitle: string;
     unitUid: string;
@@ -66,6 +96,25 @@ export function WatchView({
   const [showDownloads, setShowDownloads] = useState(false);
   const subInputRef = useRef<HTMLInputElement | null>(null);
   const pendingSubUnitRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const activeConnectDownloadsRef = useRef<Set<string>>(new Set());
+  const connectDownloadUnsubsRef = useRef<Set<() => void>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const unsubs = connectDownloadUnsubsRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const unsub of unsubs) {
+        try {
+          unsub();
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      unsubs.clear();
+    };
+  }, []);
 
   const loadShelf = useCallback(async () => {
     setLoading(true);
@@ -159,20 +208,35 @@ export function WatchView({
     }
   }, [selectedShow, onTitleChange]);
 
+  const hasConnectHostEpisodes = useMemo(
+    () => shows.some((s) => s.units.some((u) => Boolean(u.isConnectHostStream))),
+    [shows],
+  );
+
   const filteredShows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return shows;
-    return shows.filter(
-      (s) =>
+    return shows.filter((s) => {
+      if (
+        storageFilter === "on_device" &&
+        !s.units.some((u) => !u.isConnectHostStream)
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         s.title.toLowerCase().includes(q) ||
-        s.subcategory.toLowerCase().includes(q),
-    );
-  }, [shows, search]);
+        s.subcategory.toLowerCase().includes(q)
+      );
+    });
+  }, [shows, search, storageFilter]);
 
   const continueWatching = useMemo(() => {
     const items: Array<{ show: WatchShelfWork; unit: WatchShelfUnit }> = [];
     for (const show of shows) {
       for (const unit of show.units) {
+        if (storageFilter === "on_device" && unit.isConnectHostStream) {
+          continue;
+        }
         if (unit.positionSeconds > 0 || unit.lastOpenedAt) {
           items.push({ show, unit });
         }
@@ -185,7 +249,69 @@ export function WatchView({
           b.unit.positionSeconds - a.unit.positionSeconds,
       )
       .slice(0, 6);
-  }, [shows]);
+  }, [shows, storageFilter]);
+
+  const handleDownloadConnectVideo = useCallback(
+    async (unit: WatchShelfUnit) => {
+      if (activeConnectDownloadsRef.current.has(unit.uid)) return;
+      activeConnectDownloadsRef.current.add(unit.uid);
+      setError(null);
+      setConnectDownloads((prev) => ({
+        ...prev,
+        [unit.uid]: {
+          unitUid: unit.uid,
+          sha256: "",
+          bytesTransferred: 0,
+          totalBytes: unit.remoteFileSizeBytes ?? 0,
+        },
+      }));
+
+      let unsubscribe: (() => void) | null = null;
+      try {
+        if (typeof services.subscribeMediaDownloadProgress === "function") {
+          unsubscribe = await services.subscribeMediaDownloadProgress((prog) => {
+            if (!mountedRef.current) return;
+            if (prog.unitUid === unit.uid) {
+              setConnectDownloads((prev) => ({
+                ...prev,
+                [unit.uid]: prog,
+              }));
+            }
+          });
+          if (unsubscribe) {
+            connectDownloadUnsubsRef.current.add(unsubscribe);
+          }
+        }
+        const res = await services.downloadConnectVideo(unit.uid);
+        if (!mountedRef.current) return;
+        const sizeLabel = formatFileSize(res.bytesDownloaded);
+        setToast(
+          `Downloaded "${unit.title}" to device${sizeLabel ? ` (${sizeLabel})` : ""}.`,
+        );
+        onShelfMutated?.();
+        await loadShelf();
+      } catch (err) {
+        if (mountedRef.current) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (unsubscribe) {
+          unsubscribe();
+          connectDownloadUnsubsRef.current.delete(unsubscribe);
+        }
+        activeConnectDownloadsRef.current.delete(unit.uid);
+        if (mountedRef.current) {
+          setConnectDownloads((prev) => {
+            if (!(unit.uid in prev)) return prev;
+            const next = { ...prev };
+            delete next[unit.uid];
+            return next;
+          });
+        }
+      }
+    },
+    [services, loadShelf, onShelfMutated],
+  );
 
   const handleImported = (
     result: YoutubeImportResult,
@@ -428,7 +554,7 @@ export function WatchView({
         </div>
       </header>
 
-      {/* Unified Search Row */}
+      {/* Unified Search & Storage Filter Row */}
       {!selectedShow && (
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="relative flex min-w-[200px] max-w-md flex-1 items-center">
@@ -440,10 +566,39 @@ export function WatchView({
               placeholder="Filter shows..."
               className="h-9 w-full rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] pl-9 pr-14 text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:border-[var(--m3-primary)] focus:outline-none"
             />
-            <span className="m3-display-num absolute right-2 rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[11px] font-medium text-[var(--m3-on-surface-variant)]">
+            <span className="m3-display-num absolute right-2 rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--m3-on-surface-variant)]">
               {filteredShows.length}
             </span>
           </div>
+
+          {hasConnectHostEpisodes && (
+            <div
+              role="group"
+              aria-label="Watch storage filter"
+              className="inline-flex h-9 items-center gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-1 text-xs"
+            >
+              {(
+                [
+                  ["all", "All"],
+                  ["on_device", "On Device"],
+                ] as Array<[WatchStorageFilter, string]>
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={storageFilter === id}
+                  onClick={() => setStorageFilter(id)}
+                  className={`h-7 rounded-full px-3 font-medium transition cursor-pointer ${
+                    storageFilter === id
+                      ? "bg-[var(--m3-primary)] text-[var(--m3-on-primary)]"
+                      : "text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -474,7 +629,43 @@ export function WatchView({
       ) : selectedShow ? (
         /* Series -> Episodes Drilldown */
         <section className="space-y-2.5">
-          {selectedShow.units.map((unit) => {
+          {selectedShow.units.some((u) => Boolean(u.isConnectHostStream)) && (
+            <div className="flex items-center justify-end">
+              <div
+                role="group"
+                aria-label="Episode storage filter"
+                className="inline-flex h-8 items-center gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-1 text-xs"
+              >
+                {(
+                  [
+                    ["all", "All"],
+                    ["on_device", "On Device"],
+                  ] as Array<[WatchStorageFilter, string]>
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={storageFilter === id}
+                    onClick={() => setStorageFilter(id)}
+                    className={`h-6 rounded-full px-3 font-medium transition cursor-pointer ${
+                      storageFilter === id
+                        ? "bg-[var(--m3-primary)] text-[var(--m3-on-primary)]"
+                        : "text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {selectedShow.units
+            .filter(
+              (unit) =>
+                storageFilter === "all" || !unit.isConnectHostStream,
+            )
+            .map((unit) => {
             const pct =
               unit.durationSeconds > 0
                 ? Math.min(
@@ -482,6 +673,10 @@ export function WatchView({
                     Math.round((unit.positionSeconds / unit.durationSeconds) * 100),
                   )
                 : Math.round(unit.percentComplete);
+            const connectDl = connectDownloads[unit.uid] ?? null;
+            const hostSizeLabel = formatFileSize(unit.remoteFileSizeBytes);
+            const hostName =
+              unit.connectHostName || selectedShow.connectHostName || "Host";
             return (
               <div
                 key={unit.uid}
@@ -509,8 +704,14 @@ export function WatchView({
                           : "Jellyfin"}
                       </span>
                     )}
+                    {unit.isConnectHostStream && (
+                      <span className="text-[11px] font-medium tabular-nums text-[var(--m3-primary)]">
+                        Host · {hostName}
+                        {hostSizeLabel ? ` · ${hostSizeLabel}` : ""}
+                      </span>
+                    )}
                     {unitDownloadProgress.has(unit.uid) && (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-[var(--m3-primary-container)] px-2 py-0.5 text-[10px] font-semibold text-[var(--m3-on-primary-container)]">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[var(--m3-primary-container)] px-2 py-0.5 text-[10px] font-semibold tabular-nums text-[var(--m3-on-primary-container)]">
                         <Download className="h-3 w-3" />
                         {Math.floor((unitDownloadProgress.get(unit.uid) ?? 0) * 100)}%
                       </span>
@@ -524,11 +725,13 @@ export function WatchView({
                       <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 text-[10px] text-[var(--m3-on-surface-variant)]">
                         {unit.isMediaServerStream
                           ? "Auto-fetches JA subs on open"
-                          : "No subtitles paired"}
+                          : unit.isConnectHostStream
+                            ? "Host subtitles streamed on open"
+                            : "No subtitles paired"}
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-3 text-[11px] font-mono text-[var(--m3-on-surface-variant)]">
+                  <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums text-[var(--m3-on-surface-variant)]">
                     <span>
                       {unit.positionSeconds > 0
                         ? `Resume at ${formatTimestampSeconds(unit.positionSeconds)} (${pct}%)`
@@ -540,7 +743,27 @@ export function WatchView({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {unit.isConnectHostStream && (
+                    <button
+                      type="button"
+                      disabled={Boolean(connectDl)}
+                      onClick={() => void handleDownloadConnectVideo(unit)}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 py-1.5 text-xs font-medium tabular-nums text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] disabled:opacity-60 cursor-pointer"
+                    >
+                      {connectDl ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {connectDl
+                          ? formatConnectDownloadProgress(connectDl)
+                          : "Download to Device"}
+                      </span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() =>
@@ -636,7 +859,7 @@ export function WatchView({
                         <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 font-semibold text-[var(--m3-on-surface)]">
                           {unit.numberLabel || "Ep."}
                         </span>
-                        <span className="font-mono text-[var(--m3-on-surface-variant)]">
+                        <span className="font-mono tabular-nums text-[var(--m3-on-surface-variant)]">
                           {formatTimestampSeconds(unit.positionSeconds)}
                           {unit.durationSeconds > 0
                             ? ` / ${formatTimestampSeconds(unit.durationSeconds)}`
@@ -646,8 +869,13 @@ export function WatchView({
                       <div className="truncate text-sm font-semibold text-[var(--m3-on-surface)]">
                         {show.title}
                       </div>
-                      <div className="truncate text-xs text-[var(--m3-on-surface-variant)]">
-                        {unit.title}
+                      <div className="flex items-center justify-between gap-2 text-xs text-[var(--m3-on-surface-variant)]">
+                        <span className="truncate">{unit.title}</span>
+                        {unit.isConnectHostStream && (
+                          <span className="shrink-0 text-[11px] font-medium text-[var(--m3-primary)]">
+                            Host · {unit.connectHostName || show.connectHostName || "Host"}
+                          </span>
+                        )}
                       </div>
                       <div className="h-1.5 overflow-hidden rounded-full bg-[var(--m3-surface-highest)]">
                         <div
@@ -668,7 +896,12 @@ export function WatchView({
               Shows
             </h2>
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
-              {filteredShows.map((show) => (
+              {filteredShows.map((show) => {
+                const showHostName =
+                  show.connectHostName ||
+                  show.units.find((u) => u.isConnectHostStream)?.connectHostName ||
+                  (show.units.some((u) => u.isConnectHostStream) ? "Host" : null);
+                return (
                 <button
                   key={show.uid}
                   type="button"
@@ -691,7 +924,7 @@ export function WatchView({
                     <span className="absolute top-2 left-2 rounded-full bg-black/65 px-2.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-sm">
                       {show.subcategory || "Anime"}
                     </span>
-                    <span className="absolute right-2 bottom-2 rounded-full bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
+                    <span className="absolute right-2 bottom-2 rounded-full bg-black/65 px-2 py-0.5 text-[10px] font-medium tabular-nums text-white backdrop-blur-sm">
                       {show.episodeCount} ep{show.episodeCount === 1 ? "" : "s"}
                     </span>
                   </div>
@@ -699,15 +932,22 @@ export function WatchView({
                     <div className="truncate text-sm font-semibold text-[var(--m3-on-surface)]">
                       {show.title}
                     </div>
-                    <div className="text-[11px] text-[var(--m3-on-surface-variant)]">
-                      {show.mediaServerKind
-                        ? `${show.mediaServerKind === "jellyfin" ? "Jellyfin" : "Plex"} · `
-                        : ""}
+                    <div className="text-[11px] tabular-nums text-[var(--m3-on-surface-variant)]">
+                      {showHostName ? (
+                        <span className="font-medium text-[var(--m3-primary)]">
+                          Host · {showHostName} ·{" "}
+                        </span>
+                      ) : show.mediaServerKind ? (
+                        `${show.mediaServerKind === "jellyfin" ? "Jellyfin" : "Plex"} · `
+                      ) : (
+                        ""
+                      )}
                       {show.subtitledCount}/{show.episodeCount} subtitles paired
                     </div>
                   </div>
                 </button>
-              ))}
+                );
+              })}
             </div>
           </section>
         </div>

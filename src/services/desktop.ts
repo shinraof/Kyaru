@@ -7,6 +7,8 @@ import type {
   ApplyMetadataImportInput,
   BookshelfWork,
   BreakEventInput,
+  ConnectDictLookupRequestEvent,
+  ConnectStatus,
   ContinueImmersionEntry,
   CreateTagInput,
   CreateWorkInput,
@@ -15,6 +17,7 @@ import type {
   DashboardSnapshot,
   DesktopFileDropHandler,
   DownloadSyncedMediaResult,
+  PendingPairingRequest,
   EpubBookManifest,
   EpubChapterContent,
   EpubImportPreview,
@@ -800,8 +803,11 @@ export function createDesktopServices(): AppServices {
     importYoutubeVideo(req) {
       return invoke("import_youtube_video_cmd", { req });
     },
-    resolveUnitVideoStream(unitUid) {
-      return invoke("resolve_unit_video_stream_cmd", { unitUid });
+    resolveUnitVideoStream(unitUid, quality, startSeconds) {
+      const args: Record<string, unknown> = { unitUid };
+      if (quality !== undefined) args.quality = quality;
+      if (startSeconds !== undefined) args.startSeconds = startSeconds;
+      return invoke("resolve_unit_video_stream_cmd", args);
     },
     torrentsSupported: true,
     searchNyaa(input) {
@@ -1051,6 +1057,108 @@ export function createDesktopServices(): AppServices {
     },
     saveMpvScriptOpt(input) {
       return invoke("save_mpv_script_opt_cmd", { input });
+    },
+    getConnectStatus() {
+      return invoke("get_connect_status_cmd");
+    },
+    updateConnectConfig(input) {
+      return invoke("update_connect_config_cmd", { input });
+    },
+    createConnectPairingTicket() {
+      return invoke("create_connect_pairing_ticket_cmd");
+    },
+    respondConnectPairingRequest(input) {
+      return invoke("respond_connect_pairing_request_cmd", { input });
+    },
+    revokeConnectClient(deviceId) {
+      return invoke("revoke_connect_client_cmd", { deviceId });
+    },
+    regenerateConnectHostCert() {
+      return invoke("regenerate_connect_host_cert_cmd");
+    },
+    discoverConnectLanHosts() {
+      return invoke("discover_connect_lan_hosts_cmd");
+    },
+    pairConnectWithUri(input) {
+      return invoke("pair_connect_with_uri_cmd", { input });
+    },
+    requestConnectPairing(input) {
+      return invoke("request_connect_pairing_cmd", { input });
+    },
+    pollConnectPairing(hostUrl, requestId) {
+      return invoke("poll_connect_pairing_cmd", { hostUrl, requestId });
+    },
+    completeConnectPinPairing(input) {
+      return invoke("complete_connect_pin_pairing_cmd", { input });
+    },
+    switchConnectHost(hostId) {
+      return invoke("switch_connect_host_cmd", { hostId });
+    },
+    removeConnectHost(hostId) {
+      return invoke("remove_connect_host_cmd", { hostId });
+    },
+    runConnectSyncNow(reason) {
+      return invoke("run_connect_sync_now_cmd", { reason: reason ?? null });
+    },
+    refreshConnectWatchShelf() {
+      return invoke("refresh_connect_watch_shelf_cmd");
+    },
+    downloadConnectVideo(unitUid) {
+      return invoke("download_connect_video_cmd", { unitUid });
+    },
+    lookupConnectHostDictionary(text, scanLength) {
+      return invoke("lookup_connect_host_dictionary_cmd", {
+        text,
+        scanLength: scanLength ?? null,
+      });
+    },
+    respondConnectDictionaryLookup(input) {
+      return invoke("respond_connect_dictionary_lookup_cmd", { input });
+    },
+    subscribeConnectPairingRequests(cb) {
+      let active = true;
+      let unlisten: (() => void) | null = null;
+      void listen<PendingPairingRequest>("kyaru://connect-pair-request", (event) => {
+        if (active) cb(event.payload);
+      }).then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      });
+      return () => {
+        active = false;
+        unlisten?.();
+      };
+    },
+    subscribeConnectStatus(cb) {
+      let active = true;
+      let unlisten: (() => void) | null = null;
+      void listen<ConnectStatus>("kyaru://connect-status-changed", (event) => {
+        if (active) cb(event.payload);
+      }).then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      });
+      return () => {
+        active = false;
+        unlisten?.();
+      };
+    },
+    subscribeConnectDictLookupRequests(cb) {
+      let active = true;
+      let unlisten: (() => void) | null = null;
+      void listen<ConnectDictLookupRequestEvent>(
+        "kyaru://connect-dict-lookup-req",
+        (event) => {
+          if (active) cb(event.payload);
+        },
+      ).then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      });
+      return () => {
+        active = false;
+        unlisten?.();
+      };
     },
   };
 }

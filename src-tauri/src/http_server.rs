@@ -6,13 +6,14 @@ use serde::Serialize;
 use tokio::sync::oneshot;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
+use crate::connect::ConnectController;
 use crate::covers::CoverStore;
 use crate::db::DbHandle;
 use crate::media_assets::MediaAssetStore;
 use crate::sync::SyncController;
 use crate::telemetry::config::TelemetryConfig;
 use crate::telemetry::TelemetryRuntime;
-use crate::web_api::{build_router_with_services, ApiScope, WebApiOptions};
+use crate::web_api::{build_router_with_connect, ApiScope, WebApiOptions};
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +38,7 @@ pub struct HttpServerController {
     media_assets: MediaAssetStore,
     telemetry: TelemetryRuntime,
     sync: SyncController,
+    connect: ConnectController,
     inner: Arc<Mutex<Option<RunningHandle>>>,
     last_error: Arc<Mutex<Option<String>>>,
 }
@@ -48,6 +50,7 @@ impl HttpServerController {
         media_assets: MediaAssetStore,
         telemetry: TelemetryRuntime,
         sync: SyncController,
+        connect: ConnectController,
     ) -> Self {
         Self {
             db,
@@ -55,6 +58,7 @@ impl HttpServerController {
             media_assets,
             telemetry,
             sync,
+            connect,
             inner: Arc::new(Mutex::new(None)),
             last_error: Arc::new(Mutex::new(None)),
         }
@@ -164,12 +168,13 @@ impl HttpServerController {
                 header::CONTENT_TYPE,
             ]);
 
-        let router = build_router_with_services(
+        let router = build_router_with_connect(
             self.db.clone(),
             self.covers.clone(),
             self.media_assets.clone(),
             self.telemetry.clone(),
             self.sync.clone(),
+            self.connect.clone(),
             WebApiOptions {
                 allow_lan: cfg.http_api_allow_lan,
                 scope,

@@ -823,8 +823,12 @@ pub async fn run_sync_cmd(
 #[tauri::command]
 pub async fn download_synced_unit_media_cmd(
     sync: State<'_, crate::sync::SyncController>,
+    connect: State<'_, crate::connect::ConnectController>,
     unit_uid: String,
 ) -> Result<crate::sync::DownloadSyncedMediaResult, String> {
+    if let Some(Ok(res)) = connect.try_download_synced_unit_media(&unit_uid).await {
+        return Ok(res);
+    }
     sync.download_synced_unit_media(&unit_uid)
         .await
         .map_err(|e| e.to_string())
@@ -907,11 +911,30 @@ fn decode_percent_utf8(input: &str) -> String {
 pub async fn inspect_unit_media_asset_cmd(
     db: State<'_, DbHandle>,
     media_assets: State<'_, crate::media_assets::MediaAssetStore>,
+    connect: State<'_, crate::connect::ConnectController>,
     unit_uid: String,
 ) -> Result<crate::media_assets::MediaAssetInfo, DbError> {
     let store = media_assets.inner().clone();
-    db.read(move |conn| crate::media_assets::inspect_unit_asset(conn, &store, &unit_uid))
-        .await
+    let uid_c = unit_uid.clone();
+    let local_res = db
+        .read(move |conn| crate::media_assets::inspect_unit_asset(conn, &store, &uid_c))
+        .await;
+    match local_res {
+        Ok(info) if info.exists && info.media_asset_uri.is_some() => Ok(info),
+        Ok(info) => {
+            if let Some(remote_info) = connect.inspect_remote_video_asset(&unit_uid).await? {
+                return Ok(remote_info);
+            }
+            Ok(info)
+        }
+        Err(DbError::NotFound(_)) => {
+            if let Some(remote_info) = connect.inspect_remote_video_asset(&unit_uid).await? {
+                return Ok(remote_info);
+            }
+            Err(DbError::NotFound(format!("Unit '{unit_uid}' not found")))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[tauri::command]
@@ -1061,8 +1084,12 @@ pub async fn list_continue_immersion_cmd(
 #[tauri::command]
 pub async fn get_reading_bookshelf_cmd(
     db: State<'_, DbHandle>,
+    connect: State<'_, crate::connect::ConnectController>,
 ) -> Result<Vec<crate::media_assets::BookshelfWork>, DbError> {
-    db.read(crate::media_assets::list_reading_bookshelf).await
+    let mut works = db.read(crate::media_assets::list_reading_bookshelf).await?;
+    let host_name = connect.active_paired_host().map(|h| h.device_name);
+    crate::media_assets::annotate_bookshelf_with_connect_host(&mut works, host_name.as_deref());
+    Ok(works)
 }
 
 #[tauri::command]
@@ -1636,18 +1663,10 @@ pub async fn test_dictionary_connection_cmd(
 
 #[tauri::command]
 pub async fn lookup_dictionary_terms_cmd(
-    db: State<'_, DbHandle>,
+    connect: State<'_, crate::connect::ConnectController>,
     req: crate::dictionary::DictionaryLookupRequest,
 ) -> Result<crate::dictionary::DictionaryLookupResponse, DbError> {
-    let cfg = db.read(crate::dictionary::DictionaryConfig::load).await?;
-    let endpoint = req
-        .endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&cfg.endpoint);
-    let scan_length = req.scan_length.unwrap_or(cfg.scan_length);
-    crate::dictionary::lookup_dictionary_terms(endpoint, &req.text, scan_length).await
+    connect.lookup_dictionary_with_policy(&req).await
 }
 
 #[tauri::command]
@@ -1661,20 +1680,38 @@ pub async fn mine_dictionary_entry_cmd(
 
 #[tauri::command]
 pub async fn list_watch_shelf_cmd(
-    db: State<'_, DbHandle>,
+    connect: State<'_, crate::connect::ConnectController>,
 ) -> Result<Vec<crate::video::WatchShelfWork>, DbError> {
-    db.read(|conn| crate::video::list_watch_shelf(conn, false)).await
+    connect.list_merged_watch_shelf(false).await
 }
 
 #[tauri::command]
 pub async fn get_unit_subtitles_cmd(
     db: State<'_, DbHandle>,
     media_store: State<'_, crate::media_assets::MediaAssetStore>,
+    connect: State<'_, crate::connect::ConnectController>,
     unit_uid: String,
 ) -> Result<crate::video::VideoSubtitleTrack, DbError> {
     let store = media_store.inner().clone();
-    db.read(move |conn| crate::video::get_unit_subtitles(conn, &store, &unit_uid, false))
-        .await
+    let uid_c = unit_uid.clone();
+    let local_res = db
+        .read(move |conn| crate::video::get_unit_subtitles(conn, &store, &uid_c, false))
+        .await;
+    match local_res {
+        Ok(track) if !track.cues.is_empty() => Ok(track),
+        Ok(empty_track) => {
+            if let Ok(Some(remote)) = connect.fetch_unit_subtitles_fallback(&unit_uid).await {
+                return Ok(remote);
+            }
+            Ok(empty_track)
+        }
+        Err(err) => {
+            if let Ok(Some(remote)) = connect.fetch_unit_subtitles_fallback(&unit_uid).await {
+                return Ok(remote);
+            }
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1829,32 +1866,65 @@ pub async fn import_youtube_video_cmd(
 pub async fn resolve_unit_video_stream_cmd(
     db: State<'_, DbHandle>,
     media_server: State<'_, crate::media_stream_server::LocalMediaStreamServer>,
+    connect: State<'_, crate::connect::ConnectController>,
     unit_uid: String,
+    quality: Option<crate::connect::ConnectVideoQuality>,
+    start_seconds: Option<f64>,
 ) -> Result<crate::video::ResolvedVideoStream, DbError> {
-    let unit = db
+    let unit_opt = db
         .read({
             let uid = unit_uid.clone();
-            move |conn| crate::db::library::get_unit_by_uid(conn, &uid)
+            move |conn| Ok(crate::db::library::get_unit_by_uid(conn, &uid).ok())
         })
         .await?;
-    let uri = unit.media_asset_uri.unwrap_or_default();
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
+
+    let uri = unit_opt
+        .as_ref()
+        .and_then(|u| u.media_asset_uri.as_deref())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let is_explicit_connect_uri = uri.starts_with("kyaru-connect://");
+    let has_local_uri = !uri.is_empty() && !is_explicit_connect_uri;
+
+    if !has_local_uri {
+        if let Some(host) = connect.active_paired_host() {
+            let eff_quality = quality.unwrap_or(connect.current_config().video_quality);
+            let stream_url = media_server
+                .connect_video_stream_url(&unit_uid, Some(eff_quality), start_seconds)
+                .await?;
+            return Ok(crate::video::ResolvedVideoStream {
+                unit_uid,
+                stream_url,
+                is_external: false,
+                is_connect_host_stream: true,
+                connect_video_quality: Some(eff_quality),
+                supports_transcode: host.ffmpeg_available,
+            });
+        }
         return Err(DbError::Validation("Unit has no bound video asset".into()));
     }
-    if crate::video::is_youtube_url(trimmed) {
-        let resolved = crate::video::resolve_youtube_stream_url(trimmed).await?;
+
+    if crate::video::is_youtube_url(&uri) {
+        let resolved = crate::video::resolve_youtube_stream_url(&uri).await?;
         return Ok(crate::video::ResolvedVideoStream {
             unit_uid,
             stream_url: resolved,
             is_external: true,
+            is_connect_host_stream: false,
+            connect_video_quality: None,
+            supports_transcode: false,
         });
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if uri.starts_with("http://") || uri.starts_with("https://") {
         return Ok(crate::video::ResolvedVideoStream {
             unit_uid,
-            stream_url: trimmed.to_string(),
+            stream_url: uri,
             is_external: true,
+            is_connect_host_stream: false,
+            connect_video_quality: None,
+            supports_transcode: false,
         });
     }
     let stream_url = media_server.unit_stream_url(&unit_uid).await?;
@@ -1862,6 +1932,9 @@ pub async fn resolve_unit_video_stream_cmd(
         unit_uid,
         stream_url,
         is_external: false,
+        is_connect_host_stream: false,
+        connect_video_quality: None,
+        supports_transcode: false,
     })
 }
 
@@ -2949,6 +3022,155 @@ pub async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(),
                 )))
             })?
     }
+}
+
+// ---------------------------------------------------------------------------
+// Kyaru Connect (Direct TLS Peer-to-Peer Sync, Streaming & Remote Dictionary)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_connect_status_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+) -> Result<crate::connect::ConnectStatus, DbError> {
+    Ok(connect.get_status().await)
+}
+
+#[tauri::command]
+pub async fn update_connect_config_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    input: crate::connect::ConnectConfigUpdate,
+) -> Result<crate::connect::ConnectStatus, DbError> {
+    connect.update_config(input).await
+}
+
+#[tauri::command]
+pub async fn create_connect_pairing_ticket_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+) -> Result<crate::connect::PairingTicketInfo, DbError> {
+    connect.create_pairing_ticket().await
+}
+
+#[tauri::command]
+pub async fn respond_connect_pairing_request_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    input: crate::connect::ConnectApprovePairingInput,
+) -> Result<crate::connect::PendingPairingRequest, DbError> {
+    connect.respond_pairing_request(input).await
+}
+
+#[tauri::command]
+pub async fn revoke_connect_client_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    device_id: String,
+) -> Result<crate::connect::ConnectStatus, DbError> {
+    connect.revoke_client(&device_id).await
+}
+
+#[tauri::command]
+pub async fn regenerate_connect_host_cert_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+) -> Result<crate::connect::ConnectStatus, DbError> {
+    connect.regenerate_host_cert().await
+}
+
+#[tauri::command]
+pub async fn discover_connect_lan_hosts_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+) -> Result<Vec<crate::connect::DiscoveredLanHost>, DbError> {
+    connect.discover_lan_hosts().await
+}
+
+#[tauri::command]
+pub async fn pair_connect_with_uri_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    input: crate::connect::ConnectPairingUriInput,
+) -> Result<crate::connect::PairedHostSummary, DbError> {
+    connect.pair_with_uri(input).await
+}
+
+#[tauri::command]
+pub async fn request_connect_pairing_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    input: crate::connect::ConnectPairRequestInput,
+) -> Result<crate::connect::ConnectPairRequestResult, DbError> {
+    connect.request_pairing(input).await
+}
+
+#[tauri::command]
+pub async fn poll_connect_pairing_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    host_url: String,
+    request_id: String,
+) -> Result<crate::connect::ConnectPairRequestResult, DbError> {
+    connect.poll_pairing(&host_url, &request_id).await
+}
+
+#[tauri::command]
+pub async fn complete_connect_pin_pairing_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    input: crate::connect::ConnectCompletePinInput,
+) -> Result<crate::connect::PairedHostSummary, DbError> {
+    connect.complete_pin_pairing(input).await
+}
+
+#[tauri::command]
+pub async fn switch_connect_host_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    host_id: Option<String>,
+) -> Result<crate::connect::ConnectStatus, DbError> {
+    connect.switch_host(host_id).await
+}
+
+#[tauri::command]
+pub async fn remove_connect_host_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    host_id: String,
+) -> Result<crate::connect::ConnectStatus, DbError> {
+    connect.remove_host(&host_id).await
+}
+
+#[tauri::command]
+pub async fn run_connect_sync_now_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    reason: Option<String>,
+) -> Result<crate::sync::SyncRunResult, String> {
+    connect
+        .run_sync_now(reason)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn refresh_connect_watch_shelf_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+) -> Result<Vec<crate::video::WatchShelfWork>, DbError> {
+    connect.refresh_watch_shelf(false).await
+}
+
+#[tauri::command]
+pub async fn download_connect_video_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    unit_uid: String,
+) -> Result<crate::connect::DownloadConnectVideoResult, DbError> {
+    connect.download_connect_video(&unit_uid).await
+}
+
+#[tauri::command]
+pub async fn lookup_connect_host_dictionary_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    text: String,
+    scan_length: Option<usize>,
+) -> Result<crate::dictionary::DictionaryLookupResponse, DbError> {
+    connect.lookup_host_dictionary(&text, scan_length).await
+}
+
+#[tauri::command]
+pub async fn respond_connect_dictionary_lookup_cmd(
+    connect: State<'_, crate::connect::ConnectController>,
+    input: crate::connect::ConnectDictLookupResponseInput,
+) -> Result<crate::connect::ConnectAck, DbError> {
+    connect.respond_dictionary_lookup(input)?;
+    Ok(crate::connect::ConnectAck { ok: true })
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use kyaru_lib::covers::CoverStore;
 use kyaru_lib::db::DbHandle;
 use kyaru_lib::telemetry::rollups::rebuild_stale_rollups;
 use kyaru_lib::telemetry::TelemetryRuntime;
-use kyaru_lib::web_api::{build_router_with_services, WebApiOptions};
+use kyaru_lib::web_api::{build_router_with_connect, WebApiOptions};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -63,13 +63,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let media_assets = kyaru_lib::media_assets::MediaAssetStore::new(app_data_dir.join("media"))?;
     let telemetry = TelemetryRuntime::new(db.clone());
     let sync = kyaru_lib::sync::SyncController::new(
-        app_data_dir,
+        app_data_dir.clone(),
         db.clone(),
         covers.clone(),
         telemetry.clone(),
-    );
+    )
+    .with_media_assets(media_assets.clone());
     let _ = sync.recover_on_startup().await;
     sync.spawn_auto_sync();
+    let connect = kyaru_lib::connect::ConnectController::new(
+        app_data_dir,
+        db.clone(),
+        covers.clone(),
+        media_assets.clone(),
+        telemetry.clone(),
+        sync.clone(),
+    );
+    connect.start_on_boot().await;
     if let Some(worker) = telemetry.nlp_worker().cloned() {
         tokio::spawn(async move {
             let _ = worker.backfill_untokenized(500).await;
@@ -80,8 +90,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         allow_lan: !addr.ip().is_loopback(),
         ..WebApiOptions::default()
     };
-    let app =
-        build_router_with_services(db, covers, media_assets, telemetry, sync, opts).layer(cors);
+    let app = build_router_with_connect(
+        db,
+        covers,
+        media_assets,
+        telemetry,
+        sync,
+        connect,
+        opts,
+    )
+    .layer(cors);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("Kyaru web server listening on http://{addr}");

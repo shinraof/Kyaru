@@ -475,10 +475,10 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.importYoutubeVideo(req);
       }),
-    resolveUnitVideoStream: (unitUid) =>
+    resolveUnitVideoStream: (unitUid, quality, startSeconds) =>
       resolveBackend().then((s) => {
         rememberAutoBackend(s);
-        return s.resolveUnitVideoStream(unitUid);
+        return s.resolveUnitVideoStream(unitUid, quality, startSeconds);
       }),
     // Delegate to the resolved backend: false for live web_server, true for standalone mock preview.
     get torrentsSupported() {
@@ -854,6 +854,147 @@ export function createAutoWebServices(options?: {
         rememberAutoBackend(s);
         return s.saveMpvScriptOpt(input);
       }),
+    getConnectStatus: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.getConnectStatus();
+      }),
+    updateConnectConfig: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.updateConnectConfig(input);
+      }),
+    createConnectPairingTicket: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.createConnectPairingTicket();
+      }),
+    respondConnectPairingRequest: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.respondConnectPairingRequest(input);
+      }),
+    revokeConnectClient: (deviceId) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.revokeConnectClient(deviceId);
+      }),
+    regenerateConnectHostCert: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.regenerateConnectHostCert();
+      }),
+    discoverConnectLanHosts: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.discoverConnectLanHosts();
+      }),
+    pairConnectWithUri: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.pairConnectWithUri(input);
+      }),
+    requestConnectPairing: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.requestConnectPairing(input);
+      }),
+    pollConnectPairing: (hostUrl, requestId) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.pollConnectPairing(hostUrl, requestId);
+      }),
+    completeConnectPinPairing: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.completeConnectPinPairing(input);
+      }),
+    switchConnectHost: (hostId) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.switchConnectHost(hostId);
+      }),
+    removeConnectHost: (hostId) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.removeConnectHost(hostId);
+      }),
+    runConnectSyncNow: (reason) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.runConnectSyncNow(reason);
+      }),
+    refreshConnectWatchShelf: () =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.refreshConnectWatchShelf();
+      }),
+    downloadConnectVideo: (unitUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.downloadConnectVideo(unitUid);
+      }),
+    lookupConnectHostDictionary: (text, scanLength) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.lookupConnectHostDictionary(text, scanLength);
+      }),
+    respondConnectDictionaryLookup: (input) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.respondConnectDictionaryLookup(input);
+      }),
+    subscribeConnectPairingRequests: (cb) => {
+      let active = true;
+      let unsub: (() => void) | null = null;
+      void resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        if (!active) return;
+        const fn = s.subscribeConnectPairingRequests?.(cb);
+        if (fn) {
+          if (active) unsub = fn;
+          else fn();
+        }
+      });
+      return () => {
+        active = false;
+        unsub?.();
+      };
+    },
+    subscribeConnectStatus: (cb) => {
+      let active = true;
+      let unsub: (() => void) | null = null;
+      void resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        if (!active) return;
+        const fn = s.subscribeConnectStatus?.(cb);
+        if (fn) {
+          if (active) unsub = fn;
+          else fn();
+        }
+      });
+      return () => {
+        active = false;
+        unsub?.();
+      };
+    },
+    subscribeConnectDictLookupRequests: (cb) => {
+      let active = true;
+      let unsub: (() => void) | null = null;
+      void resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        if (!active) return;
+        const fn = s.subscribeConnectDictLookupRequests?.(cb);
+        if (fn) {
+          if (active) unsub = fn;
+          else fn();
+        }
+      });
+      return () => {
+        active = false;
+        unsub?.();
+      };
+    },
   };
 }
 

@@ -95,6 +95,14 @@ pub struct WatchShelfUnit {
     pub is_youtube_stream: bool,
     #[serde(default)]
     pub is_media_server_stream: bool,
+    #[serde(default)]
+    pub is_connect_host_stream: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_file_size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +122,10 @@ pub struct WatchShelfWork {
     pub media_server_uid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_server_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_host_name: Option<String>,
     pub units: Vec<WatchShelfUnit>,
 }
 
@@ -189,6 +201,12 @@ pub struct ResolvedVideoStream {
     pub unit_uid: String,
     pub stream_url: String,
     pub is_external: bool,
+    #[serde(default)]
+    pub is_connect_host_stream: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_video_quality: Option<crate::connect::ConnectVideoQuality>,
+    #[serde(default)]
+    pub supports_transcode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -783,6 +801,10 @@ pub fn list_watch_shelf(
             source_kind,
             is_youtube_stream: is_yt,
             is_media_server_stream: is_ms,
+            is_connect_host_stream: false,
+            connect_host_id: None,
+            connect_host_name: None,
+            remote_file_size_bytes: None,
         };
 
         let acc = grouped.entry(raw.work_uid.clone()).or_insert_with(|| {
@@ -828,6 +850,8 @@ pub fn list_watch_shelf(
                 resume_unit_uid,
                 media_server_uid: acc.media_server_uid,
                 media_server_kind: acc.media_server_kind,
+                connect_host_id: None,
+                connect_host_name: None,
                 units: acc.units,
             });
         }

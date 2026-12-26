@@ -212,6 +212,117 @@ export function createMockServices(): AppServices {
   let mockWindowFullscreen = false;
   const nextUid = (prefix: string) => makeUid(prefix, ++uidSeq);
 
+  // Per-instance Kyaru Connect mock state
+  const mockConnectDeviceId = "mock-device-kyaru";
+  const mockConnectHostId = "host-mock-desktop-01";
+  let mockConnectCertFp =
+    "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00";
+  let mockConnectConfig: import("./types").ConnectConfig = {
+    role: "off",
+    deviceName: "Kyaru Desktop",
+    hostPort: 19640,
+    publicUrls: [],
+    activeHostId: null,
+    mediaPolicy: "auto_novels_ondemand_manga",
+    dictionaryMode: "auto_fallback",
+    videoQuality: "original",
+    heartbeatSeconds: 120,
+    syncPreferences: true,
+    syncMediaServers: false,
+    syncJimaku: false,
+  };
+  let mockPairedClients: import("./types").PairedClientSummary[] = [];
+  const mockPendingPairRequests: import("./types").PendingPairingRequest[] = [];
+  let mockSavedHosts: import("./types").PairedHostSummary[] = [];
+  let mockConnectLastSyncAtMs: number | null = null;
+  let mockConnectLastError: string | null = null;
+  const mockClientPendingPairs = new Map<
+    string,
+    {
+      hostUrl: string;
+      hostId: string;
+      hostName: string;
+      certFingerprint: string;
+      requiresPin: boolean;
+      pin: string;
+      status: import("./types").ConnectPairRequestStatus;
+    }
+  >();
+  const mockConnectPairListeners = new Set<
+    (req: import("./types").PendingPairingRequest) => void
+  >();
+  const mockConnectStatusListeners = new Set<
+    (status: import("./types").ConnectStatus) => void
+  >();
+  const mockConnectDictListeners = new Set<
+    (req: import("./types").ConnectDictLookupRequestEvent) => void
+  >();
+
+  const buildMockConnectStatus = (): import("./types").ConnectStatus => {
+    const activeHost =
+      mockConnectConfig.activeHostId
+        ? mockSavedHosts.find((h) => h.hostId === mockConnectConfig.activeHostId) ??
+          null
+        : null;
+    const hostAddresses: import("./types").ConnectAddressCandidate[] = [
+      {
+        url: `https://192.168.1.42:${mockConnectConfig.hostPort}`,
+        tier: "lan",
+        label: "LAN · eth0",
+      },
+      {
+        url: `https://100.64.0.10:${mockConnectConfig.hostPort}`,
+        tier: "overlay",
+        label: "Tailscale",
+      },
+      ...mockConnectConfig.publicUrls
+        .filter((u) => u.trim().length > 0)
+        .map((url) => ({
+          url: url.trim(),
+          tier: "public" as const,
+          label: "Public URL",
+        })),
+    ];
+    return {
+      config: { ...mockConnectConfig, publicUrls: [...mockConnectConfig.publicUrls] },
+      deviceId: mockConnectDeviceId,
+      hostRunning: mockConnectConfig.role === "host",
+      hostId: mockConnectHostId,
+      hostCertFingerprint: mockConnectCertFp,
+      hostBindAddr:
+        mockConnectConfig.role === "host"
+          ? `[::]:${mockConnectConfig.hostPort}`
+          : null,
+      hostAddresses,
+      ffmpegAvailable: true,
+      pairedClients: mockPairedClients.map((c) => ({ ...c })),
+      pendingPairingRequests: mockPendingPairRequests.map((r) => ({ ...r })),
+      savedHosts: mockSavedHosts.map((h) => ({
+        ...h,
+        addresses: h.addresses.map((a) => ({ ...a })),
+      })),
+      activeHost: activeHost
+        ? {
+            ...activeHost,
+            addresses: activeHost.addresses.map((a) => ({ ...a })),
+          }
+        : null,
+      activeRouteUrl: activeHost?.activeRouteUrl ?? null,
+      activeRouteTier: activeHost?.activeRouteTier ?? null,
+      hostReachable: Boolean(mockConnectConfig.role === "client" && activeHost),
+      syncInProgress: false,
+      lastSyncAtMs: mockConnectLastSyncAtMs,
+      lastError: mockConnectLastError,
+    };
+  };
+
+  const emitConnectStatus = () => {
+    const snap = buildMockConnectStatus();
+    for (const cb of mockConnectStatusListeners) {
+      cb(snap);
+    }
+  };
+
   const coverMap = new Map<string, string>([
     ["cov-bookworm", buildCoverSvg("本好き", "#4f46e5", "#1e1b4b", "#f59e0b")],
     ["cov-yotsuba", buildCoverSvg("よつば", "#16a34a", "#064e3b", "#fde047")],
@@ -7030,13 +7141,31 @@ export function createMockServices(): AppServices {
         subtitleAssetUri: `managed://mock-yt-${info.videoId}.vtt`,
       };
     },
-    async resolveUnitVideoStream(unitUid) {
+    async resolveUnitVideoStream(unitUid, quality, startSeconds) {
       const u = units.get(unitUid);
       const trimmed = u?.mediaAssetUri?.trim() ?? "";
-      const streamUrl =
+      const isConnect = trimmed.startsWith("kyaru-connect://");
+      let streamUrl =
         trimmed && !/^(https?|blob|data):/i.test(trimmed)
           ? (mockMediaBlobs.get(unitUid)?.objectUrl ?? trimmed)
           : trimmed;
+      if (isConnect) {
+        const q = quality ?? mockConnectConfig.videoQuality;
+        const params = new URLSearchParams();
+        params.set("quality", q);
+        if (startSeconds && startSeconds > 0) {
+          params.set("start", String(Math.floor(startSeconds)));
+        }
+        streamUrl = `http://127.0.0.1:19641/stream/mock/connect-video/${encodeURIComponent(unitUid)}?${params.toString()}`;
+        return {
+          unitUid,
+          streamUrl,
+          isExternal: false,
+          isConnectHostStream: true,
+          connectVideoQuality: q,
+          supportsTranscode: true,
+        };
+      }
       return {
         unitUid,
         streamUrl,
@@ -8373,6 +8502,424 @@ export function createMockServices(): AppServices {
         path: `~/.local/share/kyaru/mpv/script-opts/${clean}.conf`,
         exists: true,
         content: input.content,
+      };
+    },
+    async getConnectStatus() {
+      return buildMockConnectStatus();
+    },
+    async updateConnectConfig(input) {
+      mockConnectConfig = {
+        ...mockConnectConfig,
+        ...input,
+        publicUrls:
+          input.publicUrls !== undefined
+            ? [...input.publicUrls]
+            : mockConnectConfig.publicUrls,
+      };
+      mockConnectLastError = null;
+      emitConnectStatus();
+      return buildMockConnectStatus();
+    },
+    async createConnectPairingTicket() {
+      const ticketId = nextUid("tkt");
+      const addresses = buildMockConnectStatus().hostAddresses;
+      const params = new URLSearchParams();
+      params.set("v", "1");
+      params.set("h", mockConnectHostId);
+      params.set("n", mockConnectConfig.deviceName || "Kyaru Desktop");
+      params.set("fp", mockConnectCertFp);
+      params.set("k", `${ticketId}.mockSecretBase64UrlToken192Bit`);
+      for (const a of addresses) {
+        params.append("a", a.url);
+      }
+      return {
+        ticketId,
+        pairingUri: `kyaru://pair?${params.toString()}`,
+        expiresAtMs: Date.now() + 5 * 60 * 1000,
+        hostId: mockConnectHostId,
+        deviceName: mockConnectConfig.deviceName || "Kyaru Desktop",
+        certFingerprint: mockConnectCertFp,
+        addresses,
+      };
+    },
+    async respondConnectPairingRequest(input) {
+      const idx = mockPendingPairRequests.findIndex(
+        (r) => r.requestId === input.requestId,
+      );
+      if (idx < 0) {
+        throw new Error(`Pairing request '${input.requestId}' not found`);
+      }
+      const req = mockPendingPairRequests[idx];
+      const nextStatus: import("./types").ConnectPairRequestStatus = input.approve
+        ? req.requiresPin
+          ? "pin_required"
+          : "completed"
+        : "denied";
+      const updated: import("./types").PendingPairingRequest = {
+        ...req,
+        status: nextStatus,
+        pinCode:
+          input.approve && req.requiresPin ? req.pinCode || "482910" : null,
+      };
+      if (nextStatus === "completed") {
+        mockPendingPairRequests.splice(idx, 1);
+        mockPairedClients = [
+          ...mockPairedClients.filter((c) => c.deviceId !== req.clientDeviceId),
+          {
+            deviceId: req.clientDeviceId,
+            deviceName: req.clientDeviceName,
+            platform: req.clientPlatform,
+            pairedAtMs: Date.now(),
+            lastSeenAtMs: Date.now(),
+            lastIp: req.remoteIp,
+          },
+        ];
+      } else if (nextStatus === "denied") {
+        mockPendingPairRequests.splice(idx, 1);
+      } else {
+        mockPendingPairRequests[idx] = updated;
+      }
+      emitConnectStatus();
+      return updated;
+    },
+    async revokeConnectClient(deviceId) {
+      mockPairedClients = mockPairedClients.filter((c) => c.deviceId !== deviceId);
+      emitConnectStatus();
+      return buildMockConnectStatus();
+    },
+    async regenerateConnectHostCert() {
+      const ts = Date.now().toString(16).padStart(12, "0");
+      mockConnectCertFp = (ts + "9876543210fedcba".repeat(4)).slice(0, 64);
+      emitConnectStatus();
+      return buildMockConnectStatus();
+    },
+    async discoverConnectLanHosts() {
+      return [
+        {
+          hostId: "host-lan-desktop-01",
+          deviceName: "Meiya Desktop",
+          shortFingerprint: "a1b2c3d4e5f6",
+          url: "https://192.168.1.42:19640",
+          port: 19640,
+          discoveredAtMs: Date.now(),
+        },
+      ];
+    },
+    async pairConnectWithUri(input) {
+      const raw = input.pairingUri.trim();
+      if (!raw.startsWith("kyaru://pair?")) {
+        throw new Error("Invalid pairing URI — expected kyaru://pair?...");
+      }
+      const query = raw.slice("kyaru://pair?".length);
+      const params = new URLSearchParams(query);
+      const hostId = params.get("h") || nextUid("host");
+      const deviceName = params.get("n") || "Kyaru Host";
+      const certFingerprint = params.get("fp") || mockConnectCertFp;
+      const addrUrls = params.getAll("a").filter((u) => u.trim().length > 0);
+      const addresses: import("./types").ConnectAddressCandidate[] =
+        addrUrls.length > 0
+          ? addrUrls.map((url, idx) => ({
+              url,
+              tier:
+                url.includes("100.") || url.includes("fd7a:")
+                  ? "overlay"
+                  : idx === 0
+                    ? "lan"
+                    : "public",
+              label:
+                url.includes("100.") || url.includes("fd7a:")
+                  ? "Tailscale"
+                  : idx === 0
+                    ? "LAN"
+                    : "Public URL",
+            }))
+          : [
+              {
+                url: "https://192.168.1.42:19640",
+                tier: "lan",
+                label: "LAN",
+              },
+            ];
+      const paired: import("./types").PairedHostSummary = {
+        hostId,
+        deviceName,
+        certFingerprint,
+        addresses,
+        activeRouteUrl: addresses[0]?.url ?? null,
+        activeRouteTier: addresses[0]?.tier ?? null,
+        pairedAtMs: Date.now(),
+        lastSyncedAtMs: null,
+        ffmpegAvailable: true,
+      };
+      mockSavedHosts = [
+        ...mockSavedHosts.filter((h) => h.hostId !== hostId),
+        paired,
+      ];
+      mockConnectConfig = {
+        ...mockConnectConfig,
+        role: "client",
+        activeHostId: hostId,
+      };
+      emitConnectStatus();
+      return paired;
+    },
+    async requestConnectPairing(input) {
+      const url = input.hostUrl.trim();
+      if (!url) {
+        throw new Error("Host URL is required");
+      }
+      const requestId = nextUid("pairreq");
+      const isLan =
+        /https?:\/\/(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.|127\.0\.0\.1|localhost)/i.test(
+          url,
+        );
+      const hostId = `host-${url.replace(/[^a-z0-9]/gi, "").slice(0, 12) || "remote"}`;
+      const hostName = isLan ? "Meiya Desktop" : "Remote Kyaru Host";
+      const existing = mockSavedHosts.find((h) => h.hostId === hostId);
+      const certFingerprint = mockConnectCertFp;
+      const certChanged = Boolean(
+        existing && existing.certFingerprint !== certFingerprint,
+      );
+      const requiresPin = !isLan;
+      mockClientPendingPairs.set(requestId, {
+        hostUrl: url,
+        hostId,
+        hostName,
+        certFingerprint,
+        requiresPin,
+        pin: "482910",
+        status: requiresPin ? "pin_required" : "pending",
+      });
+      return {
+        requestId,
+        hostId,
+        hostName,
+        certFingerprint,
+        certChanged,
+        status: requiresPin ? "pin_required" : "pending",
+        requiresPin,
+        host: null,
+      };
+    },
+    async pollConnectPairing(hostUrl, requestId) {
+      const entry = mockClientPendingPairs.get(requestId);
+      if (!entry) {
+        throw new Error(`Unknown pairing request '${requestId}'`);
+      }
+      if (!entry.requiresPin) {
+        entry.status = "completed";
+        const paired: import("./types").PairedHostSummary = {
+          hostId: entry.hostId,
+          deviceName: entry.hostName,
+          certFingerprint: entry.certFingerprint,
+          addresses: [{ url: hostUrl, tier: "lan", label: "LAN" }],
+          activeRouteUrl: hostUrl,
+          activeRouteTier: "lan",
+          pairedAtMs: Date.now(),
+          lastSyncedAtMs: null,
+          ffmpegAvailable: true,
+        };
+        mockSavedHosts = [
+          ...mockSavedHosts.filter((h) => h.hostId !== entry.hostId),
+          paired,
+        ];
+        mockConnectConfig = {
+          ...mockConnectConfig,
+          role: "client",
+          activeHostId: entry.hostId,
+        };
+        emitConnectStatus();
+        return {
+          requestId,
+          hostId: entry.hostId,
+          hostName: entry.hostName,
+          certFingerprint: entry.certFingerprint,
+          certChanged: false,
+          status: "completed",
+          requiresPin: false,
+          host: paired,
+        };
+      }
+      return {
+        requestId,
+        hostId: entry.hostId,
+        hostName: entry.hostName,
+        certFingerprint: entry.certFingerprint,
+        certChanged: false,
+        status: entry.status,
+        requiresPin: entry.requiresPin,
+        host: null,
+      };
+    },
+    async completeConnectPinPairing(input) {
+      const entry = mockClientPendingPairs.get(input.requestId);
+      if (!entry) {
+        throw new Error(`Unknown pairing request '${input.requestId}'`);
+      }
+      if (!/^\d{6}$/.test(input.pin.trim())) {
+        throw new Error("Enter the 6-digit PIN shown on the Host");
+      }
+      entry.status = "completed";
+      const tier: import("./types").ConnectRouteTier = input.hostUrl.includes("100.")
+        ? "overlay"
+        : "public";
+      const paired: import("./types").PairedHostSummary = {
+        hostId: entry.hostId,
+        deviceName: entry.hostName,
+        certFingerprint: entry.certFingerprint,
+        addresses: [
+          {
+            url: input.hostUrl,
+            tier,
+            label: tier === "overlay" ? "Tailscale" : "Public URL",
+          },
+        ],
+        activeRouteUrl: input.hostUrl,
+        activeRouteTier: tier,
+        pairedAtMs: Date.now(),
+        lastSyncedAtMs: null,
+        ffmpegAvailable: true,
+      };
+      mockSavedHosts = [
+        ...mockSavedHosts.filter((h) => h.hostId !== entry.hostId),
+        paired,
+      ];
+      mockConnectConfig = {
+        ...mockConnectConfig,
+        role: "client",
+        activeHostId: entry.hostId,
+      };
+      emitConnectStatus();
+      return paired;
+    },
+    async switchConnectHost(hostId) {
+      if (hostId !== null && !mockSavedHosts.some((h) => h.hostId === hostId)) {
+        throw new Error(`Host '${hostId}' not found`);
+      }
+      mockConnectConfig = {
+        ...mockConnectConfig,
+        activeHostId: hostId,
+      };
+      emitConnectStatus();
+      return buildMockConnectStatus();
+    },
+    async removeConnectHost(hostId) {
+      mockSavedHosts = mockSavedHosts.filter((h) => h.hostId !== hostId);
+      if (mockConnectConfig.activeHostId === hostId) {
+        mockConnectConfig = {
+          ...mockConnectConfig,
+          activeHostId: mockSavedHosts[0]?.hostId ?? null,
+        };
+      }
+      emitConnectStatus();
+      return buildMockConnectStatus();
+    },
+    async runConnectSyncNow() {
+      if (mockConnectConfig.role !== "client" || !mockConnectConfig.activeHostId) {
+        throw new Error("Kyaru Connect client is not paired with an active host");
+      }
+      mockConnectLastSyncAtMs = Date.now();
+      mockSavedHosts = mockSavedHosts.map((h) =>
+        h.hostId === mockConnectConfig.activeHostId
+          ? { ...h, lastSyncedAtMs: mockConnectLastSyncAtMs }
+          : h,
+      );
+      emitConnectStatus();
+      return {
+        status: buildMockSyncStatus(),
+        pushedGeneration: (mockRemoteGeneration ?? 0) + 1,
+        pulledChunks: 0,
+        pushedChunks: 0,
+        invalidatedDates: [today],
+        localChanged: false,
+        pulledWorks: 0,
+        pulledSessions: 0,
+        autoMergedDuplicates: 0,
+        uploadedMediaBlobs: 0,
+        downloadedMediaBlobs: 0,
+      };
+    },
+    async refreshConnectWatchShelf() {
+      return [];
+    },
+    async downloadConnectVideo(unitUid) {
+      const u = units.get(unitUid);
+      const totalBytes = 128 * 1024 * 1024;
+      for (const listener of mediaDownloadProgressListeners) {
+        listener({
+          unitUid,
+          sha256: u?.mediaAssetSha256 ?? "0".repeat(64),
+          bytesTransferred: Math.floor(totalBytes / 2),
+          totalBytes,
+        });
+        listener({
+          unitUid,
+          sha256: u?.mediaAssetSha256 ?? "0".repeat(64),
+          bytesTransferred: totalBytes,
+          totalBytes,
+        });
+      }
+      const nextUri = `managed://connect-${unitUid}.mkv`;
+      if (u) {
+        units.set(unitUid, {
+          ...u,
+          mediaAssetUri: nextUri,
+          updatedAt: Date.now(),
+        });
+      }
+      return {
+        unitUid,
+        mediaAssetUri: nextUri,
+        subtitleAssetUri: `managed://connect-${unitUid}.srt`,
+        bytesDownloaded: totalBytes,
+      };
+    },
+    async lookupConnectHostDictionary(text) {
+      const q = text.trim();
+      if (!q) {
+        return { query: "", matchedLength: 0, entries: [] };
+      }
+      return {
+        query: q,
+        matchedLength: Math.min(q.length, 2),
+        entries: [
+          {
+            headword: q.slice(0, 4),
+            reading: "ほすと",
+            deinflectionTrace: [],
+            tags: ["n"],
+            pitchAccents: [{ dictionary: "Host Kanjium", positions: [1] }],
+            frequencies: [{ dictionary: "JPDB", displayValue: "1,200" }],
+            definitions: [
+              {
+                dictionary: "Host Jitendex",
+                tags: ["noun"],
+                glosses: [`Remote definition from Kyaru Connect Host for ${q}`],
+              },
+            ],
+          },
+        ],
+      };
+    },
+    async respondConnectDictionaryLookup() {
+      return { ok: true };
+    },
+    subscribeConnectPairingRequests(cb) {
+      mockConnectPairListeners.add(cb);
+      return () => {
+        mockConnectPairListeners.delete(cb);
+      };
+    },
+    subscribeConnectStatus(cb) {
+      mockConnectStatusListeners.add(cb);
+      return () => {
+        mockConnectStatusListeners.delete(cb);
+      };
+    },
+    subscribeConnectDictLookupRequests(cb) {
+      mockConnectDictListeners.add(cb);
+      return () => {
+        mockConnectDictListeners.delete(cb);
       };
     },
   };

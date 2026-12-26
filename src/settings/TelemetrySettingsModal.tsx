@@ -18,6 +18,7 @@ import {
   Copy,
   Download,
   HardDrive,
+  Link2,
   Loader2,
   Moon,
   Palette,
@@ -55,6 +56,7 @@ import { KYARU_THEME_LIST } from "../theme/colorEngine";
 import { useTheme } from "../theme/ThemeContext";
 import { BackupCsvPanel } from "./BackupCsvPanel";
 import { JimakuSettingsPanel } from "./JimakuSettingsPanel";
+import { KyaruConnectPanel } from "./KyaruConnectPanel";
 import { MediaServersSettingsPanel } from "./MediaServersSettingsPanel";
 import { MpvPluginsSettingsPanel } from "./MpvPluginsSettingsPanel";
 import { SyncSettingsPanel } from "./SyncSettingsPanel";
@@ -71,6 +73,7 @@ export type SettingsTab =
   | "mpvPlugins"
   | "downloads"
   | "sync"
+  | "connect"
   | "backup"
   | "bulk";
 
@@ -79,6 +82,8 @@ interface TelemetrySettingsModalProps {
   onClose: () => void;
   onSaved?: () => void;
   initialTab?: SettingsTab;
+  initialPairingUri?: string | null;
+  onInitialPairingUriHandled?: () => void;
 }
 
 interface GsmPrefs {
@@ -144,6 +149,8 @@ export function TelemetrySettingsModal({
   onClose,
   onSaved,
   initialTab = "appearance",
+  initialPairingUri = null,
+  onInitialPairingUriHandled,
 }: TelemetrySettingsModalProps) {
   const { themeId, setTheme, systemPalette } = useTheme();
   const embedded = useHachidoriRuntime();
@@ -661,6 +668,15 @@ export function TelemetrySettingsModal({
 
           <button
             type="button"
+            onClick={() => setActiveTab("connect")}
+            className={tabButtonClass("connect")}
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            Kyaru Connect
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveTab("backup")}
             className={tabButtonClass("backup")}
           >
@@ -867,6 +883,26 @@ export function TelemetrySettingsModal({
                 services={services}
                 onStatusChange={setSyncStatus}
                 onDataChanged={() => onSaved?.()}
+              />
+            </div>
+            <div className="flex items-center justify-end border-t border-[var(--border-subtle)] px-6 py-3">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-full px-4 py-2 text-xs font-medium text-[var(--m3-on-surface-variant)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        ) : activeTab === "connect" ? (
+          <div className="flex flex-1 flex-col overflow-hidden">
+            <div className="flex-1 overflow-y-auto p-6">
+              <KyaruConnectPanel
+                services={services}
+                onDataChanged={() => onSaved?.()}
+                initialPairingUri={initialPairingUri}
+                onInitialPairingUriHandled={onInitialPairingUriHandled}
               />
             </div>
             <div className="flex items-center justify-end border-t border-[var(--border-subtle)] px-6 py-3">

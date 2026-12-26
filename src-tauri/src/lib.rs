@@ -1,6 +1,7 @@
 pub mod anki;
 pub mod backup;
 pub mod commands;
+pub mod connect;
 pub mod covers;
 pub mod csv_import;
 pub mod db;
@@ -684,12 +685,26 @@ pub fn run() {
             .with_media_assets(media_assets.clone());
             sync.set_app_handle(app.handle().clone());
             let _ = tauri::async_runtime::block_on(sync.recover_on_startup());
+            let connect = crate::connect::ConnectController::new(
+                app_data_dir.clone(),
+                db.clone(),
+                covers.clone(),
+                media_assets.clone(),
+                telemetry.clone(),
+                sync.clone(),
+            );
+            connect.set_app_handle(app.handle().clone());
+            let connect_boot = connect.clone();
+            tauri::async_runtime::spawn(async move {
+                connect_boot.start_on_boot().await;
+            });
             let http_server = HttpServerController::new(
                 db.clone(),
                 covers.clone(),
                 media_assets.clone(),
                 telemetry.clone(),
                 sync.clone(),
+                connect.clone(),
             );
 
             let app_handle = app.handle().clone();
@@ -755,7 +770,8 @@ pub fn run() {
                     media_assets.clone(),
                     torrents.clone(),
                     media_servers.clone(),
-                );
+                )
+                .with_connect(connect.clone());
             let webnovels = crate::webnovel::WebnovelController::new(
                 app_data_dir.clone(),
                 db.clone(),
@@ -783,6 +799,7 @@ pub fn run() {
             app.manage(covers);
             app.manage(media_assets);
             app.manage(media_servers);
+            app.manage(connect);
             app.manage(local_media_server);
             app.manage(epub_cache);
             app.manage(manga_cache);
@@ -1041,6 +1058,24 @@ pub fn run() {
             commands::uninstall_mpv_plugin_cmd,
             commands::get_mpv_script_opt_cmd,
             commands::save_mpv_script_opt_cmd,
+            commands::get_connect_status_cmd,
+            commands::update_connect_config_cmd,
+            commands::create_connect_pairing_ticket_cmd,
+            commands::respond_connect_pairing_request_cmd,
+            commands::revoke_connect_client_cmd,
+            commands::regenerate_connect_host_cert_cmd,
+            commands::discover_connect_lan_hosts_cmd,
+            commands::pair_connect_with_uri_cmd,
+            commands::request_connect_pairing_cmd,
+            commands::poll_connect_pairing_cmd,
+            commands::complete_connect_pin_pairing_cmd,
+            commands::switch_connect_host_cmd,
+            commands::remove_connect_host_cmd,
+            commands::run_connect_sync_now_cmd,
+            commands::refresh_connect_watch_shelf_cmd,
+            commands::download_connect_video_cmd,
+            commands::lookup_connect_host_dictionary_cmd,
+            commands::respond_connect_dictionary_lookup_cmd,
             commands::open_external_url,
         ])
         .build(tauri::generate_context!())
@@ -1050,6 +1085,10 @@ pub fn run() {
                 if let Some(nv) = app_handle.try_state::<crate::mpv::NativeVideoController>() {
                     let win = app_handle.get_webview_window("main");
                     nv.shutdown(win.as_ref());
+                }
+                if let Some(connect) = app_handle.try_state::<crate::connect::ConnectController>() {
+                    let c = connect.inner().clone();
+                    tauri::async_runtime::block_on(c.shutdown());
                 }
             }
         });

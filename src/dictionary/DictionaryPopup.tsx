@@ -132,48 +132,122 @@ export function DictionaryPopup({
       }
     };
 
-    if (useEmbedded) {
-      if (!embeddedInstalled || !embeddedLookupTerms) {
-        setError(
-          "Embedded Hachidori is not installed yet. Open Settings → Hachidori to install it (or switch to External Relay).",
-        );
-        setLoading(false);
-        return cleanupTelemetry;
+    const runLookup = async (): Promise<DictionaryLookupResponse> => {
+      const connectStatus =
+        typeof services.getConnectStatus === "function"
+          ? await services.getConnectStatus().catch(() => null)
+          : null;
+      const connectClientActive = Boolean(
+        connectStatus &&
+          connectStatus.config.role === "client" &&
+          connectStatus.activeHost &&
+          connectStatus.config.dictionaryMode !== "off",
+      );
+      const dictMode = connectClientActive
+        ? connectStatus!.config.dictionaryMode
+        : "off";
+
+      const tryHost = async (): Promise<DictionaryLookupResponse | null> => {
+        if (
+          !connectClientActive ||
+          typeof services.lookupConnectHostDictionary !== "function"
+        ) {
+          return null;
+        }
+        try {
+          return await services.lookupConnectHostDictionary(
+            context.query,
+            embeddedScanLength,
+          );
+        } catch {
+          return null;
+        }
+      };
+
+      const tryLocal = async (): Promise<{
+        res: DictionaryLookupResponse | null;
+        err: Error | null;
+      }> => {
+        if (useEmbedded) {
+          if (!embeddedInstalled || !embeddedLookupTerms) {
+            return {
+              res: null,
+              err: new Error(
+                "Embedded Hachidori is not installed yet. Open Settings → Hachidori to install it (or switch to External Relay).",
+              ),
+            };
+          }
+          try {
+            const res = await embeddedLookupTerms(
+              context.query,
+              embeddedScanLength,
+            );
+            return { res, err: null };
+          } catch (err) {
+            return {
+              res: null,
+              err: err instanceof Error ? err : new Error(String(err)),
+            };
+          }
+        }
+        try {
+          const res = await services.lookupDictionaryTerms({
+            text: context.query,
+          });
+          return { res, err: null };
+        } catch (err) {
+          return {
+            res: null,
+            err: err instanceof Error ? err : new Error(String(err)),
+          };
+        }
+      };
+
+      if (dictMode === "prefer_host") {
+        const hostRes = await tryHost();
+        if (hostRes && hostRes.entries.length > 0) {
+          return hostRes;
+        }
+        const local = await tryLocal();
+        if (local.res && local.res.entries.length > 0) {
+          return local.res;
+        }
+        if (hostRes) return hostRes;
+        if (local.res) return local.res;
+        if (local.err) throw local.err;
+        return { query: context.query, matchedLength: 0, entries: [] };
       }
 
-      void embeddedLookupTerms(context.query, embeddedScanLength)
-        .then((res) => {
-          if (!cancelled) {
-            setResult(res);
-            topEntryRef.current = res.entries[0] ?? null;
-          }
-        })
-        .catch((err) => {
-          if (!cancelled) {
-            setError(err instanceof Error ? err.message : String(err));
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
-    } else {
-      void services
-        .lookupDictionaryTerms({ text: context.query })
-        .then((res) => {
-          if (!cancelled) {
-            setResult(res);
-            topEntryRef.current = res.entries[0] ?? null;
-          }
-        })
-        .catch((err) => {
-          if (!cancelled) {
-            setError(err instanceof Error ? err.message : String(err));
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
-    }
+      const local = await tryLocal();
+      if (local.res && local.res.entries.length > 0) {
+        return local.res;
+      }
+      if (dictMode === "auto_fallback") {
+        const hostRes = await tryHost();
+        if (hostRes && hostRes.entries.length > 0) {
+          return hostRes;
+        }
+      }
+      if (local.res) return local.res;
+      if (local.err) throw local.err;
+      return { query: context.query, matchedLength: 0, entries: [] };
+    };
+
+    void runLookup()
+      .then((res) => {
+        if (!cancelled) {
+          setResult(res);
+          topEntryRef.current = res.entries[0] ?? null;
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
 
     return cleanupTelemetry;
   }, [

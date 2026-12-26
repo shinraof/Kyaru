@@ -2700,6 +2700,772 @@ impl SyncController {
             }
         });
     }
+
+    pub async fn lock_sync_run(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.coord.lock.lock().await
+    }
+
+    pub(crate) fn emit_sync_completed_public(&self) {
+        self.emit_sync_completed();
+    }
+
+    pub(crate) async fn enrich_snapshot_with_local_media_public(
+        &self,
+        snapshot: &mut AggregateSnapshot,
+        policy: SyncMediaPolicy,
+    ) -> Result<HashMap<String, (PathBuf, MediaBlobMeta)>, SyncError> {
+        self.enrich_snapshot_with_local_media(snapshot, policy).await
+    }
+
+    /// Binds already-present managed media blobs in `MediaAssetStore` onto Host units
+    /// after a Client pushes new synced EPUB/Manga/Mokuro files to the Host.
+    pub(crate) async fn bind_already_present_managed_media(
+        &self,
+        snapshot: &AggregateSnapshot,
+    ) -> Result<usize, SyncError> {
+        let catalog = build_synced_media_catalog(snapshot);
+        if catalog.by_unit_uid.is_empty() {
+            return Ok(0);
+        }
+        let local_units: HashMap<String, (Option<String>, String)> = self
+            .db
+            .read(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT uid, media_asset_uri, reader_progress_json FROM units")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                let mut map = HashMap::new();
+                for r in rows {
+                    let (uid, uri, prog) = r?;
+                    map.insert(uid, (uri, prog));
+                }
+                Ok(map)
+            })
+            .await?;
+
+        struct HostMediaBinding {
+            unit_uid: String,
+            primary: Option<(String, String)>,
+            mokuro: Option<String>,
+        }
+        let mut bindings: Vec<HostMediaBinding> = Vec::new();
+        for (unit_uid, entry) in &catalog.by_unit_uid {
+            let Some((existing_uri, existing_prog_json)) = local_units.get(unit_uid) else {
+                continue;
+            };
+            let has_local = existing_uri.as_deref().is_some_and(|u| {
+                let t = u.trim();
+                !t.is_empty()
+                    && !t.starts_with("local:///")
+                    && (is_remote_stream_uri(t)
+                        || resolve_local_uri_path(t, &self.media_assets)
+                            .is_some_and(|p| p.is_file()))
+            });
+            let mut primary = None;
+            if !has_local {
+                let key = media_blob_key(&entry.media_asset_sha256, &entry.media_asset_ext);
+                let managed_uri = format!("{MANAGED_URI_PREFIX}{key}");
+                if self
+                    .media_assets
+                    .resolve_managed_path(&managed_uri)
+                    .is_ok_and(|p| p.is_file())
+                {
+                    primary = Some((managed_uri, entry.media_asset_sha256.clone()));
+                }
+            }
+            let existing_prog = parse_unit_progress(existing_prog_json);
+            let has_mokuro = existing_prog
+                .manga
+                .as_ref()
+                .and_then(|m| m.mokuro_asset_uri.as_deref())
+                .is_some_and(|u| {
+                    resolve_local_uri_path(u.trim(), &self.media_assets)
+                        .is_some_and(|p| p.is_file())
+                });
+            let mut mokuro = None;
+            if !has_mokuro {
+                if let Some(ref msha) = entry.mokuro_asset_sha256 {
+                    let m_uri = format!("{MANAGED_URI_PREFIX}{}", media_blob_key(msha, "mokuro"));
+                    if self
+                        .media_assets
+                        .resolve_managed_path(&m_uri)
+                        .is_ok_and(|p| p.is_file())
+                    {
+                        mokuro = Some(m_uri);
+                    }
+                }
+            }
+            if primary.is_some() || mokuro.is_some() {
+                bindings.push(HostMediaBinding {
+                    unit_uid: unit_uid.clone(),
+                    primary,
+                    mokuro,
+                });
+            }
+        }
+        let count = bindings.len();
+        if !bindings.is_empty() {
+            self.db
+                .write_internal(DbPriority::High, move |conn| {
+                    let tx = conn.transaction()?;
+                    for HostMediaBinding {
+                        unit_uid: uid,
+                        primary,
+                        mokuro,
+                    } in bindings
+                    {
+                        if let Some((uri, sha)) = primary {
+                            tx.execute(
+                                "UPDATE units SET media_asset_uri = ?1, media_asset_sha256 = ?2 WHERE uid = ?3",
+                                params![uri, sha, uid],
+                            )?;
+                        }
+                        if let Some(m_uri) = mokuro {
+                            let existing_raw: String = tx
+                                .query_row(
+                                    "SELECT reader_progress_json FROM units WHERE uid = ?1",
+                                    params![uid],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or_else(|_| "{}".to_string());
+                            let mut prog = parse_unit_progress(&existing_raw);
+                            if let Some(ref mut manga) = prog.manga {
+                                manga.mokuro_asset_uri = Some(m_uri);
+                            } else {
+                                prog.manga = Some(MangaReaderProgress {
+                                    current_page: 0,
+                                    total_pages: 0,
+                                    page_mode: None,
+                                    reading_direction: None,
+                                    zoom_mode: None,
+                                    first_page_single: None,
+                                    mokuro_visible: None,
+                                    mokuro_display_mode: None,
+                                    mokuro_font_scale: None,
+                                    reader_theme: None,
+                                    mokuro_asset_uri: Some(m_uri),
+                                });
+                            }
+                            let updated = serde_json::to_string(&prog).unwrap_or(existing_raw);
+                            tx.execute(
+                                "UPDATE units SET reader_progress_json = ?1 WHERE uid = ?2",
+                                params![updated, uid],
+                            )?;
+                        }
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(count)
+    }
+
+    pub async fn download_synced_unit_media_with_transport(
+        &self,
+        unit_uid: &str,
+        transport: &dyn SyncTransport,
+    ) -> Result<DownloadSyncedMediaResult, SyncError> {
+        let uid = unit_uid.trim();
+        if uid.is_empty() {
+            return Err(SyncError::Validation("Unit UID cannot be empty".into()));
+        }
+
+        let uid_owned = uid.to_string();
+        let entry_opt: Option<SyncedUnitMediaEntry> = self
+            .db
+            .read(move |conn| {
+                let unit_sha: Option<String> = conn
+                    .query_row(
+                        "SELECT media_asset_sha256 FROM units WHERE uid = ?1",
+                        params![uid_owned],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| match e {
+                        rusqlite::Error::QueryReturnedNoRows => {
+                            DbError::NotFound(format!("Unit '{uid_owned}' not found"))
+                        }
+                        other => DbError::Sqlite(other),
+                    })?;
+                let catalog = load_synced_media_catalog_conn(conn);
+                if let Some(entry) = catalog.by_unit_uid.get(&uid_owned) {
+                    return Ok(Some(entry.clone()));
+                }
+                if let Some(sha) = unit_sha {
+                    if let Some(blob) = catalog.blobs.get(&sha) {
+                        return Ok(Some(SyncedUnitMediaEntry {
+                            media_asset_sha256: blob.sha256.clone(),
+                            media_asset_ext: blob.ext.clone(),
+                            media_asset_size_bytes: blob.size_bytes,
+                            kind: blob.kind,
+                            mokuro_asset_sha256: None,
+                            mokuro_asset_size_bytes: None,
+                        }));
+                    }
+                }
+                Ok(None)
+            })
+            .await?;
+
+        let entry = entry_opt.ok_or_else(|| {
+            SyncError::Validation(format!(
+                "No synced media file is available for unit '{uid}'"
+            ))
+        })?;
+
+        let mut total_downloaded = 0u64;
+        let primary_key = media_blob_key(&entry.media_asset_sha256, &entry.media_asset_ext);
+        let primary_uri = format!("{MANAGED_URI_PREFIX}{primary_key}");
+        let primary_path = self.media_assets.resolve_managed_path(&primary_uri)?;
+        let (bound_primary_uri, bound_primary_sha) = if primary_path.is_file() {
+            (primary_uri, entry.media_asset_sha256.clone())
+        } else {
+            let tmp = self.media_assets.temp_staging_path(&entry.media_asset_ext);
+            let ctrl_cb = self.clone();
+            let unit_uid_cb = uid.to_string();
+            let sha_cb = entry.media_asset_sha256.clone();
+            let progress_cb: ProgressCallback = Arc::new(move |transferred, total| {
+                ctrl_cb.emit_media_download_progress(&SyncTransferProgress {
+                    unit_uid: Some(unit_uid_cb.clone()),
+                    sha256: sha_cb.clone(),
+                    bytes_transferred: transferred,
+                    total_bytes: total,
+                });
+            });
+            let bytes = transport
+                .download_file(
+                    SyncNamespace::Media,
+                    &primary_key,
+                    &tmp,
+                    Some(&entry.media_asset_sha256),
+                    Some(progress_cb),
+                )
+                .await?;
+            total_downloaded += bytes;
+            let (uri, sha, _, _) = self.media_assets.commit_staged_file(
+                &primary_key,
+                &tmp,
+                &entry.media_asset_sha256,
+                bytes,
+            )?;
+            (uri, sha)
+        };
+
+        let mut bound_mokuro_uri: Option<String> = None;
+        if let Some(ref msha) = entry.mokuro_asset_sha256 {
+            let m_key = media_blob_key(msha, "mokuro");
+            let m_uri = format!("{MANAGED_URI_PREFIX}{m_key}");
+            let m_path = self.media_assets.resolve_managed_path(&m_uri)?;
+            if m_path.is_file() {
+                bound_mokuro_uri = Some(m_uri);
+            } else {
+                let tmp_m = self.media_assets.temp_staging_path("mokuro");
+                let ctrl_cb = self.clone();
+                let unit_uid_cb = uid.to_string();
+                let sha_cb = msha.clone();
+                let progress_cb: ProgressCallback = Arc::new(move |transferred, total| {
+                    ctrl_cb.emit_media_download_progress(&SyncTransferProgress {
+                        unit_uid: Some(unit_uid_cb.clone()),
+                        sha256: sha_cb.clone(),
+                        bytes_transferred: transferred,
+                        total_bytes: total,
+                    });
+                });
+                let bytes = transport
+                    .download_file(
+                        SyncNamespace::Media,
+                        &m_key,
+                        &tmp_m,
+                        Some(msha),
+                        Some(progress_cb),
+                    )
+                    .await?;
+                total_downloaded += bytes;
+                let (committed_m_uri, _, _, _) = self
+                    .media_assets
+                    .commit_staged_file(&m_key, &tmp_m, msha, bytes)?;
+                bound_mokuro_uri = Some(committed_m_uri);
+            }
+        }
+
+        let uid_db = uid.to_string();
+        let primary_uri_db = bound_primary_uri.clone();
+        let primary_sha_db = bound_primary_sha.clone();
+        let mokuro_uri_db = bound_mokuro_uri.clone();
+        self.db
+            .write_internal(DbPriority::High, move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "UPDATE units
+                     SET media_asset_uri = ?1, media_asset_sha256 = ?2
+                     WHERE uid = ?3",
+                    params![primary_uri_db, primary_sha_db, uid_db],
+                )?;
+                if let Some(m_uri) = mokuro_uri_db {
+                    let existing_raw: String = tx
+                        .query_row(
+                            "SELECT reader_progress_json FROM units WHERE uid = ?1",
+                            params![uid_db],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let mut prog = parse_unit_progress(&existing_raw);
+                    if let Some(ref mut manga) = prog.manga {
+                        manga.mokuro_asset_uri = Some(m_uri);
+                    } else {
+                        prog.manga = Some(MangaReaderProgress {
+                            current_page: 0,
+                            total_pages: 0,
+                            page_mode: None,
+                            reading_direction: None,
+                            zoom_mode: None,
+                            first_page_single: None,
+                            mokuro_visible: None,
+                            mokuro_display_mode: None,
+                            mokuro_font_scale: None,
+                            reader_theme: None,
+                            mokuro_asset_uri: Some(m_uri),
+                        });
+                    }
+                    let updated_json = serde_json::to_string(&prog).unwrap_or(existing_raw);
+                    tx.execute(
+                        "UPDATE units SET reader_progress_json = ?1 WHERE uid = ?2",
+                        params![updated_json, uid_db],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+
+        Ok(DownloadSyncedMediaResult {
+            unit_uid: uid.to_string(),
+            media_asset_uri: bound_primary_uri,
+            media_asset_sha256: bound_primary_sha,
+            mokuro_asset_uri: bound_mokuro_uri,
+            bytes_downloaded: total_downloaded,
+        })
+    }
+
+    /// Runs a full 3-way peer sync over a Kyaru Connect `SyncTransport` using an isolated
+    /// per-host baseline (`connect/sync_state_<peerId>.json` & `connect/base_snapshot_<peerId>.json.gz`)
+    /// serialized behind `SyncController`'s single `run_lock` so Cloud Sync and Connect coexist safely.
+    pub async fn run_peer_sync(
+        &self,
+        transport: &dyn SyncTransport,
+        opts: PeerSyncOptions,
+    ) -> Result<SyncRunResult, SyncError> {
+        let _guard = self.coord.lock.lock().await;
+        let (cloud_cfg, device_id) = self.load_config().await?;
+        let cloud_enabled =
+            cloud_cfg.enabled && cloud_cfg.transport_kind != SyncProviderKind::Disabled;
+        let settings_opts = SyncSettingsOptions {
+            sync_preferences: opts.sync_preferences,
+            sync_media_servers: opts.sync_media_servers,
+            sync_jimaku: opts.sync_jimaku,
+        };
+
+        let meta_path = crate::connect::config::peer_sync_state_path(&self.app_data_dir, &opts.peer_id);
+        let base_path = crate::connect::config::peer_base_snapshot_path(&self.app_data_dir, &opts.peer_id);
+
+        let read_peer_meta = || -> PeerSyncRuntimeMeta {
+            std::fs::read(&meta_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default()
+        };
+        let write_peer_meta = |meta: &PeerSyncRuntimeMeta| -> Result<(), SyncError> {
+            let json = serde_json::to_vec_pretty(meta)
+                .map_err(|e| SyncError::Transport(format!("Serialize peer sync meta: {e}")))?;
+            atomic_write_file(&meta_path, &json)
+        };
+        let load_peer_base = || -> Option<StoredBaseSnapshot> {
+            let gz = std::fs::read(&base_path).ok()?;
+            decompress_json_gzip(&gz, None).ok()
+        };
+        let save_peer_base = |stored: &StoredBaseSnapshot| -> Result<(), SyncError> {
+            let (gz, _) = compress_json_gzip(stored)?;
+            atomic_write_file(&base_path, &gz)
+        };
+
+        for attempt in 0..MAX_CAS_RETRIES {
+            let meta = read_peer_meta();
+            let cur_write_gen = self.db.write_generation();
+            let cur_epoch = self.db.analytics_epoch();
+            let peer_dirty = meta.last_synced_db_write_gen != Some(cur_write_gen)
+                || meta.last_synced_analytics_epoch != Some(cur_epoch)
+                || meta.last_snapshot_sha256.is_none();
+
+            let (remote_manifest, remote_etag, remote_snapshot) =
+                self.fetch_remote_state(transport).await?;
+
+            if !peer_dirty {
+                if let (Some(rem_m), Some(last_sha)) =
+                    (&remote_manifest, &meta.last_snapshot_sha256)
+                {
+                    if rem_m.snapshot_sha256 == *last_sha {
+                        let status = self.compute_status().await?;
+                        return Ok(SyncRunResult {
+                            status,
+                            pushed_generation: None,
+                            pulled_chunks: 0,
+                            pushed_chunks: 0,
+                            invalidated_dates: Vec::new(),
+                            local_changed: false,
+                            pulled_works: 0,
+                            pulled_sessions: 0,
+                            auto_merged_duplicates: 0,
+                            uploaded_media_blobs: 0,
+                            downloaded_media_blobs: 0,
+                        });
+                    }
+                }
+            }
+
+            let base_opt = load_peer_base();
+            let existing_chunk_index = base_opt
+                .as_ref()
+                .map(|b| b.snapshot.event_chunk_index.clone())
+                .unwrap_or_default();
+
+            let captured_gen = self.db.write_generation();
+            let (mut local_snapshot, local_events) = self
+                .db
+                .read(move |conn| {
+                    let snap = capture_aggregate_snapshot_conn_with_options(
+                        conn,
+                        existing_chunk_index,
+                        settings_opts,
+                    )
+                    .map_err(|e| DbError::Validation(e.to_string()))?;
+                    let evs = load_local_events_conn(conn)
+                        .map_err(|e| DbError::Validation(e.to_string()))?;
+                    Ok((snap, evs))
+                })
+                .await?;
+
+            let upload_sources = self
+                .enrich_snapshot_with_local_media(&mut local_snapshot, opts.sync_media_policy)
+                .await?;
+
+            let outcome = if let Some(ref rem_snap) = remote_snapshot {
+                three_way_merge_with_options(
+                    base_opt.as_ref().map(|b| &b.snapshot),
+                    &local_snapshot,
+                    rem_snap,
+                    settings_opts,
+                )
+            } else {
+                MergeOutcome {
+                    merged: local_snapshot.clone(),
+                    uid_remap: EntityUidRemap::default(),
+                    auto_merged_duplicates: 0,
+                }
+            };
+
+            let mut merged_snapshot = outcome.merged;
+            let uid_remap = outcome.uid_remap;
+            let auto_merged_duplicates = outcome.auto_merged_duplicates;
+            let empty_covers = BTreeSet::new();
+            let cover_set = if opts.sync_covers {
+                &merged_snapshot.cover_blobs
+            } else {
+                &empty_covers
+            };
+
+            self.stage_missing_covers(transport, cover_set).await?;
+            let (pulled_chunks, remote_chunk_events) = self
+                .stage_and_load_remote_chunks(transport, &merged_snapshot.event_chunk_index)
+                .await?;
+
+            let mut combined_events =
+                merge_event_payloads(&local_events, &remote_chunk_events, &merged_snapshot.works);
+            let remapped = remap_event_payload(&mut combined_events, &uid_remap);
+
+            let (next_chunk_index, chunks_to_upload) = build_incremental_event_chunks(
+                &combined_events,
+                &self.chunks_dir(),
+                &merged_snapshot.event_chunk_index,
+            )?;
+            merged_snapshot.event_chunk_index = next_chunk_index;
+
+            let allowed_keys = allowed_sync_setting_keys(settings_opts);
+            let settings_changed = allowed_keys
+                .iter()
+                .any(|k| local_snapshot.settings.get(*k) != merged_snapshot.settings.get(*k));
+            let snapshot_data_changed = local_snapshot.works != merged_snapshot.works
+                || local_snapshot.tags != merged_snapshot.tags
+                || local_snapshot.goals != merged_snapshot.goals
+                || settings_changed
+                || local_snapshot.sync_tombstones != merged_snapshot.sync_tombstones
+                || local_snapshot.cover_blobs != merged_snapshot.cover_blobs
+                || local_snapshot.media_blobs != merged_snapshot.media_blobs;
+            let local_changed = remote_snapshot.is_some()
+                && (snapshot_data_changed
+                    || pulled_chunks > 0
+                    || combined_events != local_events
+                    || remapped
+                    || !uid_remap.is_empty());
+
+            let (pulled_works, pulled_sessions) = if local_changed {
+                count_pulled_works_and_sessions(&local_snapshot, &merged_snapshot)
+            } else {
+                (0, 0)
+            };
+
+            let mut invalidated_dates = Vec::new();
+            if local_changed {
+                let op_id = Uuid::new_v4().to_string();
+                let marker_covers: Vec<String> = if opts.sync_covers {
+                    merged_snapshot.cover_blobs.iter().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                let marker_json = serde_json::to_string(&SyncApplyCommitMarker {
+                    operation_id: op_id,
+                    cover_hashes: marker_covers.clone(),
+                })
+                .map_err(|e| SyncError::Transport(format!("Commit marker serialize: {e}")))?;
+
+                let snap_for_db = merged_snapshot.clone();
+                let events_for_db = combined_events.clone();
+                let db_for_gen = self.db.clone();
+                let write_res = self
+                    .db
+                    .write_internal(DbPriority::High, move |conn| {
+                        if db_for_gen.write_generation() != captured_gen {
+                            return Err(DbError::Conflict(
+                                "Local database changed during peer sync; retrying".into(),
+                            ));
+                        }
+                        materialize_snapshot_to_db_conn_with_options(
+                            conn,
+                            &snap_for_db,
+                            &events_for_db,
+                            Some(&marker_json),
+                            false,
+                            settings_opts,
+                        )
+                        .map_err(|e| DbError::Validation(e.to_string()))
+                    })
+                    .await;
+                invalidated_dates = match write_res {
+                    Ok(dates) => dates,
+                    Err(DbError::Conflict(_)) if attempt + 1 < MAX_CAS_RETRIES => continue,
+                    Err(DbError::Conflict(_)) => return Err(SyncError::LostRace),
+                    Err(e) => return Err(SyncError::from(e)),
+                };
+
+                if !marker_covers.is_empty() {
+                    self.materialize_staged_covers(&marker_covers).await?;
+                }
+                self.db
+                    .write_internal(DbPriority::High, |conn| {
+                        conn.execute(
+                            "DELETE FROM settings WHERE key = ?1",
+                            params![SETTINGS_SYNC_COMMIT_MARKER],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+
+                // If Cloud Sync is enabled on this Client, mark Cloud dirty so peer changes propagate to Cloud too.
+                if cloud_enabled {
+                    let _ = self.db.set_sync_dirty_persisted().await;
+                }
+
+                self.prune_unreferenced_covers().await;
+                self.telemetry.reset_cache();
+                let _ = rebuild_stale_rollups(&self.db).await;
+                if let Some(worker) = self.telemetry.nlp_worker() {
+                    worker.spawn_drain_untokenized();
+                }
+            }
+
+            let downloaded_media_blobs = self
+                .reconcile_synced_media_after_apply(
+                    transport,
+                    opts.sync_media_policy,
+                    &merged_snapshot,
+                )
+                .await?;
+
+            let clean_pull = remote_snapshot.is_some_and(|rem| rem == merged_snapshot)
+                && chunks_to_upload.is_empty()
+                && !remapped;
+
+            let now = Utc::now().timestamp_millis();
+            type PeerPublishOutcome = (Option<u64>, usize, usize, Option<String>, u64);
+            let publish_res: Result<PeerPublishOutcome, SyncError> =
+                if clean_pull {
+                    let rm = remote_manifest.expect("remote_manifest present on clean pull");
+                    Ok((
+                        None,
+                        0usize,
+                        0usize,
+                        Some(rm.snapshot_sha256.clone()),
+                        rm.remote_generation,
+                    ))
+                } else {
+                    let upload_covers = if opts.sync_covers {
+                        &merged_snapshot.cover_blobs
+                    } else {
+                        &empty_covers
+                    };
+                    let pushed_chunks = self
+                        .upload_missing_blobs_and_chunks(transport, upload_covers, &chunks_to_upload)
+                        .await?;
+                    let uploaded_media_blobs = self
+                        .upload_missing_media_blobs(
+                            transport,
+                            opts.sync_media_policy,
+                            &merged_snapshot,
+                            &upload_sources,
+                        )
+                        .await?;
+
+                    let (snap_gz, snap_sha256) = compress_json_gzip(&merged_snapshot)?;
+                    let snapshot_id = Uuid::new_v4().simple().to_string();
+                    transport
+                        .put_bytes_cas(
+                            SyncNamespace::State,
+                            &snapshot_key(&snapshot_id),
+                            &snap_gz,
+                            None,
+                        )
+                        .await?;
+
+                    let prev_gen = remote_manifest.as_ref().map(|m| m.remote_generation).unwrap_or(0);
+                    let next_gen = prev_gen.saturating_add(1);
+                    let manifest = SyncManifest {
+                        sync_protocol_version: SYNC_PROTOCOL_VERSION,
+                        profile_id: format!("peer-{}", opts.peer_id),
+                        db_schema_version: CURRENT_SCHEMA_VERSION,
+                        snapshot_id,
+                        snapshot_sha256: snap_sha256.clone(),
+                        remote_generation: next_gen,
+                        last_writer_device_id: device_id.clone(),
+                        updated_at_ms: now,
+                    };
+                    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+                        .map_err(|e| SyncError::Transport(format!("Serialize manifest: {e}")))?;
+                    let put_res = transport
+                        .put_bytes_cas(
+                            SyncNamespace::State,
+                            MANIFEST_KEY,
+                            &manifest_bytes,
+                            remote_etag.as_deref(),
+                        )
+                        .await;
+                    match put_res {
+                        Ok(returned_etag) => {
+                            let effective_sha = if is_valid_sha256_hex(&returned_etag) {
+                                returned_etag
+                            } else {
+                                snap_sha256
+                            };
+                            Ok((
+                                Some(next_gen),
+                                pushed_chunks,
+                                uploaded_media_blobs,
+                                Some(effective_sha),
+                                next_gen,
+                            ))
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+
+            let (pushed_generation, pushed_chunks, uploaded_media_blobs, final_sha, final_gen) =
+                match publish_res {
+                    Ok(v) => v,
+                    Err(SyncError::LostRace) if attempt + 1 < MAX_CAS_RETRIES => continue,
+                    Err(e) => return Err(e),
+                };
+
+            save_peer_base(&StoredBaseSnapshot {
+                profile_id: format!("peer-{}", opts.peer_id),
+                remote_generation: final_gen,
+                snapshot_sha256: final_sha.clone(),
+                snapshot: merged_snapshot,
+            })?;
+
+            // Only clear global db.sync_dirty if Cloud Sync is disabled; otherwise Cloud Sync keeps tracking its own dirty state.
+            if !cloud_enabled {
+                let _ = self.db.clear_sync_dirty_if_generation(captured_gen).await;
+            }
+
+            let post_write_gen = self.db.write_generation();
+            let post_epoch = self.db.analytics_epoch();
+            write_peer_meta(&PeerSyncRuntimeMeta {
+                host_id: opts.peer_id.clone(),
+                last_sync_at_ms: Some(now),
+                last_sync_device_id: Some(device_id),
+                remote_generation: Some(final_gen),
+                last_snapshot_sha256: final_sha,
+                last_synced_db_write_gen: Some(post_write_gen),
+                last_synced_analytics_epoch: Some(post_epoch),
+                last_error: None,
+            })?;
+
+            if local_changed || downloaded_media_blobs > 0 {
+                self.emit_sync_completed();
+            }
+
+            let status = self.compute_status().await?;
+            return Ok(SyncRunResult {
+                status,
+                pushed_generation,
+                pulled_chunks,
+                pushed_chunks,
+                invalidated_dates,
+                local_changed: local_changed || downloaded_media_blobs > 0,
+                pulled_works,
+                pulled_sessions,
+                auto_merged_duplicates,
+                uploaded_media_blobs,
+                downloaded_media_blobs,
+            });
+        }
+
+        Err(SyncError::LostRace)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PeerSyncOptions {
+    pub peer_id: String,
+    pub sync_covers: bool,
+    pub sync_media_policy: SyncMediaPolicy,
+    pub sync_preferences: bool,
+    pub sync_media_servers: bool,
+    pub sync_jimaku: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerSyncRuntimeMeta {
+    host_id: String,
+    last_sync_at_ms: Option<i64>,
+    last_sync_device_id: Option<String>,
+    remote_generation: Option<u64>,
+    last_snapshot_sha256: Option<String>,
+    last_synced_db_write_gen: Option<u64>,
+    last_synced_analytics_epoch: Option<u64>,
+    last_error: Option<String>,
+}
+
+pub(crate) fn merge_event_payloads_public(
+    a: &EventChunkPayload,
+    b: &EventChunkPayload,
+    surviving_works: &BTreeMap<String, super::snapshot::WorkSnapshot>,
+) -> EventChunkPayload {
+    merge_event_payloads(a, b, surviving_works)
 }
 
 fn merge_event_payloads(

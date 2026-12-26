@@ -160,6 +160,25 @@ function formatCloudLabel(sizeBytes: number | null | undefined): string {
   return "Cloud";
 }
 
+function isUnitRemoteDownloadable(unit: BookshelfUnit): boolean {
+  return !unit.isBound && Boolean(unit.connectHostAvailable || unit.cloudAvailable);
+}
+
+function formatRemoteSourceLabel(unit: BookshelfUnit): string {
+  if (unit.connectHostAvailable) {
+    const hostName = unit.connectHostName?.trim() || "Host";
+    if (
+      typeof unit.cloudSizeBytes === "number" &&
+      Number.isFinite(unit.cloudSizeBytes) &&
+      unit.cloudSizeBytes > 0
+    ) {
+      return `Host · ${hostName} · ${formatBytes(unit.cloudSizeBytes)}`;
+    }
+    return `Host · ${hostName}`;
+  }
+  return formatCloudLabel(unit.cloudSizeBytes);
+}
+
 function formatDownloadProgress(progress: SyncTransferProgress): string {
   if (progress.totalBytes > 0 && progress.bytesTransferred > 0) {
     if (progress.totalBytes >= 1024 * 1024 && progress.bytesTransferred >= 1024 * 1024) {
@@ -175,7 +194,14 @@ function formatDownloadProgress(progress: SyncTransferProgress): string {
 function formatUnitProgressLabel(unit: BookshelfUnit): string {
   if (unit.isFinished) return "Finished";
   const pct = effectiveUnitPercent(unit);
-  if (!unit.isBound && !unit.cloudAvailable && pct <= 0) return "No file";
+  if (
+    !unit.isBound &&
+    !unit.cloudAvailable &&
+    !unit.connectHostAvailable &&
+    pct <= 0
+  ) {
+    return "No file";
+  }
   const rounded = Math.round(pct);
   if (rounded > 0) return `${rounded}%`;
   if (pct > 0) return "1%";
@@ -260,6 +286,7 @@ export function BookshelfView({
   const [error, setError] = useState<string | null>(null);
 
   const [prefs, setPrefs] = useState<BookshelfPrefs>(() => loadShelfPrefs());
+  const [storageFilter, setStorageFilter] = useState<"all" | "on_device">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSeriesUid, setSelectedSeriesUid] = useState<string | null>(null);
 
@@ -485,9 +512,20 @@ export function BookshelfView({
     }
   };
 
+  const hasRemoteBooks = useMemo(
+    () => books.some((b) => b.units.some((u) => isUnitRemoteDownloadable(u))),
+    [books],
+  );
+
   const filteredBooks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = books.filter((b) => {
+      if (
+        storageFilter === "on_device" &&
+        !b.units.some((u) => u.isBound)
+      ) {
+        return false;
+      }
       if (prefs.formatFilter === "manga" && !isMangaWork(b)) return false;
       if (prefs.formatFilter === "novel" && isMangaWork(b)) return false;
       if (
@@ -508,7 +546,14 @@ export function BookshelfView({
       }
       return b.lastReadAt - a.lastReadAt || b.updatedAt - a.updatedAt;
     });
-  }, [books, prefs.formatFilter, prefs.progressFilter, prefs.sortBy, searchQuery]);
+  }, [
+    books,
+    prefs.formatFilter,
+    prefs.progressFilter,
+    prefs.sortBy,
+    searchQuery,
+    storageFilter,
+  ]);
 
   const posterMinWidth = Math.round(182 * (prefs.gridZoom / 100));
 
@@ -627,7 +672,7 @@ export function BookshelfView({
                   null;
                 const heroBound = Boolean(heroUnit?.isBound);
                 const heroCloudAvailable = Boolean(
-                  heroUnit && !heroBound && heroUnit.cloudAvailable,
+                  heroUnit && isUnitRemoteDownloadable(heroUnit),
                 );
                 const heroDownload = heroUnit
                   ? downloadsByUnit[heroUnit.uid] ?? null
@@ -718,7 +763,7 @@ export function BookshelfView({
                 ? 100
                 : Math.max(0, Math.min(100, Math.round(effectiveUnitPercent(unit))));
               const progressText = formatUnitProgressLabel(unit);
-              const unitCloudAvailable = !unit.isBound && Boolean(unit.cloudAvailable);
+              const unitCloudAvailable = isUnitRemoteDownloadable(unit);
               const unitDownload = downloadsByUnit[unit.uid] ?? null;
               return (
                 <div
@@ -747,7 +792,7 @@ export function BookshelfView({
                           <span>
                             {unitDownload
                               ? formatDownloadProgress(unitDownload)
-                              : formatCloudLabel(unit.cloudSizeBytes)}
+                              : formatRemoteSourceLabel(unit)}
                           </span>
                         </span>
                       ) : (
@@ -1012,6 +1057,35 @@ export function BookshelfView({
             ))}
           </div>
 
+          {hasRemoteBooks && (
+            <div
+              className="flex flex-wrap items-center gap-1.5"
+              role="group"
+              aria-label="Bookshelf storage filter"
+            >
+              {(
+                [
+                  ["all", "All"],
+                  ["on_device", "On Device"],
+                ] as Array<["all" | "on_device", string]>
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={storageFilter === id}
+                  onClick={() => setStorageFilter(id)}
+                  className={`h-8 shrink-0 rounded-full px-3.5 font-medium transition cursor-pointer ${
+                    storageFilter === id
+                      ? "bg-[var(--m3-primary-container)] font-semibold text-[var(--m3-on-primary-container)]"
+                      : "border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
           <div
             className="flex flex-wrap items-center gap-1.5"
             role="group"
@@ -1097,7 +1171,7 @@ export function BookshelfView({
               const isSingle = book.units.length <= 1;
               const singleUnit = isSingle ? book.units[0] ?? null : null;
               const singleCloudAvailable = Boolean(
-                isSingle && singleUnit && !singleUnit.isBound && singleUnit.cloudAvailable,
+                isSingle && singleUnit && isUnitRemoteDownloadable(singleUnit),
               );
               const singleDownload = singleUnit
                 ? downloadsByUnit[singleUnit.uid] ?? null
@@ -1105,10 +1179,17 @@ export function BookshelfView({
               const isSyncedUnbound =
                 book.units.length > 0 &&
                 book.units.every(
-                  (u) => !u.isBound && !u.cloudAvailable && u.assetBadge === "Bind file",
+                  (u) =>
+                    !u.isBound &&
+                    !u.cloudAvailable &&
+                    !u.connectHostAvailable &&
+                    u.assetBadge === "Bind file",
                 );
               const singleNeedsBind = Boolean(
-                isSingle && singleUnit && !singleUnit.isBound && !singleUnit.cloudAvailable,
+                isSingle &&
+                  singleUnit &&
+                  !singleUnit.isBound &&
+                  !isUnitRemoteDownloadable(singleUnit),
               );
               const effectivePct =
                 isSingle && singleUnit
@@ -1160,7 +1241,7 @@ export function BookshelfView({
                 if (isSingle && singleUnit) {
                   if (singleUnit.isBound) {
                     onOpenReader(book.uid, singleUnit.uid);
-                  } else if (singleUnit.cloudAvailable) {
+                  } else if (isUnitRemoteDownloadable(singleUnit)) {
                     void handleDownloadAndRead(book.uid, singleUnit);
                   } else {
                     setBindTarget({
@@ -1282,10 +1363,10 @@ export function BookshelfView({
                           <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
                           <span>{formatDownloadProgress(singleDownload)}</span>
                         </span>
-                      ) : singleCloudAvailable ? (
+                      ) : singleCloudAvailable && singleUnit ? (
                         <span className="inline-flex items-center gap-1 font-medium tabular-nums text-[var(--m3-primary)]">
                           <CloudDownload className="h-3 w-3 shrink-0" />
-                          <span>{formatCloudLabel(singleUnit?.cloudSizeBytes)}</span>
+                          <span>{formatRemoteSourceLabel(singleUnit)}</span>
                         </span>
                       ) : (
                         <span className="m3-display-num text-[var(--m3-on-surface-variant)]">

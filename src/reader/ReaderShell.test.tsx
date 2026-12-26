@@ -234,4 +234,81 @@ describe("ReaderShell audio stream resolution", () => {
       consoleErrorSpy.mockRestore();
     }
   });
+
+  it("mounts VideoPlayer for a Connect Host video with null local mediaAssetUri, skips libmpv mount, and supports quality switching", async () => {
+    const base = createMockServices();
+    const detail = await base.getWorkDetail("work-frieren");
+    const unboundUnits = detail.units.map((u) =>
+      u.uid === "unit-fr-2" ? { ...u, mediaAssetUri: null } : u,
+    );
+    const nativeVideoMount = vi.fn();
+    const nativeVideoLoad = vi.fn();
+    const resolveUnitVideoStream = vi.fn(
+      async (unitUid: string, quality?: "original" | "720p" | "480p") => ({
+        unitUid,
+        streamUrl: `http://127.0.0.1:19641/stream/tok/connect-video/${unitUid}?quality=${quality ?? "original"}`,
+        isExternal: false,
+        isConnectHostStream: true,
+        connectVideoQuality: quality ?? ("original" as const),
+        supportsTranscode: true,
+      }),
+    );
+
+    const services: AppServices = {
+      ...base,
+      getWorkDetail: vi.fn().mockResolvedValue({ ...detail, units: unboundUnits }),
+      inspectUnitMediaAsset: vi.fn().mockResolvedValue({
+        unitUid: "unit-fr-2",
+        workUid: "work-frieren",
+        sourceKind: "remote_stream",
+        mediaAssetUri: "kyaru-connect://host-pc-1/unit/unit-fr-2",
+        mediaAssetSha256: null,
+        assetKind: "video",
+        mimeType: "video/mp4",
+        fileName: "frieren_02.mkv",
+        sizeBytes: 512 * 1024 * 1024,
+        exists: true,
+      }),
+      getVideoBackendCapabilities: vi.fn().mockResolvedValue({
+        activeBackend: "libmpv",
+        libmpvAvailable: true,
+        libmpvVersion: "2.3",
+        loadedPath: "/usr/lib/libmpv.so.2",
+        surfaceBackend: "gtk-glarea",
+        fallbackReason: null,
+      }),
+      nativeVideoMount,
+      nativeVideoLoad,
+      resolveUnitVideoStream,
+    };
+
+    render(
+      <ReaderShell
+        services={services}
+        workUid="work-frieren"
+        unitUid="unit-fr-2"
+        onClose={vi.fn()}
+        onSelectUnit={vi.fn()}
+      />,
+    );
+
+    const qualitySelect = (await screen.findByLabelText(
+      "Stream quality",
+    )) as HTMLSelectElement;
+    expect(qualitySelect.value).toBe("original");
+    expect(nativeVideoMount).not.toHaveBeenCalled();
+    expect(nativeVideoLoad).not.toHaveBeenCalled();
+    expect(resolveUnitVideoStream).toHaveBeenCalledTimes(1);
+
+    // Switch stream quality to 720p
+    const { fireEvent } = await import("@testing-library/react");
+    fireEvent.change(qualitySelect, { target: { value: "720p" } });
+    await waitFor(() => {
+      expect(resolveUnitVideoStream).toHaveBeenLastCalledWith(
+        "unit-fr-2",
+        "720p",
+        615,
+      );
+    });
+  });
 });

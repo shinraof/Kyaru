@@ -158,4 +158,115 @@ describe("WatchView (Watch tab & YouTube yt-dlp import)", () => {
       expect(screen.getByText(/3\/4 subtitles paired/i)).toBeTruthy();
     });
   });
+
+  it("filters Host-streamed episodes via All / On Device chip, renders Host · Name label, and downloads episode to device", async () => {
+    const services = createMockServices();
+    vi.spyOn(services, "listWatchShelf").mockResolvedValue([
+      {
+        uid: "work-local",
+        title: "Local Anime",
+        variant: "",
+        subcategory: "Anime",
+        description: "",
+        coverBlobSha256: null,
+        updatedAt: Date.now(),
+        episodeCount: 1,
+        subtitledCount: 1,
+        resumeUnitUid: "unit-local-1",
+        units: [
+          {
+            uid: "unit-local-1",
+            workUid: "work-local",
+            numberLabel: "Ep. 1",
+            title: "Local Episode 1",
+            sortIndex: 1,
+            durationSeconds: 1440,
+            positionSeconds: 0,
+            percentComplete: 0,
+            lastOpenedAt: null,
+            hasSubtitles: true,
+            subtitleFileName: "ep1.srt",
+            mediaAssetUri: "managed://local1.mkv",
+            sourceKind: "managed",
+            isYoutubeStream: false,
+            isConnectHostStream: false,
+          },
+        ],
+      },
+      {
+        uid: "work-host",
+        title: "Host Streamed Show",
+        variant: "",
+        subcategory: "Anime",
+        description: "",
+        coverBlobSha256: null,
+        updatedAt: Date.now(),
+        episodeCount: 1,
+        subtitledCount: 1,
+        resumeUnitUid: "unit-host-1",
+        connectHostId: "host-pc-1",
+        connectHostName: "Meiya PC",
+        units: [
+          {
+            uid: "unit-host-1",
+            workUid: "work-host",
+            numberLabel: "Ep. 1",
+            title: "Remote Episode 1",
+            sortIndex: 1,
+            durationSeconds: 1440,
+            positionSeconds: 0,
+            percentComplete: 0,
+            lastOpenedAt: null,
+            hasSubtitles: true,
+            subtitleFileName: "ep1.ja.ass",
+            mediaAssetUri: "kyaru-connect://host-pc-1/unit-host-1",
+            sourceKind: "remote_stream",
+            isYoutubeStream: false,
+            isConnectHostStream: true,
+            connectHostId: "host-pc-1",
+            connectHostName: "Meiya PC",
+            remoteFileSizeBytes: 512 * 1024 * 1024,
+          },
+        ],
+      },
+    ]);
+    const downloadSpy = vi.spyOn(services, "downloadConnectVideo");
+
+    render(<WatchView services={services} onOpenPlayer={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Local Anime")).toBeTruthy();
+      expect(screen.getByText("Host Streamed Show")).toBeTruthy();
+      expect(screen.getByText(/Host · Meiya PC/i)).toBeTruthy();
+    });
+
+    // All | On Device chip filters out remote-only shows
+    fireEvent.click(screen.getByRole("button", { name: "On Device" }));
+    await waitFor(() => {
+      expect(screen.getByText("Local Anime")).toBeTruthy();
+      expect(screen.queryByText("Host Streamed Show")).toBeNull();
+    });
+
+    // Switch back to All, open Host show, and trigger one-tap Download to Device
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    await waitFor(() => {
+      expect(screen.getByText("Host Streamed Show")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByText("Host Streamed Show"));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Host · Meiya PC · 512\.0 MB/i)).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: /Download to Device/i }),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Download to Device/i }));
+    await waitFor(() => {
+      expect(downloadSpy).toHaveBeenCalledWith("unit-host-1");
+      expect(
+        screen.getByText(/Downloaded "Remote Episode 1" to device/i),
+      ).toBeTruthy();
+    });
+  });
 });

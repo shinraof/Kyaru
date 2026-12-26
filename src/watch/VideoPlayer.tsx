@@ -41,6 +41,7 @@ import {
 import { formatTimestampSeconds } from "../reader/progress";
 import type {
   AppServices,
+  ConnectVideoQuality,
   DictionaryConfig,
   LiveStatsSnapshot,
   MediaCategory,
@@ -253,9 +254,14 @@ export function VideoPlayer({
     ],
   );
 
+  const isConnectUnit = Boolean(
+    unit.mediaAssetUri?.startsWith("kyaru-connect://"),
+  );
+
   const engine = useVideoEngine({
     services,
     unitUid: unit.uid,
+    isConnectUnit,
     initialPlayback,
     fallbackDurationSeconds: unit.durationSeconds || 0,
     stageRef,
@@ -271,6 +277,10 @@ export function VideoPlayer({
     error: streamError,
     streamUrl,
     isTorrentStream,
+    isConnectHostStream,
+    connectVideoQuality,
+    supportsTranscode,
+    changingQuality,
     isPlaying,
     currentTime,
     duration,
@@ -290,6 +300,7 @@ export function VideoPlayer({
     pause: enginePause,
     seekTo,
     setSpeed,
+    setConnectQuality,
     setAudioTrack,
     setNativeSubtitleTrack,
     sendKeypress,
@@ -2733,6 +2744,30 @@ export function VideoPlayer({
               </div>
 
               <div className="flex items-center gap-2">
+                {isConnectHostStream && (
+                  <label className="flex items-center gap-1.5 text-[var(--m3-on-surface-variant)]">
+                    <span>Quality</span>
+                    <select
+                      aria-label="Stream quality"
+                      disabled={changingQuality}
+                      value={connectVideoQuality}
+                      onChange={(e) => {
+                        const q = e.target.value as ConnectVideoQuality;
+                        void setConnectQuality(q);
+                      }}
+                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-2 py-1 text-xs text-[var(--m3-on-surface)] disabled:opacity-50"
+                    >
+                      <option value="original">Original / Auto Remux</option>
+                      <option value="720p" disabled={!supportsTranscode}>
+                        720p
+                      </option>
+                      <option value="480p" disabled={!supportsTranscode}>
+                        480p
+                      </option>
+                    </select>
+                  </label>
+                )}
+
                 <label className="flex items-center gap-1.5 text-[var(--m3-on-surface-variant)]">
                   <span>Speed</span>
                   <select

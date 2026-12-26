@@ -979,4 +979,74 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
     expect(detached.hasMokuro).toBe(false);
     expect(detached.mokuroSource).toBe("none");
   });
+
+  it("supports Kyaru Connect host ticket, URI/PIN pairing, LAN discovery, sync, host switching, video download, and remote dictionary lookup", async () => {
+    const services = createMockServices();
+
+    // Enable Host mode and mint a 5-min pairing ticket
+    const hostStatus = await services.updateConnectConfig({
+      role: "host",
+      deviceName: "Meiya PC",
+      hostPort: 19640,
+    });
+    expect(hostStatus.hostRunning).toBe(true);
+    expect(hostStatus.hostBindAddr).toBe("[::]:19640");
+
+    const ticket = await services.createConnectPairingTicket();
+    expect(ticket.pairingUri.startsWith("kyaru://pair?")).toBe(true);
+    expect(ticket.expiresAtMs).toBeGreaterThan(Date.now());
+
+    // Pair as Client using the minted URI
+    const paired = await services.pairConnectWithUri({
+      pairingUri: ticket.pairingUri,
+    });
+    expect(paired.deviceName).toBe("Meiya PC");
+
+    const clientStatus = await services.getConnectStatus();
+    expect(clientStatus.config.role).toBe("client");
+    expect(clientStatus.activeHost?.hostId).toBe(paired.hostId);
+    expect(clientStatus.hostReachable).toBe(true);
+
+    // Run sync & remote dictionary lookup
+    const syncRes = await services.runConnectSyncNow("resume");
+    expect(syncRes.pushedGeneration).toBeGreaterThanOrEqual(1);
+
+    const dictRes = await services.lookupConnectHostDictionary("勉強", 16);
+    expect(dictRes.entries.length).toBeGreaterThan(0);
+
+    // Discover LAN hosts & request PIN pairing for a remote URL
+    const discovered = await services.discoverConnectLanHosts();
+    expect(discovered.length).toBeGreaterThan(0);
+
+    const pinReq = await services.requestConnectPairing({
+      hostUrl: "https://100.64.0.99:19640",
+    });
+    expect(pinReq.requiresPin).toBe(true);
+
+    const secondHost = await services.completeConnectPinPairing({
+      hostUrl: "https://100.64.0.99:19640",
+      requestId: pinReq.requestId,
+      pin: "482910",
+    });
+    expect(secondHost.activeRouteTier).toBe("overlay");
+
+    // Switch back to first host and remove second host
+    const switched = await services.switchConnectHost(paired.hostId);
+    expect(switched.activeHost?.hostId).toBe(paired.hostId);
+
+    const afterRemove = await services.removeConnectHost(secondHost.hostId);
+    expect(
+      afterRemove.savedHosts.some((h) => h.hostId === secondHost.hostId),
+    ).toBe(false);
+
+    // Video download emits progress and returns managed URI
+    const progressEvents: number[] = [];
+    const unsub = await services.subscribeMediaDownloadProgress((p) => {
+      progressEvents.push(p.bytesTransferred);
+    });
+    const dl = await services.downloadConnectVideo("unit-connect-ep1");
+    unsub();
+    expect(dl.mediaAssetUri).toContain("managed://connect-unit-connect-ep1");
+    expect(progressEvents.length).toBeGreaterThanOrEqual(2);
+  });
 });

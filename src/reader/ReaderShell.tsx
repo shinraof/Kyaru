@@ -153,11 +153,14 @@ export function ReaderShell({
   const activeUnitUid = unit?.uid ?? null;
   const activeMediaAssetUri =
     assetInfo?.mediaAssetUri ?? unit?.mediaAssetUri ?? null;
+  const effectiveVideoMediaUri =
+    unit?.mediaAssetUri ||
+    (assetInfo?.exists && assetInfo.mediaAssetUri ? assetInfo.mediaAssetUri : null);
   const needsShellAvStream = Boolean(
     !loading &&
       activeUnitUid &&
       assetInfo?.exists &&
-      (surface === "audio" || (surface === "video" && !unit?.mediaAssetUri)),
+      (surface === "audio" || (surface === "video" && !effectiveVideoMediaUri)),
   );
 
   useEffect(() => {
@@ -766,7 +769,11 @@ export function ReaderShell({
     );
   }
 
-  if (!loading && detail && unit && surface === "video" && unit.mediaAssetUri) {
+  if (!loading && detail && unit && surface === "video" && effectiveVideoMediaUri) {
+    const effectiveUnit =
+      unit.mediaAssetUri === effectiveVideoMediaUri
+        ? unit
+        : { ...unit, mediaAssetUri: effectiveVideoMediaUri };
     return (
       <div
         data-native-video-cutout="true"
@@ -778,7 +785,7 @@ export function ReaderShell({
           workTitle={detail.work.title}
           workCategory={detail.work.category}
           workSubcategory={detail.work.subcategory}
-          unit={unit}
+          unit={effectiveUnit}
           initialPlayback={progress.playback}
           prevUnit={prevUnit}
           nextUnit={nextUnit}

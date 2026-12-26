@@ -16,10 +16,13 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-opener = "2"
 rusqlite = { version = "0.32", features = ["bundled", "functions", "backup"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal", "time", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal", "time", "fs", "io-util", "process"] }
 tokio-util = "0.7"
 axum = { version = "0.8", features = ["ws"] }
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
@@ -45,6 +48,15 @@ libloading = "0.9"
 matroska-demuxer = "0.8"
 unicode-normalization = "0.1"
 walkdir = "2"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = "1"
+rustls-pemfile = "2"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+network-interface = "2"
+socket2 = "0.6"
+mdns-sd = "0.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
@@ -57,7 +69,6 @@ libc = "0.2"
 rfd = { version = "0.15", default-features = false }
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 proptest = "1"
 
