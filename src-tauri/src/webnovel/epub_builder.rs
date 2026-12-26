@@ -467,7 +467,7 @@ mod tests {
         let mut archive = ZipArchive::new(Cursor::new(bytes)).expect("valid zip");
 
         let first = archive.by_index(0).expect("first entry");
-        assert_eq!(first.name(), "mimetype");
+        assert_eq!(first.name().expect("entry name").as_ref(), "mimetype");
         assert_eq!(first.compression(), CompressionMethod::Stored);
         drop(first);
 

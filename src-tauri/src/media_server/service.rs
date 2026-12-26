@@ -493,7 +493,7 @@ impl MediaServerController {
         self.db
             .read(move |conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT uid, extra_data_json FROM works WHERE category = ?1",
+                    "SELECT uid, extra_data FROM works WHERE category = ?1",
                 )?;
                 let mut out = HashMap::new();
                 let rows = stmt.query_map(params![MediaCategory::Watching.as_str()], |row| {
@@ -1412,3 +1412,86 @@ fn pick_best_japanese_downloadable_track(
             (ext_rank, codec_rank, t.stream_index)
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::list_watch_shelf;
+
+    #[tokio::test]
+    async fn imported_media_server_series_and_watch_shelf_read_work_extra_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbHandle::open(dir.path().join("media_server_test.db")).unwrap();
+        let covers = CoverStore::new(dir.path().join("covers")).unwrap();
+        let media_assets = MediaAssetStore::new(dir.path().join("media")).unwrap();
+        let controller = MediaServerController::new(db.clone(), covers, media_assets);
+        let dev_id = db.device_id().to_string();
+
+        let work_uid = db
+            .write(DbPriority::High, move |conn| {
+                let mut extra_data = BTreeMap::new();
+                extra_data.insert("media_server_uid".to_string(), "srv-1".to_string());
+                extra_data.insert("media_server_kind".to_string(), "jellyfin".to_string());
+                extra_data.insert("media_server_series_id".to_string(), "series-42".to_string());
+
+                let work = create_work(
+                    conn,
+                    &dev_id,
+                    CreateWorkInput {
+                        title: "ぼっち・ざ・ろっく！".to_string(),
+                        variant: String::new(),
+                        category: MediaCategory::Watching,
+                        subcategory: "Anime".to_string(),
+                        status: WorkStatus::Active,
+                        tracking_status: TrackingStatus::Ongoing,
+                        language: "Japanese".to_string(),
+                        description: String::new(),
+                        cover_blob_sha256: None,
+                        character_count_target: 0,
+                        unit_count_target: 0,
+                        extra_data,
+                        tag_uids: Vec::new(),
+                    },
+                )?;
+
+                let unit = upsert_unit(
+                    conn,
+                    &dev_id,
+                    UpsertUnitInput {
+                        uid: None,
+                        work_uid: work.work.uid.clone(),
+                        unit_kind: UnitKind::Episode,
+                        sort_index: 0,
+                        number_label: "Ep. 1".to_string(),
+                        title: "転がるぼっち".to_string(),
+                        character_count: 0,
+                        page_count: 0,
+                        duration_seconds: 1440,
+                        cover_blob_sha256: None,
+                        tracking_status: TrackingStatus::Ongoing,
+                    },
+                )?;
+
+                let now = Utc::now().timestamp_millis();
+                conn.execute(
+                    "UPDATE units SET media_asset_uri = ?1, updated_at = ?2, updated_by_device_id = ?3 WHERE uid = ?4",
+                    params![format_media_server_uri("srv-1", "ep-100"), now, dev_id, unit.uid],
+                )?;
+
+                Ok(work.work.uid)
+            })
+            .await
+            .unwrap();
+
+        let imported = controller.find_imported_series_map("srv-1").await.unwrap();
+        assert_eq!(imported.get("series-42"), Some(&work_uid));
+
+        let shelf = db.read(|conn| list_watch_shelf(conn, false)).await.unwrap();
+        assert_eq!(shelf.len(), 1);
+        assert_eq!(shelf[0].uid, work_uid);
+        assert_eq!(shelf[0].media_server_uid.as_deref(), Some("srv-1"));
+        assert_eq!(shelf[0].media_server_kind.as_deref(), Some("jellyfin"));
+        assert!(shelf[0].units[0].is_media_server_stream);
+    }
+}
+

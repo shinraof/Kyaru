@@ -569,7 +569,7 @@ pub fn list_watch_shelf(
             w.description AS description,
             w.cover_blob_sha256 AS work_cover_blob_sha256,
             w.updated_at AS work_updated_at,
-            w.extra_data_json AS work_extra_data_json,
+            w.extra_data AS work_extra_data_json,
             u.id, u.uid, u.work_id, u.work_uid, u.unit_kind, u.sort_index,
             u.number_label, u.title, u.character_count, u.page_count,
             u.duration_seconds, u.cover_blob_sha256, u.tracking_status,
