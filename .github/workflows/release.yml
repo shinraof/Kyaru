@@ -266,7 +266,7 @@ jobs:
             npm install --no-audit --no-fund
           fi
 
-      - name: Initialize Android project, app icons, and loopback network config
+      - name: Initialize Android project, app icons, system bar insets, and loopback network config
         run: |
           set -euo pipefail
           npx tauri android init --ci --skip-targets-install
@@ -285,6 +285,7 @@ jobs:
           EOF
           python3 - <<'PY'
           from pathlib import Path
+          import re
 
           manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           text = manifest.read_text(encoding="utf-8")
@@ -298,6 +299,75 @@ jobs:
                   1,
               )
               manifest.write_text(text, encoding="utf-8")
+
+          matches = sorted(Path("src-tauri/gen/android/app/src/main").rglob("MainActivity.kt"))
+          if len(matches) != 1:
+              raise SystemExit(f"Expected exactly 1 MainActivity.kt, found {len(matches)}: {matches}")
+
+          main_activity = matches[0]
+          kt = main_activity.read_text(encoding="utf-8")
+          if "ViewCompat.setOnApplyWindowInsetsListener" not in kt:
+              pkg_match = re.search(r"^package\s+\S+[ \t]*\n", kt, flags=re.MULTILINE)
+              if pkg_match is None:
+                  raise SystemExit(f"Expected package declaration in {main_activity}")
+
+              required_imports = [
+                  "import android.os.Bundle",
+                  "import android.view.View",
+                  "import androidx.core.view.ViewCompat",
+                  "import androidx.core.view.WindowInsetsCompat",
+              ]
+              missing_imports = [imp for imp in required_imports if imp not in kt]
+              if missing_imports:
+                  anchor = "import android.os.Bundle\n"
+                  if anchor in kt:
+                      kt = kt.replace(anchor, anchor + "\n".join(missing_imports) + "\n", 1)
+                  else:
+                      insert_pos = pkg_match.end()
+                      kt = kt[:insert_pos] + "\n" + "\n".join(missing_imports) + "\n" + kt[insert_pos:]
+
+              super_match = re.search(
+                  r"^(?P<indent>[ \t]*)super\.onCreate\(savedInstanceState\)[ \t]*$",
+                  kt,
+                  flags=re.MULTILINE,
+              )
+              if super_match is None:
+                  raise SystemExit(f"Expected super.onCreate(savedInstanceState) in {main_activity}")
+
+              indent = super_match.group("indent")
+              insets_block = (
+                  f"\n{indent}val contentView = findViewById<View>(android.R.id.content)\n"
+                  f"{indent}ViewCompat.setOnApplyWindowInsetsListener(contentView) {{ view, windowInsets ->\n"
+                  f"{indent}  val bars = windowInsets.getInsets(\n"
+                  f"{indent}    WindowInsetsCompat.Type.systemBars() or\n"
+                  f"{indent}      WindowInsetsCompat.Type.displayCutout() or\n"
+                  f"{indent}      WindowInsetsCompat.Type.ime()\n"
+                  f"{indent}  )\n"
+                  f"{indent}  view.setPadding(bars.left, bars.top, bars.right, bars.bottom)\n"
+                  f"{indent}  WindowInsetsCompat.CONSUMED\n"
+                  f"{indent}}}\n"
+                  f"{indent}ViewCompat.requestApplyInsets(contentView)"
+              )
+              kt = kt[:super_match.end()] + insets_block + kt[super_match.end():]
+              main_activity.write_text(kt, encoding="utf-8")
+
+          final_kt = main_activity.read_text(encoding="utf-8")
+          for required in (
+              "import android.view.View",
+              "import androidx.core.view.ViewCompat",
+              "import androidx.core.view.WindowInsetsCompat",
+              "ViewCompat.setOnApplyWindowInsetsListener",
+              "WindowInsetsCompat.Type.systemBars()",
+              "WindowInsetsCompat.Type.displayCutout()",
+              "WindowInsetsCompat.Type.ime()",
+              "view.setPadding(bars.left, bars.top, bars.right, bars.bottom)",
+              "ViewCompat.requestApplyInsets(contentView)",
+          ):
+              if required not in final_kt:
+                  raise SystemExit(f"Post-patch verification failed in {main_activity}: missing {required}")
+
+          print(f"Verified Android window insets patch in {main_activity}:")
+          print(final_kt)
           PY
 
       - name: Build Android release APK (arm64-v8a)

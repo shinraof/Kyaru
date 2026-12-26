@@ -2,7 +2,16 @@ import { describe, expect, it, vi } from "vitest";
 import { detectProviderFromUrl, METADATA_PROVIDERS } from "../index";
 import { parseAniListDetailJson, parseAniListSearchJson } from "./anilist";
 import { parseBackloggdDetailHtml } from "./backloggd";
-import { parseBookmeterDetailHtml, parseBookmeterSearchHtml } from "./bookmeter";
+import {
+  BOOKMETER_HTML_HEADERS,
+  BOOKMETER_JSON_HEADERS,
+  bookmeterProvider,
+  extractBookmeterLoadPath,
+  parseBookmeterDetailHtml,
+  parseBookmeterSearchHtml,
+  parseBookmeterSearchJson,
+  simplifyBookmeterQuery,
+} from "./bookmeter";
 import { parseBookwalkerDetailHtml } from "./bookwalker";
 import { parseCmoaDetailHtml } from "./cmoa";
 import { DMM_HEADERS, dmmProvider, parseDmmDetailHtml } from "./dmm";
@@ -258,6 +267,329 @@ describe("Metadata importers (10 providers)", () => {
     expect(detail.extraData["Pages"]).toBe("160");
     expect(detail.extraData["Publisher"]).toBe("文藝春秋");
     expect(detail.extraData["Release Date"]).toBe("2016-07-27");
+  });
+
+  it("Bookmeter: parses structured search JSON (resources/books, author_and_roles, nested book, placeholders)", () => {
+    const hits = parseBookmeterSearchJson(
+      JSON.stringify({
+        metadata: { count: 3, offset: 0, limit: 20 },
+        resources: [
+          {
+            id: 10906241,
+            path: "/books/10906241",
+            title: "コンビニ人間",
+            image_url: "https://m.media-amazon.com/images/I/51abc._SL500_.jpg",
+            page: 160,
+            author_and_roles: [
+              { author: { id: 1, name: "村田 沙耶香" }, role: { id: 1, name: "著者" } },
+            ],
+          },
+          {
+            // Duplicate ID should be deduplicated
+            id: 10906241,
+            title: "コンビニ人間 (dup)",
+          },
+          {
+            book: {
+              path: "/books/576954",
+              title: "ノルウェイの森 上",
+              image_url: "https://bookmeter.com/images/common/book.png",
+              pages: "304",
+              author: { name: "村上 春樹" },
+            },
+          },
+        ],
+      }),
+    );
+
+    expect(hits).toHaveLength(2);
+    expect(hits[0]).toMatchObject({
+      provider: "bookmeter",
+      externalId: "10906241",
+      title: "コンビニ人間",
+      subtitle: "村田 沙耶香 · 160p",
+      url: "https://bookmeter.com/books/10906241",
+      coverUrl: "https://m.media-amazon.com/images/I/51abc._SL500_.jpg",
+    });
+    expect(hits[1]).toMatchObject({
+      externalId: "576954",
+      title: "ノルウェイの森 上",
+      subtitle: "村上 春樹 · 304p",
+      coverUrl: undefined,
+    });
+
+    const booksAlias = parseBookmeterSearchJson(
+      JSON.stringify({
+        books: [
+          {
+            url: "https://bookmeter.com/books/8966902?from=search",
+            title: "本好きの下剋上 第一部 兵士の娘1",
+            authors: [{ name: "香月 美夜" }, { name: "椎名 優" }],
+            cover_url: "//m.media-amazon.com/images/I/61xyz.jpg",
+          },
+        ],
+      }),
+    );
+    expect(booksAlias).toHaveLength(1);
+    expect(booksAlias[0]).toMatchObject({
+      externalId: "8966902",
+      subtitle: "香月 美夜, 椎名 優",
+      coverUrl: "https://m.media-amazon.com/images/I/61xyz.jpg",
+    });
+  });
+
+  it("Bookmeter: parses modern li.group__book HTML, embedded JSON props, and fallback anchors safely", () => {
+    const modernHtml = `
+      <ul class="book-list__group">
+        <li class="group__book">
+          <div class="book__thumbnail">
+            <div class="thumbnail__cover">
+              <a href="/books/8095831?from=search">
+                <img
+                  class="cover__image lazyload"
+                  alt="高校数学でわかる流体力学 (ブルーバックス)"
+                  src="data:image/gif;base64,R0lGODlhAQABAAAAACw="
+                  data-src="https://m.media-amazon.com/images/I/51xDl2z9K+L._SL500_.jpg"
+                />
+              </a>
+            </div>
+          </div>
+          <div class="book__detail">
+            <div class="detail__title"><a href="/books/8095831">高校数学でわかる流体力学 (ブル…</a></div>
+            <ul class="detail__authors"><li><a href="/search?author=竹内">竹内 淳</a></li></ul>
+            <div class="detail__page">288ページ</div>
+          </div>
+        </li>
+      </ul>
+    `;
+    const modernHits = parseBookmeterSearchHtml(modernHtml);
+    expect(modernHits).toHaveLength(1);
+    expect(modernHits[0]).toMatchObject({
+      externalId: "8095831",
+      title: "高校数学でわかる流体力学 (ブルーバックス)",
+      subtitle: "竹内 淳 · 288p",
+      coverUrl: "https://m.media-amazon.com/images/I/51xDl2z9K+L._SL500_.jpg",
+    });
+
+    const embeddedPropsHtml = `
+      <div
+        id="search-root"
+        data-props='${JSON.stringify({
+          resources: [
+            { id: 23418425, title: "ONE PIECE 115", author: { name: "尾田 栄一郎" } },
+          ],
+        })}'
+      ></div>
+    `;
+    const propHits = parseBookmeterSearchHtml(embeddedPropsHtml);
+    expect(propHits).toHaveLength(1);
+    expect(propHits[0].externalId).toBe("23418425");
+    expect(propHits[0].title).toBe("ONE PIECE 115");
+
+    // General anchor fallback: handles absolute URLs, query-param titles, skips non-book links,
+    // and avoids misattribution when a single <article> wraps multiple books.
+    const fallbackHtml = `
+      <article>
+        <a href="/books/search?keyword=test">Search Again</a>
+        <a href="/books/new">Register Original Book</a>
+        <a href="/books/576602/reviews">Reviews</a>
+        <a href="https://example.com/books/999999">External Link</a>
+        <a href="https://bookmeter.com/books/576602?title=%E3%83%8F%E3%82%B5%E3%83%9F%E7%94%B7">
+          <img data-original="https://images-na.ssl-images-amazon.com/images/I/51P9BTYWETL._SL75_.jpg" alt="ハサミ男 (講談社文庫)" />
+        </a>
+        <a href="https://bookmeter.com/books/576602">ハサミ男</a>
+        <a href="https://i.bookmeter.com/books/6998834?from=list" title="占星術殺人事件"></a>
+      </article>
+    `;
+    const fallbackHits = parseBookmeterSearchHtml(fallbackHtml);
+    expect(fallbackHits.map((h) => h.externalId)).toEqual(["576602", "6998834"]);
+    expect(fallbackHits[0]).toMatchObject({
+      title: "ハサミ男 (講談社文庫)",
+      coverUrl: "https://images-na.ssl-images-amazon.com/images/I/51P9BTYWETL._SL75_.jpg",
+      url: "https://bookmeter.com/books/576602",
+    });
+    expect(fallbackHits[1]).toMatchObject({
+      title: "占星術殺人事件",
+      url: "https://bookmeter.com/books/6998834",
+    });
+  });
+
+  it("Bookmeter: search tries JSON API, falls back across japanese/kindle types, data-load-path, and simplified queries", async () => {
+    // 1) Primary search.json succeeds immediately in 1 request.
+    const primaryMock = vi.fn().mockResolvedValueOnce(
+      JSON.stringify({
+        metadata: { count: 1, offset: 0, limit: 20 },
+        resources: [{ id: 10906241, title: "コンビニ人間", author: { name: "村田 沙耶香" } }],
+      }),
+    );
+    const primaryHits = await bookmeterProvider.search("  コンビニ人間\u3000 ", primaryMock);
+    expect(primaryHits).toHaveLength(1);
+    expect(primaryMock).toHaveBeenCalledTimes(1);
+    expect(primaryMock).toHaveBeenCalledWith(
+      "https://bookmeter.com/search.json?keyword=%E3%82%B3%E3%83%B3%E3%83%93%E3%83%8B%E4%BA%BA%E9%96%93&offset=0&limit=20",
+      "GET",
+      undefined,
+      BOOKMETER_JSON_HEADERS,
+    );
+
+    // 2) Default japanese_v2 returns empty -> falls back to type=japanese / type=kindle.
+    const kindleMock = vi
+      .fn()
+      .mockResolvedValueOnce(JSON.stringify({ metadata: { count: 0 }, resources: [] }))
+      .mockResolvedValueOnce(JSON.stringify({ metadata: { count: 0 }, resources: [] }))
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          metadata: { count: 1 },
+          resources: [{ id: 19990820, title: "Kindle限定ノベル" }],
+        }),
+      );
+    const kindleHits = await bookmeterProvider.search("Kindle限定ノベル", kindleMock);
+    expect(kindleHits).toHaveLength(1);
+    expect(kindleHits[0].externalId).toBe("19990820");
+    expect(kindleMock).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining("type=japanese"),
+      "GET",
+      undefined,
+      BOOKMETER_JSON_HEADERS,
+    );
+    expect(kindleMock).toHaveBeenNthCalledWith(
+      3,
+      expect.stringContaining("type=kindle"),
+      "GET",
+      undefined,
+      BOOKMETER_JSON_HEADERS,
+    );
+
+    // 3) search.json errors -> falls back to HTML /search?keyword=... and follows data-load-path.
+    expect(
+      extractBookmeterLoadPath(
+        '<div class="react-generic-book-list" data-load-path="/books/search?keyword=test"></div>',
+      ),
+    ).toBe("https://bookmeter.com/books/search.json?keyword=test&offset=0&limit=20");
+
+    const loadPathMock = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("HTTP 404"))
+      .mockResolvedValueOnce(
+        '<html><body><div class="react-generic-book-list" data-load-path="/books/search?keyword=%E9%AD%94%E5%A5%B3"></div></body></html>',
+      )
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          resources: [{ id: 123456, title: "魔女の宅急便", author: { name: "角野 栄子" } }],
+        }),
+      );
+    const loadPathHits = await bookmeterProvider.search("魔女", loadPathMock);
+    expect(loadPathHits).toHaveLength(1);
+    expect(loadPathHits[0].externalId).toBe("123456");
+    expect(loadPathMock).toHaveBeenNthCalledWith(
+      2,
+      "https://bookmeter.com/search?keyword=%E9%AD%94%E5%A5%B3",
+      "GET",
+      undefined,
+      BOOKMETER_HTML_HEADERS,
+    );
+
+    // 4) Exact bracketed/subtitled query returns 0 hits -> retries with cleaned core query.
+    expect(
+      simplifyBookmeterQuery("【小説1巻】本好きの下剋上～司書になるためには～ (TOブックス)"),
+    ).toBe("本好きの下剋上");
+
+    const retryMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes(encodeURIComponent("本好きの下剋上")) && !url.includes(encodeURIComponent("小説1巻"))) {
+        return JSON.stringify({
+          resources: [{ id: 8966902, title: "【小説1巻】本好きの下剋上" }],
+        });
+      }
+      return url.includes(".json")
+        ? JSON.stringify({ metadata: { count: 0 }, resources: [] })
+        : "<html><body></body></html>";
+    });
+    const retryHits = await bookmeterProvider.search(
+      "【小説1巻】本好きの下剋上～司書になるためには～ (TOブックス)",
+      retryMock,
+    );
+    expect(retryHits).toHaveLength(1);
+    expect(retryHits[0].externalId).toBe("8966902");
+
+    // 5) Propagates upstream error when every endpoint fails (e.g. HTTP 503).
+    const outageMock = vi.fn().mockRejectedValue(new Error("Upstream HTTP 503"));
+    await expect(bookmeterProvider.search("コンビニ人間", outageMock)).rejects.toThrow(
+      "Upstream HTTP 503",
+    );
+  });
+
+  it("Bookmeter: parses live 2026 detail HTML structure (.current-book-detail, dt/dd, boilerplate cleanup, multi-author)", () => {
+    const html = `
+      <html>
+        <head>
+          <meta property="og:title" content="『本好きの下剋上』｜本のあらすじ・感想・レビュー - 読書メーター" />
+          <meta property="og:description" content="香月美夜『本好きの下剋上』の感想・レビュー一覧です。ネタバレを含む感想・レビューは、ネタバレフィルターがあるので安心。本が大好きな女子大生が異世界転生。読書メーターに投稿された約5,517件の感想・レビューで本の評判を確認、読書記録を管理することもできます。" />
+          <meta property="og:image" content="https://bookmeter.com/images/common/book.png" />
+        </head>
+        <body>
+          <header class="show__header">
+            <div class="header__inner">
+              <ul class="header__authors">
+                <li><a href="/search?author=香月美夜">香月美夜</a></li>
+                <li><a href="/search?author=椎名優">椎名優</a></li>
+              </ul>
+            </div>
+          </header>
+          <section class="sidebar__group">
+            <div class="group__image">
+              <a class="image__cover" href="https://www.amazon.co.jp/dp/4864723427">
+                <img src="https://m.media-amazon.com/images/I/61OPjqnu2KL._SL500_.jpg" />
+              </a>
+            </div>
+            <div class="current-book-detail">
+              <p class="current-book-detail__binding-name">形式：ライトノベル</p>
+              <p class="current-book-detail__publisher">出版社：TOブックス</p>
+            </div>
+            <section class="group__detail">
+              <dl class="bm-details-side">
+                <dt class="bm-details-side__title">登録数</dt>
+                <dd class="bm-details-side__item"><span>5517</span><span>登録</span></dd>
+                <dt class="bm-details-side__title">ページ数</dt>
+                <dd class="bm-details-side__item"><span>350</span><span>ページ</span></dd>
+                <dt class="bm-details-side__title">あらすじ</dt>
+                <dd class="bm-details-side__item">
+                  <div class="toggle-text">
+                    <div class="book-summary__default"><p>幼い頃から本が大好きな女子大生が異世界へ転生した。</p></div>
+                  </div>
+                  <p><a href="#">あらすじ・内容をもっと見る</a></p>
+                </dd>
+              </dl>
+            </section>
+            <section class="sidebars book-list">
+              <ul class="detail__author"><li><a href="/search?author=別著者">別の関連本著者</a></li></ul>
+            </section>
+            <div class="group__series"><a href="/series/123">本好きの下剋上シリーズ</a></div>
+          </section>
+        </body>
+      </html>
+    `;
+
+    const detail = parseBookmeterDetailHtml(html, "https://bookmeter.com/books/8966902");
+    expect(detail.title).toBe("本好きの下剋上");
+    expect(detail.subcategory).toBe("Light Novel");
+    expect(detail.coverUrl).toBe("https://m.media-amazon.com/images/I/61OPjqnu2KL._SL500_.jpg");
+    expect(detail.description).toBe("幼い頃から本が大好きな女子大生が異世界へ転生した。");
+    expect(detail.extraData["Author"]).toBe("香月美夜, 椎名優");
+    expect(detail.extraData["Publisher"]).toBe("TOブックス");
+    expect(detail.extraData["Pages"]).toBe("350");
+    expect(detail.extraData["Series"]).toBe("本好きの下剋上シリーズ");
+
+    // Also verify og:description boilerplate stripping when .book-summary__default is absent
+    const ogOnly = parseBookmeterDetailHtml(
+      `<html><head>
+        <meta property="og:title" content="『ノルウェイの森 上』｜本のあらすじ・感想・レビュー - 読書メーター" />
+        <meta property="og:description" content="村上 春樹『ノルウェイの森 上』の感想・レビュー一覧です。ネタバレを含む感想・レビューは、ネタバレフィルターがあるので安心。限りない喪失と再生を描いた長編小説。読書メーターに投稿された約56,718件の感想・レビューで本の評判を確認、読書記録を管理することもできます。" />
+      </head><body></body></html>`,
+      "https://bookmeter.com/books/576954",
+    );
+    expect(ogOnly.title).toBe("ノルウェイの森 上");
+    expect(ogOnly.description).toBe("限りない喪失と再生を描いた長編小説。");
   });
 
   it("Backloggd: scrapes game HTML metadata, platforms, and genres", () => {

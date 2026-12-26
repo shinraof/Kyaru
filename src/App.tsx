@@ -161,7 +161,7 @@ function AppShell({ services }: { services: AppServices }) {
     return (
       <div
         data-native-video-cutout="true"
-        className="h-screen w-screen overflow-hidden bg-[var(--m3-surface)] text-[var(--m3-on-surface)]"
+        className="safe-area-top-pad h-full w-full overflow-hidden bg-[var(--m3-surface)] text-[var(--m3-on-surface)]"
       >
         <ReaderShell
           services={services}
@@ -187,7 +187,7 @@ function AppShell({ services }: { services: AppServices }) {
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[var(--m3-surface-dim)] text-[var(--m3-on-surface)] md:flex-row">
+    <div className="safe-area-top-pad flex h-full flex-col overflow-hidden bg-[var(--m3-surface-dim)] text-[var(--m3-on-surface)] md:flex-row">
       {/* Desktop Left M3 Navigation Rail (zero global + Log FAB) */}
       <aside className="hidden w-[90px] shrink-0 flex-col items-center justify-between bg-[var(--m3-surface-lowest)] py-5 md:flex">
         <div className="flex flex-col items-center gap-6">
@@ -288,7 +288,7 @@ function AppShell({ services }: { services: AppServices }) {
 
       {/* Main Content Stage */}
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-        <main className="min-h-0 flex-1 overflow-y-auto pb-24 md:pb-0">
+        <main className="mobile-main-safe-bottom min-h-0 flex-1 overflow-y-auto">
           {activeTab === "collection" && (
             <BookshelfView
               services={services}
@@ -331,7 +331,7 @@ function AppShell({ services }: { services: AppServices }) {
         </main>
 
         {/* Mobile / Narrow Floating Bottom Capsule Navigation (zero global + Log FAB) */}
-        <div className="pointer-events-none fixed inset-x-0 bottom-3 z-30 flex items-center justify-center px-3 md:hidden">
+        <div className="mobile-bottom-nav-safe pointer-events-none fixed inset-x-0 z-30 flex items-center justify-center md:hidden">
           <div className="pointer-events-auto flex items-center gap-1.5 rounded-full bg-[var(--m3-surface-high)]/95 px-2.5 py-1.5 shadow-xl backdrop-blur-md">
             <button
               type="button"

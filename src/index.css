@@ -4,6 +4,12 @@
   --spring-expressive: cubic-bezier(0.34, 1.48, 0.64, 1);
   --spring-standard: cubic-bezier(0.2, 0, 0, 1);
 
+  /* Safe-area insets (defense-in-depth for edge-to-edge mobile WebViews, browsers, and PWAs) */
+  --safe-area-top: env(safe-area-inset-top, 0px);
+  --safe-area-right: env(safe-area-inset-right, 0px);
+  --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-area-left: env(safe-area-inset-left, 0px);
+
   /* Material 3 Expressive defaults — Kyaru Classic Dark (overridden dynamically by ThemeProvider) */
   --m3-primary: #c2a6ee;
   --m3-on-primary: #1f1236;
@@ -120,6 +126,27 @@ html[data-native-video-active="true"] #root,
 html[data-native-video-active="true"] [data-native-video-cutout="true"] {
   background: transparent !important;
   background-color: transparent !important;
+}
+
+/* Safe-area mobile layout helpers (defense-in-depth for Android/iOS/PWA viewports) */
+.safe-area-top-pad {
+  padding-top: var(--safe-area-top);
+}
+
+.mobile-bottom-nav-safe {
+  bottom: calc(0.75rem + var(--safe-area-bottom));
+  padding-left: max(0.75rem, var(--safe-area-left));
+  padding-right: max(0.75rem, var(--safe-area-right));
+}
+
+.mobile-main-safe-bottom {
+  padding-bottom: calc(5.5rem + var(--safe-area-bottom));
+}
+
+@media (min-width: 768px) {
+  .mobile-main-safe-bottom {
+    padding-bottom: 0;
+  }
 }
 
 /* M3 Expressive Nested Surface Radii */
