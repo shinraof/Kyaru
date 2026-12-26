@@ -821,18 +821,13 @@ pub async fn run_sync_cmd(
 }
 
 #[tauri::command]
-pub async fn get_sync_conflicts_cmd(
+pub async fn download_synced_unit_media_cmd(
     sync: State<'_, crate::sync::SyncController>,
-) -> Result<Vec<crate::sync::SyncConflict>, String> {
-    sync.get_conflicts().await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn resolve_sync_conflict_cmd(
-    sync: State<'_, crate::sync::SyncController>,
-    req: crate::sync::SyncConflictResolveRequest,
-) -> Result<crate::sync::SyncRunResult, String> {
-    sync.resolve_conflict(req).await.map_err(|e| e.to_string())
+    unit_uid: String,
+) -> Result<crate::sync::DownloadSyncedMediaResult, String> {
+    sync.download_synced_unit_media(&unit_uid)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

@@ -319,7 +319,7 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
     expect(applyRes.overwrittenCount).toBe(1);
   });
 
-  it("supports full backup export/restore and 3-way sync conflict resolution", async () => {
+  it("supports full backup export/restore, conflict-free sync, and on-demand synced media download", async () => {
     const services = createMockServices();
     const initialCount = (await services.getLibrarySnapshot()).works.length;
     const backup = await services.exportFullBackup();
@@ -346,30 +346,28 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
     expect(restored.worksCount).toBe(initialCount);
     expect((await services.getLibrarySnapshot()).works.length).toBe(initialCount);
 
-    // Sync config, test connection, and conflict resolution lifecycle
+    // Conflict-free local folder sync lifecycle with media policy & preferences
     const status = await services.updateSyncConfig({
       enabled: true,
       transportKind: "local_folder",
-      profileId: "conflict-demo",
+      profileId: "default",
       localFolderPath: "/tmp/kyaru-sync",
       syncCovers: true,
+      syncMediaPolicy: "auto_novels_ondemand_manga",
+      syncPreferences: true,
       autoSyncIntervalMinutes: 15,
     });
     expect(status.config.localFolderPath).toBe("/tmp/kyaru-sync");
-    expect(status.state).toBe("conflict");
+    expect(status.config.syncMediaPolicy).toBe("auto_novels_ondemand_manga");
+    expect(status.config.syncPreferences).toBe(true);
+    expect(status.state).toBe("clean");
 
     const connTest = await services.testSyncConnection();
     expect(connTest.ok).toBe(true);
 
-    const pausedRun = await services.runSync();
-    expect(pausedRun.conflicts).toHaveLength(1);
-    const resolvedRun = await services.resolveSyncConflict({
-      conflictId: pausedRun.conflicts[0].id,
-      resolution: { action: "keep_remote" },
-    });
-    expect(resolvedRun.conflicts).toHaveLength(0);
-    expect(resolvedRun.status.state).toBe("clean");
-    expect(resolvedRun.pushedGeneration).toBeGreaterThan(0);
+    const runRes = await services.runSync();
+    expect(runRes.status.state).toBe("clean");
+    expect(runRes.pushedGeneration).toBeGreaterThan(0);
 
     // Google Drive OAuth & sync lifecycle
     const gdStatus = await services.updateSyncConfig({
@@ -378,6 +376,8 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
       profileId: "default",
       localFolderPath: "",
       syncCovers: false,
+      syncMediaPolicy: "auto_all",
+      syncPreferences: false,
       autoSyncIntervalMinutes: 15,
     });
     expect(gdStatus.state).toBe("unconfigured");
@@ -390,9 +390,33 @@ describe("Milestone 5 backup, OCC CSV & sync workflows", () => {
     expect(connected.googleDrive.connected).toBe(true);
     expect(connected.state).toBe("clean");
     expect(connected.config.syncCovers).toBe(false);
+    expect(connected.config.syncMediaPolicy).toBe("auto_all");
+    expect(connected.config.syncPreferences).toBe(false);
 
     expect((await services.testSyncConnection()).ok).toBe(true);
     expect((await services.runSync()).pushedGeneration).toBeGreaterThan(0);
+
+    // On-demand synced media download emits progress ticks and binds the unit
+    const progressEvents: number[] = [];
+    const unsubscribe = await services.subscribeMediaDownloadProgress((evt) => {
+      if (evt.unitUid === "unit-yt-1") {
+        progressEvents.push(evt.bytesTransferred);
+      }
+    });
+    const downloaded = await services.downloadSyncedUnitMedia("unit-yt-1");
+    unsubscribe();
+    expect(downloaded.unitUid).toBe("unit-yt-1");
+    expect(downloaded.mediaAssetUri).toMatch(/^managed:\/\/[a-f0-9]+\.cbz$/);
+    expect(downloaded.mokuroAssetUri).toMatch(/^managed:\/\/.*\.mokuro$/);
+    expect(downloaded.bytesDownloaded).toBeGreaterThan(0);
+    expect(progressEvents.length).toBeGreaterThanOrEqual(2);
+    expect(progressEvents[progressEvents.length - 1]).toBe(downloaded.bytesDownloaded);
+
+    const shelfAfter = await services.getReadingBookshelf();
+    const yotsuba = shelfAfter.find((w) => w.uid === "work-yotsuba");
+    const yt1 = yotsuba?.units.find((u) => u.uid === "unit-yt-1");
+    expect(yt1?.isBound).toBe(true);
+    expect(yt1?.cloudAvailable).toBe(false);
 
     const disconnected = await services.disconnectGoogleDrive();
     expect(disconnected.googleDrive.connected).toBe(false);

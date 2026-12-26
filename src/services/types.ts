@@ -559,8 +559,6 @@ export interface AppServices {
   updateSyncConfig(config: SyncConfigUpdate): Promise<SyncStatus>;
   testSyncConnection(config?: SyncConfigUpdate | null): Promise<SyncConnectionTestResult>;
   runSync(): Promise<SyncRunResult>;
-  getSyncConflicts(): Promise<SyncConflict[]>;
-  resolveSyncConflict(req: SyncConflictResolveRequest): Promise<SyncRunResult>;
   replaceLocalFromRemote(): Promise<SyncRunResult>;
   forcePublishLocal(): Promise<SyncRunResult>;
   updateGoogleDriveOAuthConfig(
@@ -569,6 +567,10 @@ export interface AppServices {
   startGoogleDriveAuth(): Promise<GoogleDriveAuthStartResult>;
   cancelGoogleDriveAuth(): Promise<SyncStatus>;
   disconnectGoogleDrive(): Promise<SyncStatus>;
+  downloadSyncedUnitMedia(unitUid: string): Promise<DownloadSyncedMediaResult>;
+  subscribeMediaDownloadProgress(
+    cb: (progress: SyncTransferProgress) => void,
+  ): Promise<() => void>;
 
   // Milestone 6 — Media Asset Binding, Hoshi Progress & Reader Telemetry
   inspectUnitMediaAsset(unitUid: string): Promise<MediaAssetInfo>;
@@ -1896,6 +1898,11 @@ export interface ActivityCsvApplyResult {
 
 export type SyncTransportKind = "disabled" | "local_folder" | "google_drive";
 
+export type SyncMediaPolicy =
+  | "progress_only"
+  | "auto_novels_ondemand_manga"
+  | "auto_all";
+
 export type GoogleDriveCredentialSource = "none" | "custom" | "env" | "bundled";
 
 export type GoogleDriveAuthFlowState = "idle" | "pending" | "succeeded" | "error";
@@ -1933,6 +1940,8 @@ export interface SyncConfig {
   profileId: string;
   localFolderPath: string;
   syncCovers: boolean;
+  syncMediaPolicy: SyncMediaPolicy;
+  syncPreferences: boolean;
   syncMediaServers?: boolean;
   syncJimaku?: boolean;
   autoSyncIntervalMinutes: number;
@@ -1944,6 +1953,8 @@ export interface SyncConfigUpdate {
   profileId: string;
   localFolderPath: string;
   syncCovers: boolean;
+  syncMediaPolicy: SyncMediaPolicy;
+  syncPreferences: boolean;
   syncMediaServers?: boolean;
   syncJimaku?: boolean;
   autoSyncIntervalMinutes: number;
@@ -1954,7 +1965,6 @@ export type SyncLifecycleState =
   | "clean"
   | "dirty"
   | "syncing"
-  | "conflict"
   | "incompatible_remote"
   | "error";
 
@@ -1962,7 +1972,6 @@ export interface SyncStatus {
   config: SyncConfig;
   state: SyncLifecycleState;
   dirty: boolean;
-  pendingConflictsCount: number;
   lastSyncAtMs: number | null;
   lastSyncDeviceId: string | null;
   remoteGeneration: number | null;
@@ -1978,55 +1987,8 @@ export interface SyncConnectionTestResult {
   remoteFilesCount: number;
 }
 
-export type SyncConflictKind =
-  | "media_field"
-  | "extra_data_entry"
-  | "delete_vs_update"
-  | "duplicate_work_identity";
-
-export interface SyncDuplicateWorkPair {
-  localWorkUid: string;
-  remoteWorkUid: string;
-  title: string;
-  variant: string;
-  localUnitsCount: number;
-  remoteUnitsCount: number;
-  localSessionsCount: number;
-  remoteSessionsCount: number;
-}
-
-export interface SyncConflict {
-  id: string;
-  kind: SyncConflictKind;
-  entityKind: string;
-  entityUid: string;
-  workUid: string | null;
-  workTitle: string;
-  workVariant: string;
-  fieldOrKey: string | null;
-  baseValue: unknown;
-  localValue: unknown;
-  remoteValue: unknown;
-  deletedOn: string | null;
-  duplicateCandidates: SyncDuplicateWorkPair | null;
-}
-
-export type SyncConflictResolution =
-  | { action: "keep_local" }
-  | { action: "keep_remote" }
-  | { action: "respect_delete" }
-  | { action: "restore" }
-  | { action: "merge_histories"; canonicalWorkUid: string }
-  | { action: "rename_variant"; targetWorkUid: string; newVariant: string };
-
-export interface SyncConflictResolveRequest {
-  conflictId: string;
-  resolution: SyncConflictResolution;
-}
-
 export interface SyncRunResult {
   status: SyncStatus;
-  conflicts: SyncConflict[];
   pushedGeneration: number | null;
   pulledChunks: number;
   pushedChunks: number;
@@ -2034,6 +1996,24 @@ export interface SyncRunResult {
   localChanged?: boolean;
   pulledWorks?: number;
   pulledSessions?: number;
+  autoMergedDuplicates?: number;
+  uploadedMediaBlobs?: number;
+  downloadedMediaBlobs?: number;
+}
+
+export interface SyncTransferProgress {
+  unitUid: string | null;
+  sha256: string;
+  bytesTransferred: number;
+  totalBytes: number;
+}
+
+export interface DownloadSyncedMediaResult {
+  unitUid: string;
+  mediaAssetUri: string;
+  mediaAssetSha256: string;
+  mokuroAssetUri: string | null;
+  bytesDownloaded: number;
 }
 
 export type BookshelfSurface = "epub" | "manga";
@@ -2055,6 +2035,9 @@ export interface BookshelfUnit {
   lastOpenedAt: number | null;
   isBound: boolean;
   isFinished: boolean;
+  cloudAvailable?: boolean;
+  cloudSizeBytes?: number | null;
+  cloudMokuroSha256?: string | null;
 }
 
 export interface BookshelfWork {

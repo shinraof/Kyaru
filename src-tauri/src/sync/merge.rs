@@ -1,75 +1,19 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+
+use crate::media_assets::{
+    parse_unit_progress, HoshiEpubProgress, HoshiHighlight, MangaReaderProgress,
+    MediaPlaybackProgress, UnitReaderProgress,
+};
 
 use super::snapshot::{
     allowed_sync_setting_keys, tombstone_key, AggregateSnapshot, EventChunkPayload, GoalSnapshot,
-    MilestoneSnapshot, SessionSnapshot, SettingSnapshot, SyncSettingsOptions, TagSnapshot,
-    TombstoneSnapshot, UnitSnapshot, WorkSnapshot, OPT_IN_JIMAKU_SETTING_KEY,
-    OPT_IN_MEDIA_SERVERS_SETTING_KEY,
+    MediaBlobMeta, MilestoneSnapshot, SessionSnapshot, SettingSnapshot, SyncSettingsOptions,
+    TagSnapshot, TombstoneSnapshot, UnitSnapshot, WorkSnapshot, OPT_IN_JIMAKU_SETTING_KEY,
+    OPT_IN_MEDIA_SERVERS_SETTING_KEY, WHITELISTED_SYNC_SETTINGS,
 };
-use super::transport::SyncError;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SyncConflictKind {
-    MediaField,
-    ExtraDataEntry,
-    DeleteVsUpdate,
-    DuplicateWorkIdentity,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncDuplicateWorkPair {
-    pub local_work_uid: String,
-    pub remote_work_uid: String,
-    pub title: String,
-    pub variant: String,
-    pub local_units_count: usize,
-    pub remote_units_count: usize,
-    pub local_sessions_count: usize,
-    pub remote_sessions_count: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncConflict {
-    pub id: String,
-    pub kind: SyncConflictKind,
-    pub entity_kind: String,
-    pub entity_uid: String,
-    pub work_uid: Option<String>,
-    pub work_title: String,
-    pub work_variant: String,
-    pub field_or_key: Option<String>,
-    pub base_value: Option<Value>,
-    pub local_value: Option<Value>,
-    pub remote_value: Option<Value>,
-    pub deleted_on: Option<String>,
-    pub duplicate_candidates: Option<SyncDuplicateWorkPair>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum SyncConflictResolution {
-    KeepLocal,
-    KeepRemote,
-    RespectDelete,
-    Restore,
-    #[serde(rename_all = "camelCase")]
-    MergeHistories {
-        canonical_work_uid: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    RenameVariant {
-        target_work_uid: String,
-        new_variant: String,
-    },
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,8 +53,8 @@ impl EntityUidRemap {
 #[derive(Debug, Clone)]
 pub struct MergeOutcome {
     pub merged: AggregateSnapshot,
-    pub conflicts: Vec<SyncConflict>,
     pub uid_remap: EntityUidRemap,
+    pub auto_merged_duplicates: usize,
 }
 
 fn lww_meta_wins(
@@ -124,7 +68,7 @@ fn lww_meta_wins(
     (a_ts, a_dev, a_tie) >= (b_ts, b_dev, b_tie)
 }
 
-fn merge_field_lww_no_conflict<T: Clone + PartialEq + Serialize>(
+fn merge_field_lww<T: Clone + PartialEq + Serialize>(
     base: Option<&T>,
     local: &T,
     remote: &T,
@@ -158,67 +102,404 @@ fn merge_field_lww_no_conflict<T: Clone + PartialEq + Serialize>(
     }
 }
 
-struct ScalarMergeCtx<'a> {
-    work_uid: &'a str,
-    work_title: &'a str,
-    work_variant: &'a str,
-    local_meta: (i64, &'a str),
-    remote_meta: (i64, &'a str),
+fn merge_option_lww<T: Clone + PartialEq + Serialize>(
+    base: Option<&Option<T>>,
+    local: &Option<T>,
+    remote: &Option<T>,
+    local_meta: (i64, &str),
+    remote_meta: (i64, &str),
+) -> Option<T> {
+    match (local, remote) {
+        (Some(l), None) => {
+            if base.is_some_and(|b| b.as_ref() == Some(l)) {
+                None
+            } else {
+                Some(l.clone())
+            }
+        }
+        (None, Some(r)) => {
+            if base.is_some_and(|b| b.as_ref() == Some(r)) {
+                None
+            } else {
+                Some(r.clone())
+            }
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => merge_field_lww(base, local, remote, local_meta, remote_meta),
+    }
 }
 
-fn merge_work_scalar_field<T: Clone + PartialEq + Serialize>(
-    ctx: &ScalarMergeCtx<'_>,
-    field_name: &str,
-    base: Option<&T>,
-    local: &T,
-    remote: &T,
-    conflicts: &mut Vec<SyncConflict>,
-) -> T {
+fn effective_percent_complete(prog: &UnitReaderProgress) -> f64 {
+    let mut pct = if prog.percent_complete.is_finite() {
+        prog.percent_complete.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    if pct <= 0.0 {
+        if let Some(bm) = prog.epub.as_ref().and_then(|e| e.bookmark.as_ref()) {
+            if bm.progress.is_finite() && bm.progress > 0.0 {
+                pct = (bm.progress * 100.0).clamp(0.0, 100.0);
+            }
+        }
+    }
+    if pct <= 0.0 {
+        if let Some(m) = prog.manga.as_ref() {
+            if m.current_page > 0 && m.total_pages > 0 {
+                pct = ((m.current_page as f64 / m.total_pages as f64) * 100.0).clamp(0.0, 100.0);
+            }
+        }
+    }
+    if pct <= 0.0 {
+        if let Some(p) = prog.playback.as_ref() {
+            if p.position_seconds.is_finite()
+                && p.duration_seconds.is_finite()
+                && p.position_seconds > 0.0
+                && p.duration_seconds > 0.0
+            {
+                pct = ((p.position_seconds / p.duration_seconds) * 100.0).clamp(0.0, 100.0);
+            }
+        }
+    }
+    pct
+}
+
+fn surface_progress_scalar(prog: &UnitReaderProgress) -> i64 {
+    if let Some(bm) = prog.epub.as_ref().and_then(|e| e.bookmark.as_ref()) {
+        return bm.character_count.max(bm.chapter_index);
+    }
+    if let Some(m) = prog.manga.as_ref() {
+        return m.current_page;
+    }
+    if let Some(p) = prog.playback.as_ref() {
+        if p.position_seconds.is_finite() && p.position_seconds > 0.0 {
+            return (p.position_seconds * 1000.0).round() as i64;
+        }
+    }
+    0
+}
+
+fn progress_local_wins(
+    lp: &UnitReaderProgress,
+    rp: &UnitReaderProgress,
+    lm: (i64, &str),
+    rm: (i64, &str),
+) -> bool {
+    let l_pct = (effective_percent_complete(lp) * 10_000.0).round() as i64;
+    let r_pct = (effective_percent_complete(rp) * 10_000.0).round() as i64;
+    let l_pos = surface_progress_scalar(lp);
+    let r_pos = surface_progress_scalar(rp);
+    let l_json = serde_json::to_string(lp).unwrap_or_default();
+    let r_json = serde_json::to_string(rp).unwrap_or_default();
+
+    (lp.updated_at, l_pct, l_pos, lm.0, lm.1, l_json)
+        >= (rp.updated_at, r_pct, r_pos, rm.0, rm.1, r_json)
+}
+
+fn merge_highlights(
+    base_hl: Option<&[HoshiHighlight]>,
+    local_hl: &[HoshiHighlight],
+    remote_hl: &[HoshiHighlight],
+    local_prog_updated_at: i64,
+    remote_prog_updated_at: i64,
+    lm: (i64, &str),
+    rm: (i64, &str),
+) -> Vec<HoshiHighlight> {
+    let base_map: HashMap<&str, &HoshiHighlight> = base_hl
+        .unwrap_or(&[])
+        .iter()
+        .map(|h| (h.id.as_str(), h))
+        .collect();
+    let local_map: HashMap<&str, &HoshiHighlight> =
+        local_hl.iter().map(|h| (h.id.as_str(), h)).collect();
+    let remote_map: HashMap<&str, &HoshiHighlight> =
+        remote_hl.iter().map(|h| (h.id.as_str(), h)).collect();
+
+    let mut all_ids: BTreeSet<&str> = BTreeSet::new();
+    all_ids.extend(local_map.keys().copied());
+    all_ids.extend(remote_map.keys().copied());
+
+    let mut merged = Vec::with_capacity(all_ids.len());
+    for id in all_ids {
+        let bh = base_map.get(id).copied();
+        let lh = local_map.get(id).copied();
+        let rh = remote_map.get(id).copied();
+
+        let chosen: Option<&HoshiHighlight> = match (lh, rh) {
+            (Some(l), Some(r)) => {
+                if l == r {
+                    Some(l)
+                } else if bh == Some(l) {
+                    Some(r)
+                } else if bh == Some(r) {
+                    Some(l)
+                } else {
+                    let l_json = serde_json::to_string(l).unwrap_or_default();
+                    let r_json = serde_json::to_string(r).unwrap_or_default();
+                    if (local_prog_updated_at, l.created_at, lm.0, lm.1, l_json)
+                        >= (remote_prog_updated_at, r.created_at, rm.0, rm.1, r_json)
+                    {
+                        Some(l)
+                    } else {
+                        Some(r)
+                    }
+                }
+            }
+            (Some(l), None) => match bh {
+                None => Some(l),
+                Some(b) if b == l => None,
+                Some(_) => {
+                    if local_prog_updated_at > remote_prog_updated_at {
+                        Some(l)
+                    } else {
+                        None
+                    }
+                }
+            },
+            (None, Some(r)) => match bh {
+                None => Some(r),
+                Some(b) if b == r => None,
+                Some(_) => {
+                    if remote_prog_updated_at > local_prog_updated_at {
+                        Some(r)
+                    } else {
+                        None
+                    }
+                }
+            },
+            (None, None) => None,
+        };
+        if let Some(h) = chosen {
+            merged.push(h.clone());
+        }
+    }
+
+    merged.sort_by(|a, b| (a.created_at, a.id.as_str()).cmp(&(b.created_at, b.id.as_str())));
+    merged
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_epub_progress(
+    base: Option<&HoshiEpubProgress>,
+    local: Option<&HoshiEpubProgress>,
+    remote: Option<&HoshiEpubProgress>,
+    local_wins: bool,
+    local_prog_updated_at: i64,
+    remote_prog_updated_at: i64,
+    lm: (i64, &str),
+    rm: (i64, &str),
+) -> Option<HoshiEpubProgress> {
+    match (local, remote) {
+        (None, None) => None,
+        (Some(le), None) => Some(le.clone()),
+        (None, Some(re)) => Some(re.clone()),
+        (Some(le), Some(re)) => {
+            let (win, lose) = if local_wins { (le, re) } else { (re, le) };
+            let highlights = merge_highlights(
+                base.map(|b| b.highlights.as_slice()),
+                &le.highlights,
+                &re.highlights,
+                local_prog_updated_at,
+                remote_prog_updated_at,
+                lm,
+                rm,
+            );
+            Some(HoshiEpubProgress {
+                bookmark: win.bookmark.clone().or_else(|| lose.bookmark.clone()),
+                highlights,
+                sasayaki: win.sasayaki.clone().or_else(|| lose.sasayaki.clone()),
+                book_id: win.book_id.clone().or_else(|| lose.book_id.clone()),
+                font_size: win.font_size.or(lose.font_size),
+                layout_mode: win.layout_mode.clone().or_else(|| lose.layout_mode.clone()),
+                flow_mode: win.flow_mode.clone().or_else(|| lose.flow_mode.clone()),
+                line_height: win.line_height.or(lose.line_height),
+                furigana_mode: win
+                    .furigana_mode
+                    .clone()
+                    .or_else(|| lose.furigana_mode.clone()),
+                reader_theme: win
+                    .reader_theme
+                    .clone()
+                    .or_else(|| lose.reader_theme.clone()),
+                font_family: win.font_family.clone().or_else(|| lose.font_family.clone()),
+                horizontal_padding: win.horizontal_padding.or(lose.horizontal_padding),
+            })
+        }
+    }
+}
+
+fn merge_manga_progress(
+    local: Option<&MangaReaderProgress>,
+    remote: Option<&MangaReaderProgress>,
+    local_wins: bool,
+) -> Option<MangaReaderProgress> {
+    match (local, remote) {
+        (None, None) => None,
+        (Some(lm), None) => Some(lm.clone()),
+        (None, Some(rm)) => Some(rm.clone()),
+        (Some(lm), Some(rm)) => {
+            let (win, lose) = if local_wins { (lm, rm) } else { (rm, lm) };
+            Some(MangaReaderProgress {
+                current_page: win.current_page,
+                total_pages: lm.total_pages.max(rm.total_pages),
+                page_mode: win.page_mode.clone().or_else(|| lose.page_mode.clone()),
+                reading_direction: win
+                    .reading_direction
+                    .clone()
+                    .or_else(|| lose.reading_direction.clone()),
+                zoom_mode: win.zoom_mode.clone().or_else(|| lose.zoom_mode.clone()),
+                first_page_single: win.first_page_single.or(lose.first_page_single),
+                mokuro_visible: win.mokuro_visible.or(lose.mokuro_visible),
+                mokuro_display_mode: win
+                    .mokuro_display_mode
+                    .clone()
+                    .or_else(|| lose.mokuro_display_mode.clone()),
+                mokuro_font_scale: win.mokuro_font_scale.or(lose.mokuro_font_scale),
+                reader_theme: win
+                    .reader_theme
+                    .clone()
+                    .or_else(|| lose.reader_theme.clone()),
+                mokuro_asset_uri: win
+                    .mokuro_asset_uri
+                    .clone()
+                    .or_else(|| lose.mokuro_asset_uri.clone()),
+            })
+        }
+    }
+}
+
+fn merge_playback_progress(
+    local: Option<&MediaPlaybackProgress>,
+    remote: Option<&MediaPlaybackProgress>,
+    local_wins: bool,
+) -> Option<MediaPlaybackProgress> {
+    match (local, remote) {
+        (None, None) => None,
+        (Some(lp), None) => Some(lp.clone()),
+        (None, Some(rp)) => Some(rp.clone()),
+        (Some(lp), Some(rp)) => {
+            let (win, lose) = if local_wins { (lp, rp) } else { (rp, lp) };
+            Some(MediaPlaybackProgress {
+                position_seconds: win.position_seconds,
+                duration_seconds: lp.duration_seconds.max(rp.duration_seconds),
+                playback_rate: win.playback_rate,
+                subtitle_track: win
+                    .subtitle_track
+                    .clone()
+                    .or_else(|| lose.subtitle_track.clone()),
+                audio_track: win.audio_track.clone().or_else(|| lose.audio_track.clone()),
+                subtitle_offset_seconds: win
+                    .subtitle_offset_seconds
+                    .or(lose.subtitle_offset_seconds),
+                subtitle_asset_uri: win
+                    .subtitle_asset_uri
+                    .clone()
+                    .or_else(|| lose.subtitle_asset_uri.clone()),
+            })
+        }
+    }
+}
+
+pub fn merge_reader_progress_json(
+    base: Option<&str>,
+    local: &str,
+    remote: &str,
+    lm: (i64, &str),
+    rm: (i64, &str),
+) -> String {
     if local == remote {
-        return local.clone();
+        return local.to_string();
     }
     if let Some(b) = base {
         if local == b {
-            return remote.clone();
+            return remote.to_string();
         }
         if remote == b {
-            return local.clone();
+            return local.to_string();
         }
     }
-    let local_val = serde_json::to_value(local).unwrap_or(Value::Null);
-    let remote_val = serde_json::to_value(remote).unwrap_or(Value::Null);
-    let base_val = base.and_then(|b| serde_json::to_value(b).ok());
-
-    conflicts.push(SyncConflict {
-        id: format!("work_field:{}:{field_name}", ctx.work_uid),
-        kind: SyncConflictKind::MediaField,
-        entity_kind: "work".to_string(),
-        entity_uid: ctx.work_uid.to_string(),
-        work_uid: Some(ctx.work_uid.to_string()),
-        work_title: ctx.work_title.to_string(),
-        work_variant: ctx.work_variant.to_string(),
-        field_or_key: Some(field_name.to_string()),
-        base_value: base_val,
-        local_value: Some(local_val.clone()),
-        remote_value: Some(remote_val.clone()),
-        deleted_on: None,
-        duplicate_candidates: None,
-    });
-
-    let l_tie = serde_json::to_string(&local_val).unwrap_or_default();
-    let r_tie = serde_json::to_string(&remote_val).unwrap_or_default();
-    if lww_meta_wins(
-        ctx.local_meta.0,
-        ctx.local_meta.1,
-        &l_tie,
-        ctx.remote_meta.0,
-        ctx.remote_meta.1,
-        &r_tie,
-    ) {
-        local.clone()
-    } else {
-        remote.clone()
+    let l_empty = local.trim().is_empty() || local.trim() == "{}";
+    let r_empty = remote.trim().is_empty() || remote.trim() == "{}";
+    if l_empty && !r_empty {
+        return remote.to_string();
     }
+    if r_empty && !l_empty {
+        return local.to_string();
+    }
+
+    let bp = base.map(parse_unit_progress);
+    let lp = parse_unit_progress(local);
+    let rp = parse_unit_progress(remote);
+
+    let local_wins = progress_local_wins(&lp, &rp, lm, rm);
+    let (win, lose) = if local_wins { (&lp, &rp) } else { (&rp, &lp) };
+
+    let epub = merge_epub_progress(
+        bp.as_ref().and_then(|b| b.epub.as_ref()),
+        lp.epub.as_ref(),
+        rp.epub.as_ref(),
+        local_wins,
+        lp.updated_at,
+        rp.updated_at,
+        lm,
+        rm,
+    );
+    let manga = merge_manga_progress(lp.manga.as_ref(), rp.manga.as_ref(), local_wins);
+    let playback = merge_playback_progress(lp.playback.as_ref(), rp.playback.as_ref(), local_wins);
+
+    let mut extra_keys: BTreeSet<String> = BTreeSet::new();
+    if let Some(ref b) = bp {
+        extra_keys.extend(b.extra.keys().cloned());
+    }
+    extra_keys.extend(lp.extra.keys().cloned());
+    extra_keys.extend(rp.extra.keys().cloned());
+    let mut extra = BTreeMap::new();
+    for k in extra_keys {
+        let bv = bp.as_ref().and_then(|b| b.extra.get(&k)).cloned();
+        let lv = lp.extra.get(&k).cloned();
+        let rv = rp.extra.get(&k).cloned();
+        let chosen = if lv == rv {
+            lv
+        } else if bv.is_some() && lv == bv {
+            rv
+        } else if bv.is_some() && rv == bv {
+            lv
+        } else if bv.is_none() && lv.is_none() {
+            rv
+        } else if (bv.is_none() && rv.is_none()) || local_wins {
+            lv
+        } else {
+            rv
+        };
+        if let Some(v) = chosen {
+            extra.insert(k, v);
+        }
+    }
+
+    let merged = UnitReaderProgress {
+        schema_version: lp.schema_version.max(rp.schema_version),
+        active_surface: win
+            .active_surface
+            .clone()
+            .or_else(|| lose.active_surface.clone()),
+        percent_complete: win.percent_complete,
+        epub,
+        manga,
+        playback,
+        updated_at: lp.updated_at.max(rp.updated_at),
+        last_opened_at: match (lp.last_opened_at, rp.last_opened_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        },
+        extra,
+    };
+
+    serde_json::to_string(&merged).unwrap_or_else(|_| {
+        if local_wins {
+            local.to_string()
+        } else {
+            remote.to_string()
+        }
+    })
 }
 
 fn tag_unchanged(a: &TagSnapshot, b: &TagSnapshot) -> bool {
@@ -245,36 +526,17 @@ fn merge_tags(
 
         match (l, r) {
             (Some(lt), Some(rt)) => {
-                // Both sides have it; check if an ancient tombstone predates updates.
                 if let Some(tb) = &tomb {
-                    if lt.updated_at <= tb.deleted_at && rt.updated_at <= tb.deleted_at {
+                    if tb.deleted_at >= lt.updated_at && tb.deleted_at >= rt.updated_at {
                         continue;
                     }
                     tombstones.remove(&t_key);
                 }
                 let lm = (lt.updated_at, lt.updated_by_device_id.as_str());
                 let rm = (rt.updated_at, rt.updated_by_device_id.as_str());
-                let ns = merge_field_lww_no_conflict(
-                    b.map(|x| &x.namespace),
-                    &lt.namespace,
-                    &rt.namespace,
-                    lm,
-                    rm,
-                );
-                let name = merge_field_lww_no_conflict(
-                    b.map(|x| &x.name),
-                    &lt.name,
-                    &rt.name,
-                    lm,
-                    rm,
-                );
-                let color = merge_field_lww_no_conflict(
-                    b.map(|x| &x.color),
-                    &lt.color,
-                    &rt.color,
-                    lm,
-                    rm,
-                );
+                let ns = merge_field_lww(b.map(|x| &x.namespace), &lt.namespace, &rt.namespace, lm, rm);
+                let name = merge_field_lww(b.map(|x| &x.name), &lt.name, &rt.name, lm, rm);
+                let color = merge_field_lww(b.map(|x| &x.color), &lt.color, &rt.color, lm, rm);
                 let l_tie = serde_json::to_string(lt).unwrap_or_default();
                 let r_tie = serde_json::to_string(rt).unwrap_or_default();
                 let (updated_at, updated_by_device_id) =
@@ -297,14 +559,9 @@ fn merge_tags(
             }
             (Some(st), None) | (None, Some(st)) => {
                 if let Some(tb) = &tomb {
-                    let unchanged = match b {
-                        Some(bt) => tag_unchanged(st, bt),
-                        None => st.updated_at <= tb.deleted_at,
-                    };
-                    if unchanged || st.updated_at <= tb.deleted_at {
+                    if tb.deleted_at >= st.updated_at {
                         continue;
                     }
-                    // Edited after/over delete: LWW restores tag and drops stale tombstone.
                     tombstones.remove(&t_key);
                     raw_tags.insert(uid.clone(), st.clone());
                 } else if let Some(bt) = b {
@@ -382,7 +639,6 @@ fn merge_goals(
     local: &AggregateSnapshot,
     remote: &AggregateSnapshot,
     tombstones: &mut BTreeMap<String, TombstoneSnapshot>,
-    conflicts: &mut Vec<SyncConflict>,
 ) -> BTreeMap<String, GoalSnapshot> {
     let mut all_uids = BTreeSet::new();
     all_uids.extend(local.goals.keys().cloned());
@@ -394,54 +650,38 @@ fn merge_goals(
         let l = local.goals.get(&uid);
         let r = remote.goals.get(&uid);
         let t_key = tombstone_key("goal", &uid);
-        let tomb = tombstones.get(&t_key);
+        let tomb = tombstones.get(&t_key).cloned();
 
         match (l, r) {
             (Some(lg), Some(rg)) => {
-                if let Some(tb) = tomb {
-                    if lg.updated_at <= tb.deleted_at && rg.updated_at <= tb.deleted_at {
+                if let Some(tb) = &tomb {
+                    if tb.deleted_at >= lg.updated_at && tb.deleted_at >= rg.updated_at {
                         continue;
                     }
                     tombstones.remove(&t_key);
                 }
                 let lm = (lg.updated_at, lg.updated_by_device_id.as_str());
                 let rm = (rg.updated_at, rg.updated_by_device_id.as_str());
-                let name = merge_field_lww_no_conflict(
-                    b.map(|x| &x.name),
-                    &lg.name,
-                    &rg.name,
-                    lm,
-                    rm,
-                );
-                let metric_type = merge_field_lww_no_conflict(
+                let name = merge_field_lww(b.map(|x| &x.name), &lg.name, &rg.name, lm, rm);
+                let metric_type = merge_field_lww(
                     b.map(|x| &x.metric_type),
                     &lg.metric_type,
                     &rg.metric_type,
                     lm,
                     rm,
                 );
-                let target_value = merge_field_lww_no_conflict(
+                let target_value = merge_field_lww(
                     b.map(|x| &x.target_value),
                     &lg.target_value,
                     &rg.target_value,
                     lm,
                     rm,
                 );
-                let start_date = merge_field_lww_no_conflict(
-                    b.map(|x| &x.start_date),
-                    &lg.start_date,
-                    &rg.start_date,
-                    lm,
-                    rm,
-                );
-                let end_date = merge_field_lww_no_conflict(
-                    b.map(|x| &x.end_date),
-                    &lg.end_date,
-                    &rg.end_date,
-                    lm,
-                    rm,
-                );
-                let easy_days_json = merge_field_lww_no_conflict(
+                let start_date =
+                    merge_field_lww(b.map(|x| &x.start_date), &lg.start_date, &rg.start_date, lm, rm);
+                let end_date =
+                    merge_field_lww(b.map(|x| &x.end_date), &lg.end_date, &rg.end_date, lm, rm);
+                let easy_days_json = merge_field_lww(
                     b.map(|x| &x.easy_days_json),
                     &lg.easy_days_json,
                     &rg.easy_days_json,
@@ -472,50 +712,18 @@ fn merge_goals(
                 );
             }
             (Some(sg), None) | (None, Some(sg)) => {
-                let deleted_on = if l.is_some() { "remote" } else { "local" };
-                let modified = match (b, tomb) {
-                    (Some(bg), _) => !goal_unchanged(sg, bg),
-                    (None, Some(tb)) => sg.updated_at > tb.deleted_at,
-                    (None, None) => false,
-                };
-                if let Some(_tb) = tomb {
-                    if !modified {
+                if let Some(tb) = &tomb {
+                    if tb.deleted_at >= sg.updated_at {
                         continue;
                     }
-                    let sg_val = serde_json::to_value(sg).ok();
-                    conflicts.push(SyncConflict {
-                        id: format!("delete_vs_update:goal:{uid}"),
-                        kind: SyncConflictKind::DeleteVsUpdate,
-                        entity_kind: "goal".to_string(),
-                        entity_uid: uid.clone(),
-                        work_uid: None,
-                        work_title: sg.name.clone(),
-                        work_variant: String::new(),
-                        field_or_key: None,
-                        base_value: b.and_then(|bg| serde_json::to_value(bg).ok()),
-                        local_value: if l.is_some() { sg_val.clone() } else { None },
-                        remote_value: if r.is_some() { sg_val } else { None },
-                        deleted_on: Some(deleted_on.to_string()),
-                        duplicate_candidates: None,
-                    });
-                } else if modified {
-                    let sg_val = serde_json::to_value(sg).ok();
-                    conflicts.push(SyncConflict {
-                        id: format!("delete_vs_update:goal:{uid}"),
-                        kind: SyncConflictKind::DeleteVsUpdate,
-                        entity_kind: "goal".to_string(),
-                        entity_uid: uid.clone(),
-                        work_uid: None,
-                        work_title: sg.name.clone(),
-                        work_variant: String::new(),
-                        field_or_key: None,
-                        base_value: b.and_then(|bg| serde_json::to_value(bg).ok()),
-                        local_value: if l.is_some() { sg_val.clone() } else { None },
-                        remote_value: if r.is_some() { sg_val } else { None },
-                        deleted_on: Some(deleted_on.to_string()),
-                        duplicate_candidates: None,
-                    });
-                } else if b.is_none() && tomb.is_none() {
+                    tombstones.remove(&t_key);
+                    out.insert(uid, sg.clone());
+                } else if let Some(bg) = b {
+                    if goal_unchanged(sg, bg) {
+                        continue;
+                    }
+                    out.insert(uid, sg.clone());
+                } else {
                     out.insert(uid, sg.clone());
                 }
             }
@@ -554,8 +762,15 @@ fn merge_settings(
             (None, None) => {}
         }
     }
-    // Preserve remote opt-in credentials verbatim when this device has not opted in,
-    // so non-opted-in devices neither clobber local state nor wipe remote credentials.
+    // Preserve remote settings verbatim for any opt-in group disabled on this device
+    // so non-opted-in devices neither clobber local state nor wipe remote preferences/credentials.
+    if !settings_opts.sync_preferences {
+        for key in WHITELISTED_SYNC_SETTINGS {
+            if let Some(rs) = remote.settings.get(key) {
+                out.insert(key.to_string(), rs.clone());
+            }
+        }
+    }
     if !settings_opts.sync_media_servers {
         if let Some(rs) = remote.settings.get(OPT_IN_MEDIA_SERVERS_SETTING_KEY) {
             out.insert(OPT_IN_MEDIA_SERVERS_SETTING_KEY.to_string(), rs.clone());
@@ -569,7 +784,11 @@ fn merge_settings(
     out
 }
 
-fn work_unchanged(a: &WorkSnapshot, b: &WorkSnapshot, tag_uid_remap: &BTreeMap<String, String>) -> bool {
+fn work_unchanged(
+    a: &WorkSnapshot,
+    b: &WorkSnapshot,
+    tag_uid_remap: &BTreeMap<String, String>,
+) -> bool {
     let map_tags = |s: &BTreeSet<String>| -> BTreeSet<String> {
         s.iter()
             .map(|t| tag_uid_remap.get(t).cloned().unwrap_or_else(|| t.clone()))
@@ -605,6 +824,10 @@ fn unit_unchanged(a: &UnitSnapshot, b: &UnitSnapshot) -> bool {
         && a.tracking_status == b.tracking_status
         && a.media_asset_uri == b.media_asset_uri
         && a.media_asset_sha256 == b.media_asset_sha256
+        && a.media_asset_ext == b.media_asset_ext
+        && a.media_asset_size_bytes == b.media_asset_size_bytes
+        && a.mokuro_asset_sha256 == b.mokuro_asset_sha256
+        && a.mokuro_asset_size_bytes == b.mokuro_asset_size_bytes
         && a.reader_progress_json == b.reader_progress_json
 }
 
@@ -656,22 +879,153 @@ fn merge_unit_pair(
     UnitSnapshot {
         uid: l.uid.clone(),
         work_uid: l.work_uid.clone(),
-        unit_kind: merge_field_lww_no_conflict(base.map(|x| &x.unit_kind), &l.unit_kind, &r.unit_kind, lm, rm),
-        sort_index: merge_field_lww_no_conflict(base.map(|x| &x.sort_index), &l.sort_index, &r.sort_index, lm, rm),
-        number_label: merge_field_lww_no_conflict(base.map(|x| &x.number_label), &l.number_label, &r.number_label, lm, rm),
-        title: merge_field_lww_no_conflict(base.map(|x| &x.title), &l.title, &r.title, lm, rm),
-        character_count: merge_field_lww_no_conflict(base.map(|x| &x.character_count), &l.character_count, &r.character_count, lm, rm),
-        page_count: merge_field_lww_no_conflict(base.map(|x| &x.page_count), &l.page_count, &r.page_count, lm, rm),
-        duration_seconds: merge_field_lww_no_conflict(base.map(|x| &x.duration_seconds), &l.duration_seconds, &r.duration_seconds, lm, rm),
-        cover_blob_sha256: merge_field_lww_no_conflict(base.map(|x| &x.cover_blob_sha256), &l.cover_blob_sha256, &r.cover_blob_sha256, lm, rm),
-        tracking_status: merge_field_lww_no_conflict(base.map(|x| &x.tracking_status), &l.tracking_status, &r.tracking_status, lm, rm),
-        media_asset_uri: merge_field_lww_no_conflict(base.map(|x| &x.media_asset_uri), &l.media_asset_uri, &r.media_asset_uri, lm, rm),
-        media_asset_sha256: merge_field_lww_no_conflict(base.map(|x| &x.media_asset_sha256), &l.media_asset_sha256, &r.media_asset_sha256, lm, rm),
-        reader_progress_json: merge_field_lww_no_conflict(base.map(|x| &x.reader_progress_json), &l.reader_progress_json, &r.reader_progress_json, lm, rm),
+        unit_kind: merge_field_lww(base.map(|x| &x.unit_kind), &l.unit_kind, &r.unit_kind, lm, rm),
+        sort_index: merge_field_lww(base.map(|x| &x.sort_index), &l.sort_index, &r.sort_index, lm, rm),
+        number_label: merge_field_lww(
+            base.map(|x| &x.number_label),
+            &l.number_label,
+            &r.number_label,
+            lm,
+            rm,
+        ),
+        title: merge_field_lww(base.map(|x| &x.title), &l.title, &r.title, lm, rm),
+        character_count: merge_field_lww(
+            base.map(|x| &x.character_count),
+            &l.character_count,
+            &r.character_count,
+            lm,
+            rm,
+        ),
+        page_count: merge_field_lww(
+            base.map(|x| &x.page_count),
+            &l.page_count,
+            &r.page_count,
+            lm,
+            rm,
+        ),
+        duration_seconds: merge_field_lww(
+            base.map(|x| &x.duration_seconds),
+            &l.duration_seconds,
+            &r.duration_seconds,
+            lm,
+            rm,
+        ),
+        cover_blob_sha256: merge_option_lww(
+            base.map(|x| &x.cover_blob_sha256),
+            &l.cover_blob_sha256,
+            &r.cover_blob_sha256,
+            lm,
+            rm,
+        ),
+        tracking_status: merge_field_lww(
+            base.map(|x| &x.tracking_status),
+            &l.tracking_status,
+            &r.tracking_status,
+            lm,
+            rm,
+        ),
+        media_asset_uri: merge_option_lww(
+            base.map(|x| &x.media_asset_uri),
+            &l.media_asset_uri,
+            &r.media_asset_uri,
+            lm,
+            rm,
+        ),
+        media_asset_sha256: merge_option_lww(
+            base.map(|x| &x.media_asset_sha256),
+            &l.media_asset_sha256,
+            &r.media_asset_sha256,
+            lm,
+            rm,
+        ),
+        media_asset_ext: merge_option_lww(
+            base.map(|x| &x.media_asset_ext),
+            &l.media_asset_ext,
+            &r.media_asset_ext,
+            lm,
+            rm,
+        ),
+        media_asset_size_bytes: merge_option_lww(
+            base.map(|x| &x.media_asset_size_bytes),
+            &l.media_asset_size_bytes,
+            &r.media_asset_size_bytes,
+            lm,
+            rm,
+        ),
+        mokuro_asset_sha256: merge_option_lww(
+            base.map(|x| &x.mokuro_asset_sha256),
+            &l.mokuro_asset_sha256,
+            &r.mokuro_asset_sha256,
+            lm,
+            rm,
+        ),
+        mokuro_asset_size_bytes: merge_option_lww(
+            base.map(|x| &x.mokuro_asset_size_bytes),
+            &l.mokuro_asset_size_bytes,
+            &r.mokuro_asset_size_bytes,
+            lm,
+            rm,
+        ),
+        reader_progress_json: merge_reader_progress_json(
+            base.map(|x| x.reader_progress_json.as_str()),
+            &l.reader_progress_json,
+            &r.reader_progress_json,
+            lm,
+            rm,
+        ),
         created_at: l.created_at.min(r.created_at),
         updated_at,
         updated_by_device_id,
     }
+}
+
+fn merge_duplicate_unit_into_target(target: &mut UnitSnapshot, loser: &UnitSnapshot) {
+    let target_uid = target.uid.clone();
+    let target_work_uid = target.work_uid.clone();
+    let mut merged = merge_unit_pair(None, target, loser);
+    merged.uid = target_uid;
+    merged.work_uid = target_work_uid;
+    merged.character_count = target.character_count.max(loser.character_count);
+    merged.page_count = target.page_count.max(loser.page_count);
+    merged.duration_seconds = target.duration_seconds.max(loser.duration_seconds);
+    if merged.cover_blob_sha256.is_none() {
+        merged.cover_blob_sha256 = target
+            .cover_blob_sha256
+            .clone()
+            .or_else(|| loser.cover_blob_sha256.clone());
+    }
+    if merged.media_asset_uri.is_none() {
+        merged.media_asset_uri = target
+            .media_asset_uri
+            .clone()
+            .or_else(|| loser.media_asset_uri.clone());
+    }
+    if merged.media_asset_sha256.is_none() {
+        merged.media_asset_sha256 = target
+            .media_asset_sha256
+            .clone()
+            .or_else(|| loser.media_asset_sha256.clone());
+    }
+    if merged.media_asset_ext.is_none() {
+        merged.media_asset_ext = target
+            .media_asset_ext
+            .clone()
+            .or_else(|| loser.media_asset_ext.clone());
+    }
+    if merged.media_asset_size_bytes.is_none() {
+        merged.media_asset_size_bytes = target.media_asset_size_bytes.or(loser.media_asset_size_bytes);
+    }
+    if merged.mokuro_asset_sha256.is_none() {
+        merged.mokuro_asset_sha256 = target
+            .mokuro_asset_sha256
+            .clone()
+            .or_else(|| loser.mokuro_asset_sha256.clone());
+    }
+    if merged.mokuro_asset_size_bytes.is_none() {
+        merged.mokuro_asset_size_bytes =
+            target.mokuro_asset_size_bytes.or(loser.mokuro_asset_size_bytes);
+    }
+    *target = merged;
 }
 
 fn deduplicate_work_units(
@@ -691,32 +1045,10 @@ fn deduplicate_work_units(
 
     let mut out = BTreeMap::new();
     for (_, mut list) in groups {
-        list.sort_by(|a, b| {
-            (
-                Reverse(a.updated_at),
-                Reverse(a.updated_by_device_id.as_str()),
-                a.uid.as_str(),
-            )
-                .cmp(&(
-                    Reverse(b.updated_at),
-                    Reverse(b.updated_by_device_id.as_str()),
-                    b.uid.as_str(),
-                ))
-        });
+        list.sort_by(|a, b| (a.created_at, a.uid.as_str()).cmp(&(b.created_at, b.uid.as_str())));
         let mut winner = list.remove(0);
         for loser in list {
-            winner.character_count = winner.character_count.max(loser.character_count);
-            winner.page_count = winner.page_count.max(loser.page_count);
-            winner.duration_seconds = winner.duration_seconds.max(loser.duration_seconds);
-            if winner.cover_blob_sha256.is_none() {
-                winner.cover_blob_sha256 = loser.cover_blob_sha256.clone();
-            }
-            if winner.media_asset_uri.is_none() {
-                winner.media_asset_uri = loser.media_asset_uri.clone();
-            }
-            if winner.media_asset_sha256.is_none() {
-                winner.media_asset_sha256 = loser.media_asset_sha256.clone();
-            }
+            merge_duplicate_unit_into_target(&mut winner, &loser);
             uid_remap
                 .unit_uid_map
                 .insert(loser.uid.clone(), winner.uid.clone());
@@ -773,7 +1105,6 @@ struct WorkPairMergeCtx<'a> {
     surviving_tags: &'a BTreeMap<String, TagSnapshot>,
     tag_uid_remap: &'a BTreeMap<String, String>,
     tombstones: &'a mut BTreeMap<String, TombstoneSnapshot>,
-    conflicts: &'a mut Vec<SyncConflict>,
     uid_remap: &'a mut EntityUidRemap,
 }
 
@@ -786,122 +1117,60 @@ fn merge_work_pair(
     let surviving_tags = ctx.surviving_tags;
     let tag_uid_remap = ctx.tag_uid_remap;
     let tombstones = &mut *ctx.tombstones;
-    let conflicts = &mut *ctx.conflicts;
     let uid_remap = &mut *ctx.uid_remap;
 
     let lm = (lw.updated_at, lw.updated_by_device_id.as_str());
     let rm = (rw.updated_at, rw.updated_by_device_id.as_str());
-    let uid = lw.uid.as_str();
 
-    let title = merge_work_scalar_field(
-        &ScalarMergeCtx {
-            work_uid: uid,
-            work_title: &lw.title,
-            work_variant: &lw.variant,
-            local_meta: lm,
-            remote_meta: rm,
-        },
-        "title",
-        base.map(|x| &x.title),
-        &lw.title,
-        &rw.title,
-        conflicts,
-    );
-    let variant = merge_work_scalar_field(
-        &ScalarMergeCtx {
-            work_uid: uid,
-            work_title: &title,
-            work_variant: &lw.variant,
-            local_meta: lm,
-            remote_meta: rm,
-        },
-        "variant",
-        base.map(|x| &x.variant),
-        &lw.variant,
-        &rw.variant,
-        conflicts,
-    );
-    let field_ctx = ScalarMergeCtx {
-        work_uid: uid,
-        work_title: &title,
-        work_variant: &variant,
-        local_meta: lm,
-        remote_meta: rm,
-    };
-    let category = merge_work_scalar_field(
-        &field_ctx,
-        "category",
-        base.map(|x| &x.category),
-        &lw.category,
-        &rw.category,
-        conflicts,
-    );
-    let subcategory = merge_work_scalar_field(
-        &field_ctx,
-        "subcategory",
+    let title = merge_field_lww(base.map(|x| &x.title), &lw.title, &rw.title, lm, rm);
+    let variant = merge_field_lww(base.map(|x| &x.variant), &lw.variant, &rw.variant, lm, rm);
+    let category = merge_field_lww(base.map(|x| &x.category), &lw.category, &rw.category, lm, rm);
+    let subcategory = merge_field_lww(
         base.map(|x| &x.subcategory),
         &lw.subcategory,
         &rw.subcategory,
-        conflicts,
+        lm,
+        rm,
     );
-    let status = merge_work_scalar_field(
-        &field_ctx,
-        "status",
-        base.map(|x| &x.status),
-        &lw.status,
-        &rw.status,
-        conflicts,
-    );
-    let tracking_status = merge_work_scalar_field(
-        &field_ctx,
-        "tracking_status",
+    let status = merge_field_lww(base.map(|x| &x.status), &lw.status, &rw.status, lm, rm);
+    let tracking_status = merge_field_lww(
         base.map(|x| &x.tracking_status),
         &lw.tracking_status,
         &rw.tracking_status,
-        conflicts,
+        lm,
+        rm,
     );
-    let language = merge_work_scalar_field(
-        &field_ctx,
-        "language",
-        base.map(|x| &x.language),
-        &lw.language,
-        &rw.language,
-        conflicts,
-    );
-    let description = merge_work_scalar_field(
-        &field_ctx,
-        "description",
+    let language = merge_field_lww(base.map(|x| &x.language), &lw.language, &rw.language, lm, rm);
+    let description = merge_field_lww(
         base.map(|x| &x.description),
         &lw.description,
         &rw.description,
-        conflicts,
+        lm,
+        rm,
     );
-    let cover_blob_sha256 = merge_work_scalar_field(
-        &field_ctx,
-        "cover_blob_sha256",
+    let cover_blob_sha256 = merge_option_lww(
         base.map(|x| &x.cover_blob_sha256),
         &lw.cover_blob_sha256,
         &rw.cover_blob_sha256,
-        conflicts,
+        lm,
+        rm,
     );
-    let character_count_target = merge_work_scalar_field(
-        &field_ctx,
-        "character_count_target",
+    let character_count_target = merge_field_lww(
         base.map(|x| &x.character_count_target),
         &lw.character_count_target,
         &rw.character_count_target,
-        conflicts,
+        lm,
+        rm,
     );
-    let unit_count_target = merge_work_scalar_field(
-        &field_ctx,
-        "unit_count_target",
+    let unit_count_target = merge_field_lww(
         base.map(|x| &x.unit_count_target),
         &lw.unit_count_target,
         &rw.unit_count_target,
-        conflicts,
+        lm,
+        rm,
     );
 
-    // Extra data key-by-key 3-way merge
+    // Extra data key-by-key 3-way deterministic LWW merge
     let mut extra_keys = BTreeSet::new();
     if let Some(b) = base {
         extra_keys.extend(b.extra_data.keys().cloned());
@@ -925,24 +1194,15 @@ fn merge_work_pair(
         } else if bv.is_none() && rv.is_none() {
             lv
         } else {
-            conflicts.push(SyncConflict {
-                id: format!("extra_data:{uid}:{k}"),
-                kind: SyncConflictKind::ExtraDataEntry,
-                entity_kind: "work".to_string(),
-                entity_uid: uid.to_string(),
-                work_uid: Some(uid.to_string()),
-                work_title: title.clone(),
-                work_variant: variant.clone(),
-                field_or_key: Some(k.clone()),
-                base_value: bv.map(Value::String),
-                local_value: lv.clone().map(Value::String),
-                remote_value: rv.clone().map(Value::String),
-                deleted_on: None,
-                duplicate_candidates: None,
-            });
-            let l_tie = lv.as_deref().unwrap_or("");
-            let r_tie = rv.as_deref().unwrap_or("");
-            if lww_meta_wins(lm.0, lm.1, l_tie, rm.0, rm.1, r_tie) {
+            let l_tie = lv
+                .as_ref()
+                .map(|s| format!("1:{s}"))
+                .unwrap_or_else(|| "0:".to_string());
+            let r_tie = rv
+                .as_ref()
+                .map(|s| format!("1:{s}"))
+                .unwrap_or_else(|| "0:".to_string());
+            if lww_meta_wins(lm.0, lm.1, &l_tie, rm.0, rm.1, &r_tie) {
                 lv
             } else {
                 rv
@@ -993,7 +1253,7 @@ fn merge_work_pair(
         match (lu, ru) {
             (Some(l_unit), Some(r_unit)) => {
                 if let Some(tb) = &tomb {
-                    if l_unit.updated_at <= tb.deleted_at && r_unit.updated_at <= tb.deleted_at {
+                    if tb.deleted_at >= l_unit.updated_at && tb.deleted_at >= r_unit.updated_at {
                         continue;
                     }
                     tombstones.remove(&t_key);
@@ -1001,50 +1261,18 @@ fn merge_work_pair(
                 raw_units.insert(u_uid.clone(), merge_unit_pair(bu, l_unit, r_unit));
             }
             (Some(su), None) | (None, Some(su)) => {
-                let deleted_on = if lu.is_some() { "remote" } else { "local" };
-                let modified = match (bu, &tomb) {
-                    (Some(b_u), _) => !unit_unchanged(su, b_u),
-                    (None, Some(tb)) => su.updated_at > tb.deleted_at,
-                    (None, None) => false,
-                };
-                if tomb.is_some() {
-                    if !modified {
+                if let Some(tb) = &tomb {
+                    if tb.deleted_at >= su.updated_at {
                         continue;
                     }
-                    let su_val = serde_json::to_value(su).ok();
-                    conflicts.push(SyncConflict {
-                        id: format!("delete_vs_update:unit:{u_uid}"),
-                        kind: SyncConflictKind::DeleteVsUpdate,
-                        entity_kind: "unit".to_string(),
-                        entity_uid: u_uid.clone(),
-                        work_uid: Some(uid.to_string()),
-                        work_title: format!("{title} — {}", su.number_label),
-                        work_variant: variant.clone(),
-                        field_or_key: None,
-                        base_value: bu.and_then(|x| serde_json::to_value(x).ok()),
-                        local_value: if lu.is_some() { su_val.clone() } else { None },
-                        remote_value: if ru.is_some() { su_val } else { None },
-                        deleted_on: Some(deleted_on.to_string()),
-                        duplicate_candidates: None,
-                    });
-                } else if modified {
-                    let su_val = serde_json::to_value(su).ok();
-                    conflicts.push(SyncConflict {
-                        id: format!("delete_vs_update:unit:{u_uid}"),
-                        kind: SyncConflictKind::DeleteVsUpdate,
-                        entity_kind: "unit".to_string(),
-                        entity_uid: u_uid.clone(),
-                        work_uid: Some(uid.to_string()),
-                        work_title: format!("{title} — {}", su.number_label),
-                        work_variant: variant.clone(),
-                        field_or_key: None,
-                        base_value: bu.and_then(|x| serde_json::to_value(x).ok()),
-                        local_value: if lu.is_some() { su_val.clone() } else { None },
-                        remote_value: if ru.is_some() { su_val } else { None },
-                        deleted_on: Some(deleted_on.to_string()),
-                        duplicate_candidates: None,
-                    });
-                } else if bu.is_none() {
+                    tombstones.remove(&t_key);
+                    raw_units.insert(u_uid.clone(), su.clone());
+                } else if let Some(b_u) = bu {
+                    if unit_unchanged(su, b_u) {
+                        continue;
+                    }
+                    raw_units.insert(u_uid.clone(), su.clone());
+                } else {
                     raw_units.insert(u_uid.clone(), su.clone());
                 }
             }
@@ -1068,7 +1296,7 @@ fn merge_work_pair(
         let chosen = match (ls, rs) {
             (Some(l_s), Some(r_s)) => {
                 if let Some(tb) = &tomb {
-                    if l_s.updated_at <= tb.deleted_at && r_s.updated_at <= tb.deleted_at {
+                    if tb.deleted_at >= l_s.updated_at && tb.deleted_at >= r_s.updated_at {
                         None
                     } else {
                         tombstones.remove(&t_key);
@@ -1079,32 +1307,19 @@ fn merge_work_pair(
                 }
             }
             (Some(ss), None) | (None, Some(ss)) => {
-                let deleted_on = if ls.is_some() { "remote" } else { "local" };
-                let modified = match (bs, &tomb) {
-                    (Some(b_s), _) => !session_unchanged(ss, b_s),
-                    (None, Some(tb)) => ss.updated_at > tb.deleted_at,
-                    (None, None) => false,
-                };
-                if tomb.is_some() || modified {
-                    if modified {
-                        let ss_val = serde_json::to_value(ss).ok();
-                        conflicts.push(SyncConflict {
-                            id: format!("delete_vs_update:session:{s_uid}"),
-                            kind: SyncConflictKind::DeleteVsUpdate,
-                            entity_kind: "session".to_string(),
-                            entity_uid: s_uid.clone(),
-                            work_uid: Some(uid.to_string()),
-                            work_title: format!("{title} ({})", ss.anchor_date),
-                            work_variant: variant.clone(),
-                            field_or_key: None,
-                            base_value: bs.and_then(|x| serde_json::to_value(x).ok()),
-                            local_value: if ls.is_some() { ss_val.clone() } else { None },
-                            remote_value: if rs.is_some() { ss_val } else { None },
-                            deleted_on: Some(deleted_on.to_string()),
-                            duplicate_candidates: None,
-                        });
+                if let Some(tb) = &tomb {
+                    if tb.deleted_at >= ss.updated_at {
+                        None
+                    } else {
+                        tombstones.remove(&t_key);
+                        Some(ss.clone())
                     }
-                    None
+                } else if let Some(b_s) = bs {
+                    if session_unchanged(ss, b_s) {
+                        None
+                    } else {
+                        Some(ss.clone())
+                    }
                 } else {
                     Some(ss.clone())
                 }
@@ -1139,7 +1354,7 @@ fn merge_work_pair(
         let chosen = match (lms, rms) {
             (Some(l_m), Some(r_m)) => {
                 if let Some(tb) = &tomb {
-                    if l_m.updated_at <= tb.deleted_at && r_m.updated_at <= tb.deleted_at {
+                    if tb.deleted_at >= l_m.updated_at && tb.deleted_at >= r_m.updated_at {
                         None
                     } else {
                         tombstones.remove(&t_key);
@@ -1150,32 +1365,19 @@ fn merge_work_pair(
                 }
             }
             (Some(sm), None) | (None, Some(sm)) => {
-                let deleted_on = if lms.is_some() { "remote" } else { "local" };
-                let modified = match (bm, &tomb) {
-                    (Some(b_m), _) => !milestone_unchanged(sm, b_m),
-                    (None, Some(tb)) => sm.updated_at > tb.deleted_at,
-                    (None, None) => false,
-                };
-                if tomb.is_some() || modified {
-                    if modified {
-                        let sm_val = serde_json::to_value(sm).ok();
-                        conflicts.push(SyncConflict {
-                            id: format!("delete_vs_update:milestone:{m_uid}"),
-                            kind: SyncConflictKind::DeleteVsUpdate,
-                            entity_kind: "milestone".to_string(),
-                            entity_uid: m_uid.clone(),
-                            work_uid: Some(uid.to_string()),
-                            work_title: format!("{title} — {}", sm.name),
-                            work_variant: variant.clone(),
-                            field_or_key: None,
-                            base_value: bm.and_then(|x| serde_json::to_value(x).ok()),
-                            local_value: if lms.is_some() { sm_val.clone() } else { None },
-                            remote_value: if rms.is_some() { sm_val } else { None },
-                            deleted_on: Some(deleted_on.to_string()),
-                            duplicate_candidates: None,
-                        });
+                if let Some(tb) = &tomb {
+                    if tb.deleted_at >= sm.updated_at {
+                        None
+                    } else {
+                        tombstones.remove(&t_key);
+                        Some(sm.clone())
                     }
-                    None
+                } else if let Some(b_m) = bm {
+                    if milestone_unchanged(sm, b_m) {
+                        None
+                    } else {
+                        Some(sm.clone())
+                    }
                 } else {
                     Some(sm.clone())
                 }
@@ -1247,310 +1449,25 @@ pub fn recompute_cover_blobs(snapshot: &mut AggregateSnapshot) {
     snapshot.cover_blobs = covers;
 }
 
-pub fn detect_duplicate_work_conflicts(
-    works: &BTreeMap<String, WorkSnapshot>,
-    local: &AggregateSnapshot,
-    remote: &AggregateSnapshot,
-) -> Vec<SyncConflict> {
-    let mut by_identity: BTreeMap<(String, String), Vec<&WorkSnapshot>> = BTreeMap::new();
-    for w in works.values() {
-        let key = (
-            w.title.trim().to_lowercase(),
-            w.variant.trim().to_lowercase(),
-        );
-        by_identity.entry(key).or_default().push(w);
-    }
-
-    let mut conflicts = Vec::new();
-    for ((norm_title, norm_variant), mut list) in by_identity {
-        if list.len() < 2 {
-            continue;
-        }
-        list.sort_by(|a, b| a.uid.cmp(&b.uid));
-        let first = list[0];
-        for (pair_idx, other) in list.into_iter().skip(1).enumerate() {
-            // Identify which entry originated on local vs remote when possible.
-            let first_on_local = local.works.contains_key(&first.uid) && !remote.works.contains_key(&first.uid);
-            let other_on_local = local.works.contains_key(&other.uid) && !remote.works.contains_key(&other.uid);
-            let (local_w, remote_w) = if other_on_local && !first_on_local {
-                (other, first)
-            } else {
-                (first, other)
-            };
-
-            let suffix = if pair_idx == 0 {
-                String::new()
-            } else {
-                format!(":{pair_idx}")
-            };
-            conflicts.push(SyncConflict {
-                id: format!("duplicate_work:{norm_title}:{norm_variant}{suffix}"),
-                kind: SyncConflictKind::DuplicateWorkIdentity,
-                entity_kind: "work".to_string(),
-                entity_uid: local_w.uid.clone(),
-                work_uid: Some(local_w.uid.clone()),
-                work_title: local_w.title.clone(),
-                work_variant: local_w.variant.clone(),
-                field_or_key: None,
-                base_value: None,
-                local_value: Some(json!({
-                    "workUid": local_w.uid,
-                    "unitsCount": local_w.units.len(),
-                    "sessionsCount": local_w.sessions.len(),
-                })),
-                remote_value: Some(json!({
-                    "workUid": remote_w.uid,
-                    "unitsCount": remote_w.units.len(),
-                    "sessionsCount": remote_w.sessions.len(),
-                })),
-                deleted_on: None,
-                duplicate_candidates: Some(SyncDuplicateWorkPair {
-                    local_work_uid: local_w.uid.clone(),
-                    remote_work_uid: remote_w.uid.clone(),
-                    title: local_w.title.clone(),
-                    variant: local_w.variant.clone(),
-                    local_units_count: local_w.units.len(),
-                    remote_units_count: remote_w.units.len(),
-                    local_sessions_count: local_w.sessions.len(),
-                    remote_sessions_count: remote_w.sessions.len(),
-                }),
-            });
-        }
-    }
-    conflicts
-}
-
-pub fn three_way_merge(
-    base: Option<&AggregateSnapshot>,
-    local: &AggregateSnapshot,
-    remote: &AggregateSnapshot,
-) -> MergeOutcome {
-    three_way_merge_with_options(base, local, remote, SyncSettingsOptions::default())
-}
-
-pub fn three_way_merge_with_options(
-    base: Option<&AggregateSnapshot>,
-    local: &AggregateSnapshot,
-    remote: &AggregateSnapshot,
-    settings_opts: SyncSettingsOptions,
-) -> MergeOutcome {
-    let mut tombstones: BTreeMap<String, TombstoneSnapshot> = BTreeMap::new();
-    for (k, t) in local.sync_tombstones.iter().chain(remote.sync_tombstones.iter()) {
-        match tombstones.get(k) {
-            Some(existing)
-                if (existing.deleted_at, existing.deleted_by_device_id.as_str())
-                    >= (t.deleted_at, t.deleted_by_device_id.as_str()) => {}
-            _ => {
-                tombstones.insert(k.clone(), t.clone());
-            }
-        }
-    }
-
-    let (tags, tag_uid_remap) = merge_tags(base, local, remote, &mut tombstones);
-    let mut conflicts = Vec::new();
-    let goals = merge_goals(base, local, remote, &mut tombstones, &mut conflicts);
-    let settings = merge_settings(local, remote, settings_opts);
-
-    let mut uid_remap = EntityUidRemap::default();
-
-    // Normalize single-side works' tag_uids and filter out deleted child units/sessions/milestones.
-    let mut all_work_uids = BTreeSet::new();
-    all_work_uids.extend(local.works.keys().cloned());
-    all_work_uids.extend(remote.works.keys().cloned());
-
-    let mut works = BTreeMap::new();
-    for w_uid in all_work_uids {
-        let bw = base.and_then(|s| s.works.get(&w_uid));
-        let lw = local.works.get(&w_uid);
-        let rw = remote.works.get(&w_uid);
-        let t_key = tombstone_key("work", &w_uid);
-        let tomb = tombstones.get(&t_key).cloned();
-
-        match (lw, rw) {
-            (Some(l_work), Some(r_work)) => {
-                if let Some(tb) = &tomb {
-                    if l_work.updated_at <= tb.deleted_at && r_work.updated_at <= tb.deleted_at {
-                        continue;
-                    }
-                    tombstones.remove(&t_key);
-                }
-                let merged_w = merge_work_pair(
-                    bw,
-                    l_work,
-                    r_work,
-                    &mut WorkPairMergeCtx {
-                        surviving_tags: &tags,
-                        tag_uid_remap: &tag_uid_remap,
-                        tombstones: &mut tombstones,
-                        conflicts: &mut conflicts,
-                        uid_remap: &mut uid_remap,
-                    },
-                );
-                works.insert(w_uid, merged_w);
-            }
-            (Some(sw), None) | (None, Some(sw)) => {
-                let deleted_on = if lw.is_some() { "remote" } else { "local" };
-                let modified = match (bw, &tomb) {
-                    (Some(b_w), _) => !work_unchanged(sw, b_w, &tag_uid_remap),
-                    (None, Some(tb)) => sw.updated_at > tb.deleted_at,
-                    (None, None) => false,
-                };
-                if tomb.is_some() || modified {
-                    if modified {
-                        conflicts.push(SyncConflict {
-                            id: format!("delete_vs_update:work:{w_uid}"),
-                            kind: SyncConflictKind::DeleteVsUpdate,
-                            entity_kind: "work".to_string(),
-                            entity_uid: w_uid.clone(),
-                            work_uid: Some(w_uid.clone()),
-                            work_title: sw.title.clone(),
-                            work_variant: sw.variant.clone(),
-                            field_or_key: None,
-                            base_value: bw.map(|b| json!({
-                                "title": b.title,
-                                "variant": b.variant,
-                                "status": b.status,
-                                "trackingStatus": b.tracking_status,
-                                "unitsCount": b.units.len(),
-                                "sessionsCount": b.sessions.len(),
-                            })),
-                            local_value: if lw.is_some() {
-                                Some(json!({
-                                    "title": sw.title,
-                                    "variant": sw.variant,
-                                    "status": sw.status,
-                                    "trackingStatus": sw.tracking_status,
-                                    "unitsCount": sw.units.len(),
-                                    "sessionsCount": sw.sessions.len(),
-                                }))
-                            } else {
-                                None
-                            },
-                            remote_value: if rw.is_some() {
-                                Some(json!({
-                                    "title": sw.title,
-                                    "variant": sw.variant,
-                                    "status": sw.status,
-                                    "trackingStatus": sw.tracking_status,
-                                    "unitsCount": sw.units.len(),
-                                    "sessionsCount": sw.sessions.len(),
-                                }))
-                            } else {
-                                None
-                            },
-                            deleted_on: Some(deleted_on.to_string()),
-                            duplicate_candidates: None,
-                        });
-                    }
-                } else {
-                    let mut clean = sw.clone();
-                    clean.tag_uids = clean
-                        .tag_uids
-                        .iter()
-                        .map(|t| tag_uid_remap.get(t).cloned().unwrap_or_else(|| t.clone()))
-                        .filter(|t| tags.contains_key(t))
-                        .collect();
-                    // Prune children that already have active tombstones newer than the child.
-                    clean.units.retain(|u_uid, u| {
-                        tombstones
-                            .get(&tombstone_key("unit", u_uid))
-                            .is_none_or(|tb| u.updated_at > tb.deleted_at)
-                    });
-                    clean.sessions.retain(|s_uid, s| {
-                        tombstones
-                            .get(&tombstone_key("session", s_uid))
-                            .is_none_or(|tb| s.updated_at > tb.deleted_at)
-                    });
-                    clean.milestones.retain(|m_uid, m| {
-                        tombstones
-                            .get(&tombstone_key("milestone", m_uid))
-                            .is_none_or(|tb| m.updated_at > tb.deleted_at)
-                    });
-                    works.insert(w_uid, clean);
+pub fn recompute_media_blobs(snapshot: &mut AggregateSnapshot) {
+    let mut referenced = BTreeSet::new();
+    for work in snapshot.works.values() {
+        for unit in work.units.values() {
+            if let Some(ref sha) = unit.media_asset_sha256 {
+                if !sha.is_empty() {
+                    referenced.insert(sha.clone());
                 }
             }
-            (None, None) => {}
+            if let Some(ref msha) = unit.mokuro_asset_sha256 {
+                if !msha.is_empty() {
+                    referenced.insert(msha.clone());
+                }
+            }
         }
     }
-
-    conflicts.extend(detect_duplicate_work_conflicts(&works, local, remote));
-
-    let mut event_chunk_index = BTreeMap::new();
-    for (k, v) in local
-        .event_chunk_index
-        .iter()
-        .chain(remote.event_chunk_index.iter())
-    {
-        event_chunk_index.insert(k.clone(), v.clone());
-    }
-
-    let mut merged = AggregateSnapshot {
-        protocol_version: super::snapshot::SYNC_PROTOCOL_VERSION,
-        db_schema_version: crate::db::schema::CURRENT_SCHEMA_VERSION,
-        works,
-        tags,
-        goals,
-        settings,
-        sync_tombstones: tombstones,
-        cover_blobs: BTreeSet::new(),
-        event_chunk_index,
-    };
-    recompute_cover_blobs(&mut merged);
-
-    MergeOutcome {
-        merged,
-        conflicts,
-        uid_remap,
-    }
-}
-
-fn find_surviving_work<'a>(
-    snapshot: &'a AggregateSnapshot,
-    uid_remap: &EntityUidRemap,
-    work_uid: &str,
-) -> Option<&'a WorkSnapshot> {
-    let resolved = uid_remap.resolve_work(work_uid);
-    snapshot.works.get(resolved).or_else(|| snapshot.works.get(work_uid))
-}
-
-fn find_surviving_work_mut<'a>(
-    snapshot: &'a mut AggregateSnapshot,
-    uid_remap: &EntityUidRemap,
-    work_uid: &str,
-) -> Option<&'a mut WorkSnapshot> {
-    let resolved = uid_remap.resolve_work(work_uid).to_string();
-    if snapshot.works.contains_key(&resolved) {
-        snapshot.works.get_mut(&resolved)
-    } else {
-        snapshot.works.get_mut(work_uid)
-    }
-}
-
-fn apply_work_field_value(
-    work: &mut WorkSnapshot,
-    field: &str,
-    src_work: &WorkSnapshot,
-) -> Result<(), SyncError> {
-    match field {
-        "title" => work.title = src_work.title.clone(),
-        "variant" => work.variant = src_work.variant.clone(),
-        "category" => work.category = src_work.category,
-        "subcategory" => work.subcategory = src_work.subcategory.clone(),
-        "status" => work.status = src_work.status,
-        "tracking_status" => work.tracking_status = src_work.tracking_status,
-        "language" => work.language = src_work.language.clone(),
-        "description" => work.description = src_work.description.clone(),
-        "cover_blob_sha256" => work.cover_blob_sha256 = src_work.cover_blob_sha256.clone(),
-        "character_count_target" => work.character_count_target = src_work.character_count_target,
-        "unit_count_target" => work.unit_count_target = src_work.unit_count_target,
-        other => {
-            return Err(SyncError::Validation(format!(
-                "Unknown conflicted work field '{other}'"
-            )));
-        }
-    }
-    work.updated_at = work.updated_at.max(src_work.updated_at).max(Utc::now().timestamp_millis());
-    Ok(())
+    snapshot
+        .media_blobs
+        .retain(|sha, _| referenced.contains(sha));
 }
 
 fn merge_two_works_into_canonical(
@@ -1560,6 +1477,8 @@ fn merge_two_works_into_canonical(
     uid_remap: &mut EntityUidRemap,
 ) {
     let retired_uid = retired.uid.clone();
+    let cm = (canonical.updated_at, canonical.updated_by_device_id.as_str());
+    let rm = (retired.updated_at, retired.updated_by_device_id.as_str());
 
     if canonical.description.trim().is_empty() && !retired.description.trim().is_empty() {
         canonical.description = retired.description;
@@ -1587,11 +1506,19 @@ fn merge_two_works_into_canonical(
             Some(cur) if cur.is_empty() && !v.is_empty() => {
                 canonical.extra_data.insert(k, v);
             }
+            Some(cur)
+                if !cur.is_empty()
+                    && !v.is_empty()
+                    && cur != &v
+                    && !lww_meta_wins(cm.0, cm.1, cur, rm.0, rm.1, &v) =>
+            {
+                canonical.extra_data.insert(k, v);
+            }
             _ => {}
         }
     }
 
-    // Move units, deduplicating (unit_kind, number_label, title).
+    // Move units, deduplicating (unit_kind, number_label, title) deterministically.
     let mut existing_by_identity: HashMap<(String, String, String), String> = canonical
         .units
         .values()
@@ -1615,18 +1542,7 @@ fn merge_two_works_into_canonical(
         );
         if let Some(target_u_uid) = existing_by_identity.get(&key).cloned() {
             if let Some(target) = canonical.units.get_mut(&target_u_uid) {
-                target.character_count = target.character_count.max(u.character_count);
-                target.page_count = target.page_count.max(u.page_count);
-                target.duration_seconds = target.duration_seconds.max(u.duration_seconds);
-                if target.cover_blob_sha256.is_none() {
-                    target.cover_blob_sha256 = u.cover_blob_sha256.clone();
-                }
-                if target.media_asset_uri.is_none() {
-                    target.media_asset_uri = u.media_asset_uri.clone();
-                }
-                if target.media_asset_sha256.is_none() {
-                    target.media_asset_sha256 = u.media_asset_sha256.clone();
-                }
+                merge_duplicate_unit_into_target(target, &u);
             }
             uid_remap.unit_uid_map.insert(u_uid.clone(), target_u_uid);
             tombstones.insert(
@@ -1655,7 +1571,11 @@ fn merge_two_works_into_canonical(
                 None
             };
         }
-        canonical.sessions.insert(s_uid, s);
+        canonical
+            .sessions
+            .entry(s_uid)
+            .and_modify(|existing| *existing = merge_session_pair(existing, &s))
+            .or_insert(s);
     }
 
     for (m_uid, mut m) in retired.milestones {
@@ -1668,12 +1588,27 @@ fn merge_two_works_into_canonical(
                 None
             };
         }
-        canonical.milestones.insert(m_uid, m);
+        canonical
+            .milestones
+            .entry(m_uid)
+            .and_modify(|existing| *existing = merge_milestone_pair(existing, &m))
+            .or_insert(m);
     }
 
-    let now = Utc::now().timestamp_millis();
     canonical.created_at = canonical.created_at.min(retired.created_at);
-    canonical.updated_at = canonical.updated_at.max(retired.updated_at).max(now);
+    let c_tie = canonical.uid.as_str();
+    let r_tie = retired_uid.as_str();
+    if !lww_meta_wins(
+        canonical.updated_at,
+        &canonical.updated_by_device_id,
+        c_tie,
+        retired.updated_at,
+        &retired.updated_by_device_id,
+        r_tie,
+    ) {
+        canonical.updated_by_device_id = retired.updated_by_device_id;
+    }
+    canonical.updated_at = canonical.updated_at.max(retired.updated_at);
 
     uid_remap
         .work_uid_map
@@ -1689,438 +1624,214 @@ fn merge_two_works_into_canonical(
     );
 }
 
-pub fn apply_conflict_resolutions(
-    base_outcome: &MergeOutcome,
+fn auto_unify_duplicate_works(
+    works: BTreeMap<String, WorkSnapshot>,
+    tombstones: &mut BTreeMap<String, TombstoneSnapshot>,
+    uid_remap: &mut EntityUidRemap,
+) -> (BTreeMap<String, WorkSnapshot>, usize) {
+    let mut by_identity: BTreeMap<(String, String), Vec<WorkSnapshot>> = BTreeMap::new();
+    for w in works.into_values() {
+        let key = (
+            w.title.trim().to_lowercase(),
+            w.variant.trim().to_lowercase(),
+        );
+        by_identity.entry(key).or_default().push(w);
+    }
+
+    let mut out = BTreeMap::new();
+    let mut merged_dupes = 0usize;
+    for (_, mut list) in by_identity {
+        if list.len() == 1 {
+            let w = list.remove(0);
+            out.insert(w.uid.clone(), w);
+            continue;
+        }
+        // Deterministically pick earliest `(created_at, uid)` as canonical.
+        list.sort_by(|a, b| (a.created_at, a.uid.as_str()).cmp(&(b.created_at, b.uid.as_str())));
+        let mut canonical = list.remove(0);
+        for retired in list {
+            merge_two_works_into_canonical(&mut canonical, retired, tombstones, uid_remap);
+            merged_dupes += 1;
+        }
+        out.insert(canonical.uid.clone(), canonical);
+    }
+
+    (out, merged_dupes)
+}
+
+pub fn three_way_merge(
+    base: Option<&AggregateSnapshot>,
     local: &AggregateSnapshot,
     remote: &AggregateSnapshot,
-    resolutions: &BTreeMap<String, SyncConflictResolution>,
-) -> Result<(MergeOutcome, Vec<SyncConflict>), SyncError> {
-    let mut merged = base_outcome.merged.clone();
-    let mut uid_remap = base_outcome.uid_remap.clone();
-    let mut remaining = Vec::new();
-    let now = Utc::now().timestamp_millis();
+) -> MergeOutcome {
+    three_way_merge_with_options(base, local, remote, SyncSettingsOptions::default())
+}
 
-    for conflict in &base_outcome.conflicts {
-        let Some(res) = resolutions.get(&conflict.id) else {
-            remaining.push(conflict.clone());
-            continue;
-        };
+pub fn three_way_merge_with_options(
+    base: Option<&AggregateSnapshot>,
+    local: &AggregateSnapshot,
+    remote: &AggregateSnapshot,
+    settings_opts: SyncSettingsOptions,
+) -> MergeOutcome {
+    let mut tombstones: BTreeMap<String, TombstoneSnapshot> = BTreeMap::new();
+    for (k, t) in local
+        .sync_tombstones
+        .iter()
+        .chain(remote.sync_tombstones.iter())
+    {
+        match tombstones.get(k) {
+            Some(existing)
+                if (existing.deleted_at, existing.deleted_by_device_id.as_str())
+                    >= (t.deleted_at, t.deleted_by_device_id.as_str()) => {}
+            _ => {
+                tombstones.insert(k.clone(), t.clone());
+            }
+        }
+    }
 
-        match (conflict.kind, res) {
-            (SyncConflictKind::MediaField, SyncConflictResolution::KeepLocal) => {
-                let src = find_surviving_work(local, &EntityUidRemap::default(), &conflict.entity_uid)
-                    .ok_or_else(|| SyncError::Validation("Local source work missing for KeepLocal".into()))?;
-                if let Some(work) = find_surviving_work_mut(&mut merged, &uid_remap, &conflict.entity_uid) {
-                    if let Some(field) = &conflict.field_or_key {
-                        apply_work_field_value(work, field, src)?;
+    let (tags, tag_uid_remap) = merge_tags(base, local, remote, &mut tombstones);
+    let goals = merge_goals(base, local, remote, &mut tombstones);
+    let settings = merge_settings(local, remote, settings_opts);
+
+    let mut uid_remap = EntityUidRemap::default();
+
+    let mut all_work_uids = BTreeSet::new();
+    all_work_uids.extend(local.works.keys().cloned());
+    all_work_uids.extend(remote.works.keys().cloned());
+
+    let mut raw_works = BTreeMap::new();
+    for w_uid in all_work_uids {
+        let bw = base.and_then(|s| s.works.get(&w_uid));
+        let lw = local.works.get(&w_uid);
+        let rw = remote.works.get(&w_uid);
+        let t_key = tombstone_key("work", &w_uid);
+        let tomb = tombstones.get(&t_key).cloned();
+
+        match (lw, rw) {
+            (Some(l_work), Some(r_work)) => {
+                if let Some(tb) = &tomb {
+                    if tb.deleted_at >= l_work.updated_at && tb.deleted_at >= r_work.updated_at {
+                        continue;
                     }
+                    tombstones.remove(&t_key);
                 }
+                let merged_w = merge_work_pair(
+                    bw,
+                    l_work,
+                    r_work,
+                    &mut WorkPairMergeCtx {
+                        surviving_tags: &tags,
+                        tag_uid_remap: &tag_uid_remap,
+                        tombstones: &mut tombstones,
+                        uid_remap: &mut uid_remap,
+                    },
+                );
+                raw_works.insert(w_uid, merged_w);
             }
-            (SyncConflictKind::MediaField, SyncConflictResolution::KeepRemote) => {
-                let src = find_surviving_work(remote, &EntityUidRemap::default(), &conflict.entity_uid)
-                    .ok_or_else(|| SyncError::Validation("Remote source work missing for KeepRemote".into()))?;
-                if let Some(work) = find_surviving_work_mut(&mut merged, &uid_remap, &conflict.entity_uid) {
-                    if let Some(field) = &conflict.field_or_key {
-                        apply_work_field_value(work, field, src)?;
+            (Some(sw), None) | (None, Some(sw)) => {
+                let keep = if let Some(tb) = &tomb {
+                    if tb.deleted_at >= sw.updated_at {
+                        false
+                    } else {
+                        tombstones.remove(&t_key);
+                        true
                     }
-                }
-            }
-            (SyncConflictKind::ExtraDataEntry, SyncConflictResolution::KeepLocal) => {
-                let src = find_surviving_work(local, &EntityUidRemap::default(), &conflict.entity_uid)
-                    .ok_or_else(|| SyncError::Validation("Local work missing for KeepLocal".into()))?;
-                if let Some(work) = find_surviving_work_mut(&mut merged, &uid_remap, &conflict.entity_uid) {
-                    if let Some(key) = &conflict.field_or_key {
-                        match src.extra_data.get(key) {
-                            Some(v) => {
-                                work.extra_data.insert(key.clone(), v.clone());
-                            }
-                            None => {
-                                work.extra_data.remove(key);
-                            }
-                        }
-                        work.updated_at = work.updated_at.max(src.updated_at).max(now);
-                    }
-                }
-            }
-            (SyncConflictKind::ExtraDataEntry, SyncConflictResolution::KeepRemote) => {
-                let src = find_surviving_work(remote, &EntityUidRemap::default(), &conflict.entity_uid)
-                    .ok_or_else(|| SyncError::Validation("Remote work missing for KeepRemote".into()))?;
-                if let Some(work) = find_surviving_work_mut(&mut merged, &uid_remap, &conflict.entity_uid) {
-                    if let Some(key) = &conflict.field_or_key {
-                        match src.extra_data.get(key) {
-                            Some(v) => {
-                                work.extra_data.insert(key.clone(), v.clone());
-                            }
-                            None => {
-                                work.extra_data.remove(key);
-                            }
-                        }
-                        work.updated_at = work.updated_at.max(src.updated_at).max(now);
-                    }
-                }
-            }
-            (SyncConflictKind::DeleteVsUpdate, SyncConflictResolution::RespectDelete) => {
-                match conflict.entity_kind.as_str() {
-                    "goal" => {
-                        merged.goals.remove(&conflict.entity_uid);
-                        let key = tombstone_key("goal", &conflict.entity_uid);
-                        merged.sync_tombstones.entry(key).or_insert_with(|| TombstoneSnapshot {
-                            entity_kind: "goal".to_string(),
-                            entity_uid: conflict.entity_uid.clone(),
-                            deleted_at: now,
-                            deleted_by_device_id: "sync".to_string(),
-                        });
-                    }
-                    "work" => {
-                        let resolved_w = uid_remap.resolve_work(&conflict.entity_uid).to_string();
-                        merged.works.remove(&resolved_w);
-                        let key = tombstone_key("work", &conflict.entity_uid);
-                        merged.sync_tombstones.entry(key).or_insert_with(|| TombstoneSnapshot {
-                            entity_kind: "work".to_string(),
-                            entity_uid: conflict.entity_uid.clone(),
-                            deleted_at: now,
-                            deleted_by_device_id: "sync".to_string(),
-                        });
-                    }
-                    "unit" => {
-                        if let Some(w_uid) = &conflict.work_uid {
-                            if let Some(w) = find_surviving_work_mut(&mut merged, &uid_remap, w_uid) {
-                                w.units.remove(&conflict.entity_uid);
-                                for s in w.sessions.values_mut() {
-                                    if s.unit_uid.as_deref() == Some(conflict.entity_uid.as_str()) {
-                                        s.unit_uid = None;
-                                    }
-                                }
-                                for m in w.milestones.values_mut() {
-                                    if m.unit_uid.as_deref() == Some(conflict.entity_uid.as_str()) {
-                                        m.unit_uid = None;
-                                    }
-                                }
-                            }
-                        }
-                        let key = tombstone_key("unit", &conflict.entity_uid);
-                        merged.sync_tombstones.entry(key).or_insert_with(|| TombstoneSnapshot {
-                            entity_kind: "unit".to_string(),
-                            entity_uid: conflict.entity_uid.clone(),
-                            deleted_at: now,
-                            deleted_by_device_id: "sync".to_string(),
-                        });
-                    }
-                    "session" => {
-                        if let Some(w_uid) = &conflict.work_uid {
-                            if let Some(w) = find_surviving_work_mut(&mut merged, &uid_remap, w_uid) {
-                                w.sessions.remove(&conflict.entity_uid);
-                            }
-                        }
-                        let key = tombstone_key("session", &conflict.entity_uid);
-                        merged.sync_tombstones.entry(key).or_insert_with(|| TombstoneSnapshot {
-                            entity_kind: "session".to_string(),
-                            entity_uid: conflict.entity_uid.clone(),
-                            deleted_at: now,
-                            deleted_by_device_id: "sync".to_string(),
-                        });
-                    }
-                    "milestone" => {
-                        if let Some(w_uid) = &conflict.work_uid {
-                            if let Some(w) = find_surviving_work_mut(&mut merged, &uid_remap, w_uid) {
-                                w.milestones.remove(&conflict.entity_uid);
-                            }
-                        }
-                        let key = tombstone_key("milestone", &conflict.entity_uid);
-                        merged.sync_tombstones.entry(key).or_insert_with(|| TombstoneSnapshot {
-                            entity_kind: "milestone".to_string(),
-                            entity_uid: conflict.entity_uid.clone(),
-                            deleted_at: now,
-                            deleted_by_device_id: "sync".to_string(),
-                        });
-                    }
-                    other => {
-                        return Err(SyncError::Validation(format!(
-                            "Unsupported DeleteVsUpdate entity kind '{other}'"
-                        )));
-                    }
-                }
-            }
-            (SyncConflictKind::DeleteVsUpdate, SyncConflictResolution::Restore) => {
-                match conflict.entity_kind.as_str() {
-                    "goal" => {
-                        let key = tombstone_key("goal", &conflict.entity_uid);
-                        let min_ts = merged
-                            .sync_tombstones
-                            .remove(&key)
-                            .map(|t| t.deleted_at + 1)
-                            .unwrap_or(0);
-                        if let Some(mut goal) = local
-                            .goals
-                            .get(&conflict.entity_uid)
-                            .or_else(|| remote.goals.get(&conflict.entity_uid))
-                            .cloned()
-                        {
-                            goal.updated_at = goal.updated_at.max(min_ts).max(now);
-                            merged.goals.insert(goal.uid.clone(), goal);
-                        }
-                    }
-                    "work" => {
-                        let key = tombstone_key("work", &conflict.entity_uid);
-                        let min_ts = merged
-                            .sync_tombstones
-                            .remove(&key)
-                            .map(|t| t.deleted_at + 1)
-                            .unwrap_or(0);
-                        if let Some(mut work) = local
-                            .works
-                            .get(&conflict.entity_uid)
-                            .or_else(|| remote.works.get(&conflict.entity_uid))
-                            .cloned()
-                        {
-                            let mut remapped_tags = BTreeSet::new();
-                            for t in &work.tag_uids {
-                                if merged.tags.contains_key(t) {
-                                    remapped_tags.insert(t.clone());
-                                } else if let Some(orig) =
-                                    local.tags.get(t).or_else(|| remote.tags.get(t))
-                                {
-                                    let target_key =
-                                        (orig.namespace, orig.name.trim().to_lowercase());
-                                    if let Some(surviving) = merged.tags.values().find(|cand| {
-                                        (cand.namespace, cand.name.trim().to_lowercase())
-                                            == target_key
-                                    }) {
-                                        remapped_tags.insert(surviving.uid.clone());
-                                    }
-                                }
-                            }
-                            work.tag_uids = remapped_tags;
-                            work.units.retain(|u_uid, u| {
-                                merged
-                                    .sync_tombstones
-                                    .get(&tombstone_key("unit", u_uid))
-                                    .is_none_or(|tb| u.updated_at > tb.deleted_at)
-                            });
-                            work.sessions.retain(|s_uid, s| {
-                                merged
-                                    .sync_tombstones
-                                    .get(&tombstone_key("session", s_uid))
-                                    .is_none_or(|tb| s.updated_at > tb.deleted_at)
-                            });
-                            for s in work.sessions.values_mut() {
-                                if s.unit_uid
-                                    .as_deref()
-                                    .is_some_and(|u_uid| !work.units.contains_key(u_uid))
-                                {
-                                    s.unit_uid = None;
-                                }
-                            }
-                            work.milestones.retain(|m_uid, m| {
-                                merged
-                                    .sync_tombstones
-                                    .get(&tombstone_key("milestone", m_uid))
-                                    .is_none_or(|tb| m.updated_at > tb.deleted_at)
-                            });
-                            for m in work.milestones.values_mut() {
-                                if m.unit_uid
-                                    .as_deref()
-                                    .is_some_and(|u_uid| !work.units.contains_key(u_uid))
-                                {
-                                    m.unit_uid = None;
-                                }
-                            }
-                            work.updated_at = work.updated_at.max(min_ts).max(now);
-                            merged.works.insert(work.uid.clone(), work);
-                        }
-                    }
-                    "unit" => {
-                        let key = tombstone_key("unit", &conflict.entity_uid);
-                        let min_ts = merged
-                            .sync_tombstones
-                            .remove(&key)
-                            .map(|t| t.deleted_at + 1)
-                            .unwrap_or(0);
-                        if let Some(w_uid) = &conflict.work_uid {
-                            let src_unit = local
-                                .works
-                                .get(w_uid)
-                                .and_then(|w| w.units.get(&conflict.entity_uid))
-                                .or_else(|| {
-                                    remote
-                                        .works
-                                        .get(w_uid)
-                                        .and_then(|w| w.units.get(&conflict.entity_uid))
-                                })
-                                .cloned();
-                            if let (Some(mut u), Some(w)) =
-                                (src_unit, find_surviving_work_mut(&mut merged, &uid_remap, w_uid))
-                            {
-                                u.work_uid = w.uid.clone();
-                                u.updated_at = u.updated_at.max(min_ts).max(now);
-                                w.units.insert(u.uid.clone(), u);
-                            }
-                        }
-                    }
-                    "session" => {
-                        let key = tombstone_key("session", &conflict.entity_uid);
-                        let min_ts = merged
-                            .sync_tombstones
-                            .remove(&key)
-                            .map(|t| t.deleted_at + 1)
-                            .unwrap_or(0);
-                        if let Some(w_uid) = &conflict.work_uid {
-                            let src_sess = local
-                                .works
-                                .get(w_uid)
-                                .and_then(|w| w.sessions.get(&conflict.entity_uid))
-                                .or_else(|| {
-                                    remote
-                                        .works
-                                        .get(w_uid)
-                                        .and_then(|w| w.sessions.get(&conflict.entity_uid))
-                                })
-                                .cloned();
-                            if let (Some(mut s), Some(w)) =
-                                (src_sess, find_surviving_work_mut(&mut merged, &uid_remap, w_uid))
-                            {
-                                s.work_uid = w.uid.clone();
-                                s.unit_uid = s.unit_uid.filter(|u| w.units.contains_key(u));
-                                s.updated_at = s.updated_at.max(min_ts).max(now);
-                                w.sessions.insert(s.uid.clone(), s);
-                            }
-                        }
-                    }
-                    "milestone" => {
-                        let key = tombstone_key("milestone", &conflict.entity_uid);
-                        let min_ts = merged
-                            .sync_tombstones
-                            .remove(&key)
-                            .map(|t| t.deleted_at + 1)
-                            .unwrap_or(0);
-                        if let Some(w_uid) = &conflict.work_uid {
-                            let src_ms = local
-                                .works
-                                .get(w_uid)
-                                .and_then(|w| w.milestones.get(&conflict.entity_uid))
-                                .or_else(|| {
-                                    remote
-                                        .works
-                                        .get(w_uid)
-                                        .and_then(|w| w.milestones.get(&conflict.entity_uid))
-                                })
-                                .cloned();
-                            if let (Some(mut m), Some(w)) =
-                                (src_ms, find_surviving_work_mut(&mut merged, &uid_remap, w_uid))
-                            {
-                                m.work_uid = w.uid.clone();
-                                m.unit_uid = m.unit_uid.filter(|u| w.units.contains_key(u));
-                                m.updated_at = m.updated_at.max(min_ts).max(now);
-                                w.milestones.insert(m.uid.clone(), m);
-                            }
-                        }
-                    }
-                    other => {
-                        return Err(SyncError::Validation(format!(
-                            "Unsupported DeleteVsUpdate entity kind '{other}'"
-                        )));
-                    }
-                }
-            }
-            (
-                SyncConflictKind::DuplicateWorkIdentity,
-                SyncConflictResolution::MergeHistories { canonical_work_uid },
-            ) => {
-                let pair = conflict.duplicate_candidates.as_ref().ok_or_else(|| {
-                    SyncError::Validation("Missing duplicate work candidate metadata".into())
-                })?;
-                let canonical_uid = canonical_work_uid.trim();
-                let retired_uid = if canonical_uid == pair.local_work_uid {
-                    pair.remote_work_uid.clone()
-                } else if canonical_uid == pair.remote_work_uid {
-                    pair.local_work_uid.clone()
+                } else if let Some(b_w) = bw {
+                    !work_unchanged(sw, b_w, &tag_uid_remap)
                 } else {
-                    return Err(SyncError::Validation(format!(
-                        "Canonical work UID '{canonical_uid}' does not match duplicate candidates"
-                    )));
+                    true
                 };
-
-                if let Some(retired) = merged.works.remove(&retired_uid) {
-                    let mut canonical = merged.works.remove(canonical_uid).ok_or_else(|| {
-                        SyncError::Validation(format!(
-                            "Canonical work '{canonical_uid}' missing during MergeHistories"
-                        ))
-                    })?;
-                    merge_two_works_into_canonical(
-                        &mut canonical,
-                        retired,
-                        &mut merged.sync_tombstones,
-                        &mut uid_remap,
-                    );
-                    merged.works.insert(canonical.uid.clone(), canonical);
+                if keep {
+                    let mut clean = sw.clone();
+                    clean.tag_uids = clean
+                        .tag_uids
+                        .iter()
+                        .map(|t| tag_uid_remap.get(t).cloned().unwrap_or_else(|| t.clone()))
+                        .filter(|t| tags.contains_key(t))
+                        .collect();
+                    clean.units.retain(|u_uid, u| {
+                        tombstones
+                            .get(&tombstone_key("unit", u_uid))
+                            .is_none_or(|tb| u.updated_at > tb.deleted_at)
+                    });
+                    clean.sessions.retain(|s_uid, s| {
+                        tombstones
+                            .get(&tombstone_key("session", s_uid))
+                            .is_none_or(|tb| s.updated_at > tb.deleted_at)
+                    });
+                    for s in clean.sessions.values_mut() {
+                        if s.unit_uid
+                            .as_deref()
+                            .is_some_and(|u_uid| !clean.units.contains_key(u_uid))
+                        {
+                            s.unit_uid = None;
+                        }
+                    }
+                    clean.milestones.retain(|m_uid, m| {
+                        tombstones
+                            .get(&tombstone_key("milestone", m_uid))
+                            .is_none_or(|tb| m.updated_at > tb.deleted_at)
+                    });
+                    for m in clean.milestones.values_mut() {
+                        if m.unit_uid
+                            .as_deref()
+                            .is_some_and(|u_uid| !clean.units.contains_key(u_uid))
+                        {
+                            m.unit_uid = None;
+                        }
+                    }
+                    raw_works.insert(w_uid, clean);
                 }
             }
-            (
-                SyncConflictKind::DuplicateWorkIdentity,
-                SyncConflictResolution::RenameVariant {
-                    target_work_uid,
-                    new_variant,
-                },
-            ) => {
-                let pair = conflict.duplicate_candidates.as_ref().ok_or_else(|| {
-                    SyncError::Validation("Missing duplicate work candidate metadata".into())
-                })?;
-                let target_uid = target_work_uid.trim();
-                if target_uid != pair.local_work_uid && target_uid != pair.remote_work_uid {
-                    return Err(SyncError::Validation(format!(
-                        "Target work UID '{target_uid}' does not match duplicate candidates"
-                    )));
-                }
-                let trimmed_var = new_variant.trim().to_string();
-                let target_title = merged
-                    .works
-                    .get(target_uid)
-                    .map(|w| w.title.trim().to_lowercase())
-                    .ok_or_else(|| SyncError::Validation("Target work missing".into()))?;
-                let new_identity = (target_title, trimmed_var.to_lowercase());
-                let collides = merged.works.values().any(|other| {
-                    other.uid != target_uid
-                        && (
-                            other.title.trim().to_lowercase(),
-                            other.variant.trim().to_lowercase(),
-                        ) == new_identity
-                });
-                if collides {
-                    return Err(SyncError::Validation(format!(
-                        "Variant '{trimmed_var}' is already in use for this title"
-                    )));
-                }
-                if let Some(work) = merged.works.get_mut(target_uid) {
-                    work.variant = trimmed_var;
-                    work.updated_at = work.updated_at.max(now);
-                }
-            }
-            (kind, action) => {
-                return Err(SyncError::Validation(format!(
-                    "Resolution {action:?} is not valid for conflict kind {kind:?}"
-                )));
-            }
+            (None, None) => {}
         }
     }
 
-    // Re-check for any surviving DuplicateWorkIdentity collisions (e.g. if Restore resurrected one)
-    if remaining.is_empty() {
-        let new_dupes = detect_duplicate_work_conflicts(&merged.works, local, remote);
-        for d in new_dupes {
-            if !resolutions.contains_key(&d.id) {
-                remaining.push(d);
-            }
-        }
+    let (works, auto_merged_duplicates) =
+        auto_unify_duplicate_works(raw_works, &mut tombstones, &mut uid_remap);
+
+    let mut event_chunk_index = BTreeMap::new();
+    for (k, v) in local
+        .event_chunk_index
+        .iter()
+        .chain(remote.event_chunk_index.iter())
+    {
+        event_chunk_index.insert(k.clone(), v.clone());
     }
 
-    recompute_cover_blobs(&mut merged);
+    let mut media_blobs: BTreeMap<String, MediaBlobMeta> = BTreeMap::new();
+    for (sha, meta) in local.media_blobs.iter().chain(remote.media_blobs.iter()) {
+        media_blobs
+            .entry(sha.clone())
+            .and_modify(|existing| {
+                if (meta.size_bytes, meta.ext.as_str()) > (existing.size_bytes, existing.ext.as_str())
+                {
+                    *existing = meta.clone();
+                }
+            })
+            .or_insert_with(|| meta.clone());
+    }
 
-    let outcome = MergeOutcome {
-        merged,
-        conflicts: remaining.clone(),
-        uid_remap,
+    let mut merged = AggregateSnapshot {
+        protocol_version: super::snapshot::SYNC_PROTOCOL_VERSION,
+        db_schema_version: crate::db::schema::CURRENT_SCHEMA_VERSION,
+        works,
+        tags,
+        goals,
+        settings,
+        sync_tombstones: tombstones,
+        cover_blobs: BTreeSet::new(),
+        media_blobs,
+        event_chunk_index,
     };
-    Ok((outcome, remaining))
+    recompute_cover_blobs(&mut merged);
+    recompute_media_blobs(&mut merged);
+
+    MergeOutcome {
+        merged,
+        uid_remap,
+        auto_merged_duplicates,
+    }
 }
 
 pub fn remap_event_payload(payload: &mut EventChunkPayload, remap: &EntityUidRemap) -> bool {
@@ -2183,15 +1894,19 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::db::models::{MediaCategory, TagNamespace, TrackingStatus, UnitKind, WorkStatus};
-    use crate::sync::snapshot::{ReadingEventSnapshot, SYNC_PROTOCOL_VERSION};
+    use crate::db::models::{MediaCategory, TrackingStatus, UnitKind, WorkStatus};
     use crate::db::schema::CURRENT_SCHEMA_VERSION;
+    use crate::media_assets::{HoshiEpubBookmark, HoshiHighlightColor};
+    use crate::sync::snapshot::{
+        ReadingEventSnapshot, SyncMediaBlobKind, SYNC_PROTOCOL_VERSION,
+    };
     use crate::telemetry::time::DatePrecision;
 
     fn sample_work(
         uid: &str,
         title: &str,
         variant: &str,
+        created_at: i64,
         updated_at: i64,
         device_id: &str,
     ) -> WorkSnapshot {
@@ -2213,6 +1928,38 @@ mod tests {
             units: BTreeMap::new(),
             sessions: BTreeMap::new(),
             milestones: BTreeMap::new(),
+            created_at,
+            updated_at,
+            updated_by_device_id: device_id.to_string(),
+        }
+    }
+
+    fn sample_unit(
+        uid: &str,
+        work_uid: &str,
+        progress_json: String,
+        updated_at: i64,
+        device_id: &str,
+    ) -> UnitSnapshot {
+        UnitSnapshot {
+            uid: uid.to_string(),
+            work_uid: work_uid.to_string(),
+            unit_kind: UnitKind::Volume,
+            sort_index: 1,
+            number_label: "Vol 1".to_string(),
+            title: "Volume 1".to_string(),
+            character_count: 50_000,
+            page_count: 0,
+            duration_seconds: 0,
+            cover_blob_sha256: None,
+            tracking_status: TrackingStatus::Ongoing,
+            media_asset_uri: None,
+            media_asset_sha256: None,
+            media_asset_ext: None,
+            media_asset_size_bytes: None,
+            mokuro_asset_sha256: None,
+            mokuro_asset_size_bytes: None,
+            reader_progress_json: progress_json,
             created_at: 100,
             updated_at,
             updated_by_device_id: device_id.to_string(),
@@ -2227,71 +1974,148 @@ mod tests {
         }
     }
 
-    #[test]
-    fn non_conflicting_fields_extra_data_and_tags_merge_cleanly() {
-        let mut base = empty_snap();
-        let mut w = sample_work("w1", "Honzuki", "", 100, "devA");
-        w.extra_data.insert("Author".into(), "Kazuki".into());
-        w.extra_data.insert("OldFlag".into(), "".into());
-        base.works.insert("w1".into(), w.clone());
-        base.tags.insert(
-            "t1".into(),
-            TagSnapshot {
-                uid: "t1".into(),
-                namespace: TagNamespace::Genre,
-                name: "Fantasy".into(),
-                color: "#aaa".into(),
-                updated_at: 100,
-                updated_by_device_id: "devA".into(),
-            },
-        );
-        base.works.get_mut("w1").unwrap().tag_uids.insert("t1".into());
-
-        // Local edits description + removes OldFlag + adds tag t2
-        let mut local = base.clone();
-        let lw = local.works.get_mut("w1").unwrap();
-        lw.description = "Updated locally".into();
-        lw.extra_data.remove("OldFlag");
-        lw.updated_at = 200;
-        local.tags.insert(
-            "t2".into(),
-            TagSnapshot {
-                uid: "t2".into(),
-                namespace: TagNamespace::Custom,
-                name: "Isekai".into(),
-                color: "#bbb".into(),
-                updated_at: 200,
-                updated_by_device_id: "devA".into(),
-            },
-        );
-        local.works.get_mut("w1").unwrap().tag_uids.insert("t2".into());
-
-        // Remote edits character_count_target + adds extra_data Publisher
-        let mut remote = base.clone();
-        let rw = remote.works.get_mut("w1").unwrap();
-        rw.character_count_target = 125_000;
-        rw.extra_data.insert("Publisher".into(), "TO Books".into());
-        rw.updated_at = 250;
-        rw.updated_by_device_id = "devB".into();
-
-        let out_ab = three_way_merge(Some(&base), &local, &remote);
-        let out_ba = three_way_merge(Some(&base), &remote, &local);
-        assert!(out_ab.conflicts.is_empty());
-        assert_eq!(out_ab.merged, out_ba.merged);
-
-        let mw = out_ab.merged.works.get("w1").unwrap();
-        assert_eq!(mw.description, "Updated locally");
-        assert_eq!(mw.character_count_target, 125_000);
-        assert!(!mw.extra_data.contains_key("OldFlag"));
-        assert_eq!(mw.extra_data.get("Publisher").map(String::as_str), Some("TO Books"));
-        assert!(mw.tag_uids.contains("t1"));
-        assert!(mw.tag_uids.contains("t2"));
+    fn make_highlight(id: &str, text: &str, note: Option<&str>, created_at: i64) -> HoshiHighlight {
+        HoshiHighlight {
+            id: id.to_string(),
+            character: 100,
+            offset: 0,
+            text: text.to_string(),
+            text_furigana: None,
+            note: note.map(ToString::to_string),
+            color: HoshiHighlightColor::Yellow,
+            created_at,
+        }
     }
 
     #[test]
-    fn duplicate_work_identity_merge_histories_and_rename_variant() {
+    fn simultaneous_offline_epub_highlights_union_and_progress_latest_or_furthest_tiebreak() {
+        let hl_keep = make_highlight("h1", "kept", None, 100);
+        let hl_del = make_highlight("h2", "to-delete", None, 110);
+        let hl_edit_vs_del = make_highlight("h3", "orig", Some("v1"), 120);
+
+        let base_prog = UnitReaderProgress {
+            active_surface: Some("epub".into()),
+            percent_complete: 10.0,
+            epub: Some(HoshiEpubProgress {
+                bookmark: Some(HoshiEpubBookmark {
+                    chapter_index: 1,
+                    progress: 0.10,
+                    character_count: 5000,
+                }),
+                highlights: vec![hl_keep.clone(), hl_del.clone(), hl_edit_vs_del.clone()],
+                ..Default::default()
+            }),
+            updated_at: 1000,
+            last_opened_at: Some(1000),
+            ..Default::default()
+        };
+
+        let mut base = empty_snap();
+        let mut bw = sample_work("w1", "Honzuki", "", 100, 1000, "devA");
+        bw.units.insert(
+            "u1".into(),
+            sample_unit("u1", "w1", serde_json::to_string(&base_prog).unwrap(), 1000, "devA"),
+        );
+        base.works.insert("w1".into(), bw);
+
+        // Device A (offline): deletes h2, edits h3 note, adds h_local, advances to 45% at ts=2000.
+        let mut local_prog = base_prog.clone();
+        local_prog.percent_complete = 45.0;
+        local_prog.updated_at = 2000;
+        local_prog.last_opened_at = Some(2000);
+        let le = local_prog.epub.as_mut().unwrap();
+        le.bookmark = Some(HoshiEpubBookmark {
+            chapter_index: 4,
+            progress: 0.45,
+            character_count: 22_500,
+        });
+        le.highlights = vec![
+            hl_keep.clone(),
+            make_highlight("h3", "orig", Some("edited-newer"), 120),
+            make_highlight("h_local", "local-note", None, 1500),
+        ];
+
+        // Device B (offline): deletes h3, adds h_remote, advances to 60% at SAME ts=2000 (furthest tie-break!).
+        let mut remote_prog = base_prog.clone();
+        remote_prog.percent_complete = 60.0;
+        remote_prog.updated_at = 2000;
+        remote_prog.last_opened_at = Some(1950);
+        let re = remote_prog.epub.as_mut().unwrap();
+        re.bookmark = Some(HoshiEpubBookmark {
+            chapter_index: 6,
+            progress: 0.60,
+            character_count: 30_000,
+        });
+        re.highlights = vec![
+            hl_keep.clone(),
+            hl_del.clone(),
+            make_highlight("h_remote", "remote-note", None, 1600),
+        ];
+
+        let mut local = base.clone();
+        local.works.get_mut("w1").unwrap().units.get_mut("u1").unwrap().reader_progress_json =
+            serde_json::to_string(&local_prog).unwrap();
+        local.works.get_mut("w1").unwrap().units.get_mut("u1").unwrap().updated_at = 2000;
+
+        let mut remote = base.clone();
+        remote.works.get_mut("w1").unwrap().units.get_mut("u1").unwrap().reader_progress_json =
+            serde_json::to_string(&remote_prog).unwrap();
+        remote.works.get_mut("w1").unwrap().units.get_mut("u1").unwrap().updated_at = 2000;
+        remote.works.get_mut("w1").unwrap().units.get_mut("u1").unwrap().updated_by_device_id =
+            "devB".into();
+
+        let out_ab = three_way_merge(Some(&base), &local, &remote);
+        let out_ba = three_way_merge(Some(&base), &remote, &local);
+        assert_eq!(out_ab.merged, out_ba.merged);
+
+        let merged_prog = parse_unit_progress(
+            &out_ab.merged.works["w1"].units["u1"].reader_progress_json,
+        );
+        // Same updated_at (2000): furthest percent_complete (60% > 45%) wins!
+        assert!((merged_prog.percent_complete - 60.0).abs() < 1e-6);
+        assert_eq!(
+            merged_prog.epub.as_ref().unwrap().bookmark.as_ref().unwrap().chapter_index,
+            6
+        );
+        let ids: Vec<&str> = merged_prog
+            .epub
+            .as_ref()
+            .unwrap()
+            .highlights
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
+        // h1 kept, h2 deleted by A (unchanged on B), h3 deleted by B at same ts (not strictly newer on A),
+        // BOTH h_local and h_remote unioned!
+        assert_eq!(ids, vec!["h1", "h_local", "h_remote"]);
+
+        // Now test h3 edited STRICTLY MORE RECENTLY than delete (local ts=2500 > remote ts=2000)
+        local_prog.updated_at = 2500;
+        local.works.get_mut("w1").unwrap().units.get_mut("u1").unwrap().reader_progress_json =
+            serde_json::to_string(&local_prog).unwrap();
+        let out2_ab = three_way_merge(Some(&base), &local, &remote);
+        let out2_ba = three_way_merge(Some(&base), &remote, &local);
+        assert_eq!(out2_ab.merged, out2_ba.merged);
+        let mp2 = parse_unit_progress(
+            &out2_ab.merged.works["w1"].units["u1"].reader_progress_json,
+        );
+        // Newer updated_at (2500 > 2000) wins bookmark AND rescues edited h3!
+        assert!((mp2.percent_complete - 45.0).abs() < 1e-6);
+        let ids2: Vec<&str> = mp2
+            .epub
+            .as_ref()
+            .unwrap()
+            .highlights
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect();
+        assert_eq!(ids2, vec!["h1", "h3", "h_local", "h_remote"]);
+    }
+
+    #[test]
+    fn duplicate_work_identity_auto_merges_into_earliest_created_canonical_work() {
         let mut local = empty_snap();
-        let mut lw = sample_work("w_local", "Yotsuba", "", 200, "devA");
+        let mut lw = sample_work("w_local", "Yotsuba", "", 150, 200, "devA");
         lw.sessions.insert(
             "s_local".into(),
             SessionSnapshot {
@@ -2323,7 +2147,8 @@ mod tests {
         local.works.insert("w_local".into(), lw);
 
         let mut remote = empty_snap();
-        let mut rw = sample_work("w_remote", "Yotsuba", "", 210, "devB");
+        // Remote created earlier (created_at = 100 < 150) => w_remote becomes canonical!
+        let mut rw = sample_work("w_remote", "Yotsuba", "", 100, 210, "devB");
         rw.sessions.insert(
             "s_remote".into(),
             SessionSnapshot {
@@ -2354,41 +2179,27 @@ mod tests {
         );
         remote.works.insert("w_remote".into(), rw);
 
-        let outcome = three_way_merge(None, &local, &remote);
-        assert_eq!(outcome.conflicts.len(), 1);
-        assert_eq!(outcome.conflicts[0].kind, SyncConflictKind::DuplicateWorkIdentity);
-        let conflict_id = outcome.conflicts[0].id.clone();
-
-        // Option A: MergeHistories under w_local
-        let mut res_merge = BTreeMap::new();
-        res_merge.insert(
-            conflict_id.clone(),
-            SyncConflictResolution::MergeHistories {
-                canonical_work_uid: "w_local".into(),
-            },
-        );
-        let (merged_out, rem) = apply_conflict_resolutions(&outcome, &local, &remote, &res_merge).unwrap();
-        assert!(rem.is_empty());
-        assert_eq!(merged_out.merged.works.len(), 1);
-        let canonical = merged_out.merged.works.get("w_local").unwrap();
+        let out_ab = three_way_merge(None, &local, &remote);
+        let out_ba = three_way_merge(None, &remote, &local);
+        assert_eq!(out_ab.merged, out_ba.merged);
+        assert_eq!(out_ab.auto_merged_duplicates, 1);
+        assert_eq!(out_ab.merged.works.len(), 1);
+        let canonical = out_ab.merged.works.get("w_remote").unwrap();
         assert_eq!(canonical.sessions.len(), 2);
         assert_eq!(
-            merged_out.uid_remap.work_uid_map.get("w_remote").map(String::as_str),
-            Some("w_local")
+            out_ab.uid_remap.work_uid_map.get("w_local").map(String::as_str),
+            Some("w_remote")
         );
-        assert!(merged_out
-            .merged
-            .sync_tombstones
-            .contains_key("work:w_remote"));
+        assert!(out_ab.merged.sync_tombstones.contains_key("work:w_local"));
 
         let mut events = EventChunkPayload {
             reading_events: vec![ReadingEventSnapshot {
                 uid: "re1".into(),
-                session_uid: "s_remote".into(),
-                work_uid: "w_remote".into(),
+                session_uid: "s_local".into(),
+                work_uid: "w_local".into(),
                 unit_uid: None,
-                timestamp_ms: 3100,
-                logical_date: "2026-01-02".into(),
+                timestamp_ms: 1500,
+                logical_date: "2026-01-01".into(),
                 raw_text: "よつば！".into(),
                 cleaned_char_count: 3,
                 pages_delta: 0,
@@ -2401,238 +2212,179 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(remap_event_payload(&mut events, &merged_out.uid_remap));
-        assert_eq!(events.reading_events[0].work_uid, "w_local");
-
-        // Option B: RenameVariant on w_remote
-        let mut res_rename = BTreeMap::new();
-        res_rename.insert(
-            conflict_id,
-            SyncConflictResolution::RenameVariant {
-                target_work_uid: "w_remote".into(),
-                new_variant: "Omnibus".into(),
-            },
-        );
-        let (renamed_out, rem2) = apply_conflict_resolutions(&outcome, &local, &remote, &res_rename).unwrap();
-        assert!(rem2.is_empty());
-        assert_eq!(renamed_out.merged.works.len(), 2);
-        assert_eq!(renamed_out.merged.works.get("w_remote").unwrap().variant, "Omnibus");
+        assert!(remap_event_payload(&mut events, &out_ab.uid_remap));
+        assert_eq!(events.reading_events[0].work_uid, "w_remote");
     }
 
     #[test]
-    fn delete_vs_update_and_field_conflicts_resolve_cleanly() {
+    fn delete_vs_update_resolves_deterministically_via_lww_timestamps() {
         let mut base = empty_snap();
-        let mut bw = sample_work("w1", "Kino", "", 100, "devA");
-        bw.units.insert(
-            "u1".into(),
-            UnitSnapshot {
-                uid: "u1".into(),
-                work_uid: "w1".into(),
-                unit_kind: UnitKind::Volume,
-                sort_index: 1,
-                number_label: "Vol. 1".into(),
-                title: "Vol 1".into(),
-                character_count: 1000,
-                page_count: 0,
-                duration_seconds: 0,
-                cover_blob_sha256: None,
-                tracking_status: TrackingStatus::Ongoing,
-                media_asset_uri: None,
-                media_asset_sha256: None,
-                reader_progress_json: "{}".into(),
-                created_at: 100,
-                updated_at: 100,
-                updated_by_device_id: "devA".into(),
-            },
-        );
-        base.works.insert("w1".into(), bw);
+        base.works
+            .insert("w1".into(), sample_work("w1", "Test", "", 100, 100, "devA"));
 
-        // Local edits title + edits extra_data + deletes unit u1
-        let mut local = base.clone();
-        local.works.get_mut("w1").unwrap().title = "Kino Local".into();
-        local.works.get_mut("w1").unwrap().extra_data.insert("Mood".into(), "Quiet".into());
-        local.works.get_mut("w1").unwrap().units.remove("u1");
-        local.sync_tombstones.insert(
-            tombstone_key("unit", "u1"),
+        // Case 1: deleted_at (300) >= updated_at (250) -> delete wins.
+        let mut local_upd = base.clone();
+        local_upd.works.get_mut("w1").unwrap().description = "Edited".into();
+        local_upd.works.get_mut("w1").unwrap().updated_at = 250;
+
+        let mut remote_del = empty_snap();
+        remote_del.sync_tombstones.insert(
+            "work:w1".into(),
             TombstoneSnapshot {
-                entity_kind: "unit".into(),
-                entity_uid: "u1".into(),
-                deleted_at: 200,
-                deleted_by_device_id: "devA".into(),
+                entity_kind: "work".into(),
+                entity_uid: "w1".into(),
+                deleted_at: 300,
+                deleted_by_device_id: "devB".into(),
             },
         );
 
-        // Remote edits title + edits Mood + edits u1 page_count
-        let mut remote = base.clone();
-        remote.works.get_mut("w1").unwrap().title = "Kino Remote".into();
-        remote.works.get_mut("w1").unwrap().extra_data.insert("Mood".into(), "Surreal".into());
-        remote.works.get_mut("w1").unwrap().units.get_mut("u1").unwrap().page_count = 240;
+        let res1_ab = three_way_merge(Some(&base), &local_upd, &remote_del);
+        let res1_ba = three_way_merge(Some(&base), &remote_del, &local_upd);
+        assert_eq!(res1_ab.merged, res1_ba.merged);
+        assert!(!res1_ab.merged.works.contains_key("w1"));
+        assert!(res1_ab.merged.sync_tombstones.contains_key("work:w1"));
 
-        let out = three_way_merge(Some(&base), &local, &remote);
-        assert_eq!(out.conflicts.len(), 3);
-
-        let mut res = BTreeMap::new();
-        for c in &out.conflicts {
-            match c.kind {
-                SyncConflictKind::MediaField => {
-                    res.insert(c.id.clone(), SyncConflictResolution::KeepLocal);
-                }
-                SyncConflictKind::ExtraDataEntry => {
-                    res.insert(c.id.clone(), SyncConflictResolution::KeepRemote);
-                }
-                SyncConflictKind::DeleteVsUpdate => {
-                    res.insert(c.id.clone(), SyncConflictResolution::Restore);
-                }
-                _ => {}
-            }
-        }
-        let (final_out, rem) = apply_conflict_resolutions(&out, &local, &remote, &res).unwrap();
-        assert!(rem.is_empty());
-        let fw = final_out.merged.works.get("w1").unwrap();
-        assert_eq!(fw.title, "Kino Local");
-        assert_eq!(fw.extra_data.get("Mood").map(String::as_str), Some("Surreal"));
-        assert_eq!(fw.units.get("u1").unwrap().page_count, 240);
+        // Case 2: updated_at (350) > deleted_at (300) -> update wins & tombstone cleared.
+        local_upd.works.get_mut("w1").unwrap().updated_at = 350;
+        let res2_ab = three_way_merge(Some(&base), &local_upd, &remote_del);
+        let res2_ba = three_way_merge(Some(&base), &remote_del, &local_upd);
+        assert_eq!(res2_ab.merged, res2_ba.merged);
+        assert_eq!(res2_ab.merged.works["w1"].description, "Edited");
+        assert!(!res2_ab.merged.sync_tombstones.contains_key("work:w1"));
     }
 
     #[test]
-    fn duplicate_tag_names_across_distinct_uids_deduplicate_safely() {
+    fn media_blobs_union_and_prune_unreferenced_and_sync_preferences_isolation() {
         let mut local = empty_snap();
-        local.tags.insert(
-            "t_a".into(),
-            TagSnapshot {
-                uid: "t_a".into(),
-                namespace: TagNamespace::Genre,
-                name: "Mystery".into(),
-                color: String::new(),
-                updated_at: 200,
-                updated_by_device_id: "devA".into(),
+        let mut lw = sample_work("w1", "Novel", "", 100, 200, "devA");
+        let mut lu = sample_unit("u1", "w1", "{}".into(), 200, "devA");
+        lu.media_asset_sha256 = Some("a".repeat(64));
+        lu.media_asset_ext = Some("epub".into());
+        lw.units.insert("u1".into(), lu);
+        local.works.insert("w1".into(), lw);
+        local.media_blobs.insert(
+            "a".repeat(64),
+            MediaBlobMeta {
+                sha256: "a".repeat(64),
+                ext: "epub".into(),
+                size_bytes: 1024,
+                kind: SyncMediaBlobKind::Epub,
             },
         );
-        let mut lw = sample_work("w1", "Umineko", "", 200, "devA");
-        lw.tag_uids.insert("t_a".into());
-        local.works.insert("w1".into(), lw);
+        // Orphaned blob should be pruned.
+        local.media_blobs.insert(
+            "f".repeat(64),
+            MediaBlobMeta {
+                sha256: "f".repeat(64),
+                ext: "cbz".into(),
+                size_bytes: 2048,
+                kind: SyncMediaBlobKind::MangaArchive,
+            },
+        );
 
         let mut remote = empty_snap();
-        remote.tags.insert(
-            "t_b".into(),
-            TagSnapshot {
-                uid: "t_b".into(),
-                namespace: TagNamespace::Genre,
-                name: "mystery".into(),
-                color: "#123456".into(),
+        remote.settings.insert(
+            "day_rollover_hour".into(),
+            SettingSnapshot {
+                key: "day_rollover_hour".into(),
+                value: "5".into(),
                 updated_at: 300,
                 updated_by_device_id: "devB".into(),
             },
         );
-        let mut rw = sample_work("w2", "Higurashi", "", 300, "devB");
-        rw.tag_uids.insert("t_b".into());
-        remote.works.insert("w2".into(), rw);
 
-        let out = three_way_merge(None, &local, &remote);
-        assert!(out.conflicts.is_empty());
-        assert_eq!(out.merged.tags.len(), 1);
-        assert!(out.merged.tags.contains_key("t_b"));
-        assert!(out.merged.works.get("w1").unwrap().tag_uids.contains("t_b"));
-        assert!(out.merged.works.get("w2").unwrap().tag_uids.contains("t_b"));
+        let out = three_way_merge_with_options(
+            None,
+            &local,
+            &remote,
+            SyncSettingsOptions {
+                sync_preferences: false,
+                sync_media_servers: false,
+                sync_jimaku: false,
+            },
+        );
+        assert!(out.merged.media_blobs.contains_key(&"a".repeat(64)));
+        assert!(!out.merged.media_blobs.contains_key(&"f".repeat(64)));
+        // Remote preference preserved verbatim when sync_preferences = false.
+        assert_eq!(
+            out.merged.settings.get("day_rollover_hour").map(|s| s.value.as_str()),
+            Some("5")
+        );
     }
 
     proptest! {
         #[test]
-        fn proptest_three_way_merge_commutativity_and_idempotence(
-            local_desc in "[a-z ]{1,12}",
-            remote_target in 1000i64..200_000i64,
-            local_flag in "[a-z]{1,6}",
-            remote_flag in "[a-z]{1,6}",
-            local_add_tag in any::<bool>(),
-            remote_add_work in any::<bool>(),
-            conflict_desc_local in "[A-Z]{2,8}",
-            conflict_desc_remote in "[A-Z]{2,8}",
+        fn three_way_merge_is_always_commutative_and_idempotent(
+            desc_a in "[a-z]{0,12}",
+            desc_b in "[a-z]{0,12}",
+            ts_a in 100i64..500,
+            ts_b in 100i64..500,
+            del_a in any::<bool>(),
+            del_ts in 100i64..500,
+            pct_a in 0u32..=100,
+            pct_b in 0u32..=100,
+            hl_a in any::<bool>(),
+            hl_b in any::<bool>(),
         ) {
             let mut base = empty_snap();
-            base.works.insert("w1".into(), sample_work("w1", "SharedWork", "", 100, "base"));
-            base.tags.insert(
-                "t1".into(),
-                TagSnapshot {
-                    uid: "t1".into(),
-                    namespace: TagNamespace::Tag,
-                    name: "Tagged".into(),
-                    color: "".into(),
-                    updated_at: 100,
-                    updated_by_device_id: "base".into(),
-                },
-            );
+            let mut bw = sample_work("w1", "PropWork", "", 50, 100, "base");
+            bw.units.insert("u1".into(), sample_unit("u1", "w1", "{}".into(), 100, "base"));
+            base.works.insert("w1".into(), bw);
 
-            // Non-conflicting scenario: local touches description + tag + extra_data key L;
-            // remote touches character_count_target + extra_data key R + optional extra work.
-            let mut local = base.clone();
-            {
-                let lw = local.works.get_mut("w1").unwrap();
-                lw.description = local_desc.clone();
-                lw.extra_data.insert(format!("L_{local_flag}"), "1".into());
-                if local_add_tag {
-                    lw.tag_uids.insert("t1".into());
-                }
-                lw.updated_at = 200;
-                lw.updated_by_device_id = "devA".into();
+            let mut a = base.clone();
+            if del_a {
+                a.works.remove("w1");
+                a.sync_tombstones.insert("work:w1".into(), TombstoneSnapshot {
+                    entity_kind: "work".into(),
+                    entity_uid: "w1".into(),
+                    deleted_at: del_ts,
+                    deleted_by_device_id: "devA".into(),
+                });
+            } else {
+                let aw = a.works.get_mut("w1").unwrap();
+                aw.description = desc_a;
+                aw.updated_at = ts_a;
+                aw.updated_by_device_id = "devA".into();
+                let prog_a = UnitReaderProgress {
+                    active_surface: Some("epub".into()),
+                    percent_complete: pct_a as f64,
+                    epub: Some(HoshiEpubProgress {
+                        highlights: if hl_a { vec![make_highlight("ha", "a", None, 200)] } else { vec![] },
+                        ..Default::default()
+                    }),
+                    updated_at: ts_a,
+                    ..Default::default()
+                };
+                aw.units.get_mut("u1").unwrap().reader_progress_json = serde_json::to_string(&prog_a).unwrap();
+                aw.units.get_mut("u1").unwrap().updated_at = ts_a;
+                aw.units.get_mut("u1").unwrap().updated_by_device_id = "devA".into();
             }
 
-            let mut remote = base.clone();
-            {
-                let rw = remote.works.get_mut("w1").unwrap();
-                rw.character_count_target = remote_target;
-                rw.extra_data.insert(format!("R_{remote_flag}"), "2".into());
-                rw.updated_at = 220;
-                rw.updated_by_device_id = "devB".into();
-            }
-            if remote_add_work {
-                remote.works.insert("w2".into(), sample_work("w2", "RemoteOnly", "", 220, "devB"));
-            }
+            let mut b = base.clone();
+            let bw_mut = b.works.get_mut("w1").unwrap();
+            bw_mut.description = desc_b;
+            bw_mut.updated_at = ts_b;
+            bw_mut.updated_by_device_id = "devB".into();
+            let prog_b = UnitReaderProgress {
+                active_surface: Some("epub".into()),
+                percent_complete: pct_b as f64,
+                epub: Some(HoshiEpubProgress {
+                    highlights: if hl_b { vec![make_highlight("hb", "b", None, 210)] } else { vec![] },
+                    ..Default::default()
+                }),
+                updated_at: ts_b,
+                ..Default::default()
+            };
+            bw_mut.units.get_mut("u1").unwrap().reader_progress_json = serde_json::to_string(&prog_b).unwrap();
+            bw_mut.units.get_mut("u1").unwrap().updated_at = ts_b;
+            bw_mut.units.get_mut("u1").unwrap().updated_by_device_id = "devB".into();
 
-            let m_lr = three_way_merge(Some(&base), &local, &remote);
-            let m_rl = three_way_merge(Some(&base), &remote, &local);
-            prop_assert!(m_lr.conflicts.is_empty());
-            prop_assert!(m_rl.conflicts.is_empty());
-            prop_assert_eq!(&m_lr.merged, &m_rl.merged);
-            prop_assert_eq!(&m_lr.uid_remap, &m_rl.uid_remap);
+            let ab = three_way_merge(Some(&base), &a, &b);
+            let ba = three_way_merge(Some(&base), &b, &a);
+            prop_assert_eq!(&ab.merged, &ba.merged);
 
-            // Idempotence: merging identical replicas produces no conflicts and returns identical snapshot.
-            let idem = three_way_merge(Some(&m_lr.merged), &m_lr.merged, &m_lr.merged);
-            prop_assert!(idem.conflicts.is_empty());
-            prop_assert_eq!(&idem.merged, &m_lr.merged);
-
-            // Conflicting scenario: concurrent conflicting edits emit symmetric conflict IDs and converge cleanly.
-            prop_assume!(conflict_desc_local != conflict_desc_remote);
-            local.works.get_mut("w1").unwrap().status = WorkStatus::Archived;
-            remote.works.get_mut("w1").unwrap().status = WorkStatus::Active;
-            local.works.get_mut("w1").unwrap().language = conflict_desc_local.clone();
-            remote.works.get_mut("w1").unwrap().language = conflict_desc_remote.clone();
-
-            let c_lr = three_way_merge(Some(&base), &local, &remote);
-            let c_rl = three_way_merge(Some(&base), &remote, &local);
-            let ids_lr: BTreeSet<String> = c_lr.conflicts.iter().map(|c| c.id.clone()).collect();
-            let ids_rl: BTreeSet<String> = c_rl.conflicts.iter().map(|c| c.id.clone()).collect();
-            prop_assert_eq!(ids_lr, ids_rl);
-
-            // Resolving all conflicts symmetrically ("pick A's side": KeepLocal for lr, KeepRemote for rl)
-            // converges to the exact same AggregateSnapshot!
-            let mut res_lr = BTreeMap::new();
-            let mut res_rl = BTreeMap::new();
-            for id in c_lr.conflicts.iter().map(|c| c.id.clone()) {
-                res_lr.insert(id.clone(), SyncConflictResolution::KeepLocal);
-                res_rl.insert(id, SyncConflictResolution::KeepRemote);
-            }
-            let (conv_lr, rem_lr) = apply_conflict_resolutions(&c_lr, &local, &remote, &res_lr).unwrap();
-            let (conv_rl, rem_rl) = apply_conflict_resolutions(&c_rl, &remote, &local, &res_rl).unwrap();
-            prop_assert!(rem_lr.is_empty());
-            prop_assert!(rem_rl.is_empty());
-            prop_assert_eq!(
-                conv_lr.merged.works.get("w1").unwrap().language.as_str(),
-                conv_rl.merged.works.get("w1").unwrap().language.as_str()
-            );
-            prop_assert_eq!(
-                conv_lr.merged.works.get("w1").unwrap().status,
-                conv_rl.merged.works.get("w1").unwrap().status
-            );
+            let idem = three_way_merge(Some(&base), &ab.merged, &ab.merged);
+            prop_assert_eq!(&idem.merged, &ab.merged);
         }
     }
 }

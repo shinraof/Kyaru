@@ -1,26 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  BookOpen,
-  CheckCircle2,
-  Cloud,
-  CloudOff,
+  ChevronRight,
   ExternalLink,
-  GitMerge,
-  KeyRound,
+  FolderOpen,
   Loader2,
   LogOut,
   RefreshCw,
-  ShieldAlert,
-  Wifi,
 } from "lucide-react";
 import type {
   AppServices,
   GoogleDriveAuthStartResult,
   SyncConfig,
   SyncConfigUpdate,
-  SyncConflict,
   SyncConnectionTestResult,
+  SyncMediaPolicy,
   SyncRunResult,
   SyncStatus,
   SyncTransportKind,
@@ -40,16 +33,52 @@ function configToUpdate(cfg: SyncConfig): SyncConfigUpdate {
     profileId: cfg.profileId || "default",
     localFolderPath: cfg.localFolderPath,
     syncCovers: cfg.syncCovers ?? true,
+    syncMediaPolicy: cfg.syncMediaPolicy ?? "auto_novels_ondemand_manga",
+    syncPreferences: cfg.syncPreferences ?? true,
     syncMediaServers: cfg.syncMediaServers ?? false,
     syncJimaku: cfg.syncJimaku ?? false,
-    autoSyncIntervalMinutes: cfg.autoSyncIntervalMinutes,
+    autoSyncIntervalMinutes: cfg.autoSyncIntervalMinutes ?? 0,
   };
 }
 
-function formatValue(val: unknown): string {
-  if (val === null || val === undefined) return "(empty)";
-  if (typeof val === "string") return val.length > 0 ? val : "(empty string)";
-  return JSON.stringify(val);
+function formatSyncTimestamp(ms: number | null): string {
+  if (!ms) return "Never";
+  try {
+    return new Date(ms).toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return new Date(ms).toISOString();
+  }
+}
+
+function stateStatusText(status: SyncStatus): { label: string; toneClass: string } {
+  if (!status.config.enabled || status.config.transportKind === "disabled") {
+    return { label: "Off", toneClass: "text-[var(--m3-on-surface-variant)]" };
+  }
+  switch (status.state) {
+    case "clean":
+      return { label: "Up to date", toneClass: "text-[var(--success)]" };
+    case "dirty":
+      return { label: "Unsynced changes", toneClass: "text-[var(--m3-primary)]" };
+    case "syncing":
+      return { label: "Syncing…", toneClass: "text-[var(--m3-primary)]" };
+    case "incompatible_remote":
+      return { label: "Incompatible remote", toneClass: "text-[var(--danger)]" };
+    case "error":
+      return { label: "Sync error", toneClass: "text-[var(--danger)]" };
+    default:
+      return {
+        label:
+          status.config.transportKind === "google_drive" && !status.googleDrive.connected
+            ? "Not connected"
+            : "Setup required",
+        toneClass: "text-[var(--m3-on-surface-variant)]",
+      };
+  }
 }
 
 function credentialSourceLabel(
@@ -57,58 +86,85 @@ function credentialSourceLabel(
 ): string {
   switch (src) {
     case "custom":
-      return "Custom OAuth Client";
+      return "Custom OAuth override";
     case "env":
-      return "Environment Variables";
+      return "Environment credentials";
     case "bundled":
-      return "Built-in Client";
+      return "Built-in OAuth client";
     default:
-      return "Not Configured";
+      return "Not configured";
   }
 }
 
-function stateBadgeInfo(state: SyncStatus["state"]): {
-  label: string;
-  classes: string;
-} {
-  switch (state) {
-    case "clean":
-      return {
-        label: "Up to date",
-        classes: "border-[var(--success)]/40 bg-[var(--success)]/15 text-[var(--success)]",
-      };
-    case "dirty":
-      return {
-        label: "Unsynced changes",
-        classes: "border-[var(--accent)]/40 bg-[var(--accent)]/15 text-[var(--accent)]",
-      };
-    case "syncing":
-      return {
-        label: "Syncing",
-        classes: "border-[var(--m3-primary)]/40 bg-[var(--m3-primary)]/15 text-[var(--m3-primary)]",
-      };
-    case "conflict":
-      return {
-        label: "Conflict paused",
-        classes: "border-amber-500/40 bg-amber-500/15 text-amber-400",
-      };
-    case "incompatible_remote":
-      return {
-        label: "Incompatible remote",
-        classes: "border-[var(--danger)]/40 bg-[var(--danger)]/15 text-[var(--danger)]",
-      };
-    case "error":
-      return {
-        label: "Sync error",
-        classes: "border-[var(--danger)]/40 bg-[var(--danger)]/15 text-[var(--danger)]",
-      };
-    default:
-      return {
-        label: "Not configured",
-        classes: "border-[var(--border-subtle)] bg-[var(--surface-2)] text-[var(--text-secondary)]",
-      };
+function formatSyncSummary(res: SyncRunResult, verb: string): string {
+  const parts: string[] = [];
+  const pulledWorks = res.pulledWorks ?? 0;
+  const pulledSessions = res.pulledSessions ?? 0;
+  const autoMerged = res.autoMergedDuplicates ?? 0;
+  const uploadedBlobs = res.uploadedMediaBlobs ?? 0;
+  const downloadedBlobs = res.downloadedMediaBlobs ?? 0;
+
+  if (pulledWorks > 0) {
+    parts.push(`pulled ${pulledWorks} work${pulledWorks === 1 ? "" : "s"}`);
   }
+  if (pulledSessions > 0) {
+    parts.push(`pulled ${pulledSessions} session${pulledSessions === 1 ? "" : "s"}`);
+  }
+  if (res.pulledChunks > 0) {
+    parts.push(`${res.pulledChunks} chunk${res.pulledChunks === 1 ? "" : "s"} pulled`);
+  }
+  if (downloadedBlobs > 0) {
+    parts.push(
+      `downloaded ${downloadedBlobs} file${downloadedBlobs === 1 ? "" : "s"}`,
+    );
+  }
+  if (uploadedBlobs > 0) {
+    parts.push(`uploaded ${uploadedBlobs} file${uploadedBlobs === 1 ? "" : "s"}`);
+  }
+  if (autoMerged > 0) {
+    parts.push(
+      `auto-merged ${autoMerged} duplicate${autoMerged === 1 ? "" : "s"}`,
+    );
+  }
+  if (res.pushedGeneration !== null) {
+    parts.push(`pushed #${res.pushedGeneration}`);
+  }
+  if (res.pushedChunks > 0) {
+    parts.push(`${res.pushedChunks} chunk${res.pushedChunks === 1 ? "" : "s"} uploaded`);
+  }
+  if (parts.length === 0 && res.localChanged) {
+    parts.push("updated local library from cloud");
+  }
+  return parts.length > 0 ? `${verb}: ${parts.join(", ")}.` : `${verb}: up to date.`;
 }
+
+const PROVIDER_OPTIONS: Array<{ id: SyncTransportKind; label: string }> = [
+  { id: "disabled", label: "Off" },
+  { id: "google_drive", label: "Google Drive" },
+  { id: "local_folder", label: "Shared Folder" },
+];
+
+const MEDIA_POLICY_OPTIONS: Array<{
+  id: SyncMediaPolicy;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: "auto_novels_ondemand_manga",
+    label: "Auto-Download Novels · On-Demand Manga",
+    description: "Sync EPUB novels automatically and download manga volumes when tapped.",
+  },
+  {
+    id: "auto_all",
+    label: "Auto-Download All Books & Manga",
+    description: "Download both EPUB novels and manga archives automatically on sync.",
+  },
+  {
+    id: "progress_only",
+    label: "Progress, Covers & Stats Only",
+    description: "Keep reading files local to each device and sync bookmarks and statistics only.",
+  },
+];
 
 export function SyncSettingsPanel({
   services,
@@ -116,14 +172,22 @@ export function SyncSettingsPanel({
   onDataChanged,
 }: SyncSettingsPanelProps) {
   const [status, setStatus] = useState<SyncStatus | null>(null);
-  const [draft, setDraft] = useState<SyncConfigUpdate | null>(null);
-  const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
+  const [config, setConfig] = useState<SyncConfigUpdate | null>(null);
+  const configRef = useRef<SyncConfigUpdate | null>(null);
+  configRef.current = config;
+
+  const [folderPathDraft, setFolderPathDraft] = useState("");
+  const [profileDraft, setProfileDraft] = useState("default");
+  const [intervalDraft, setIntervalDraft] = useState("0");
+
+  const [oauthClientIdDraft, setOauthClientIdDraft] = useState("");
+  const [oauthClientSecretDraft, setOauthClientSecretDraft] = useState("");
+  const [clearOauthSecret, setClearOauthSecret] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const [confirmRecovery, setConfirmRecovery] = useState<
     "replace_local" | "force_publish" | null
@@ -133,71 +197,42 @@ export function SyncSettingsPanel({
   const [gdriveDisconnecting, setGdriveDisconnecting] = useState(false);
   const [gdriveAuthStart, setGdriveAuthStart] =
     useState<GoogleDriveAuthStartResult | null>(null);
-  const [oauthClientIdDraft, setOauthClientIdDraft] = useState("");
-  const [oauthClientSecretDraft, setOauthClientSecretDraft] = useState("");
-  const [clearOauthSecret, setClearOauthSecret] = useState(false);
   const [savingOauth, setSavingOauth] = useState(false);
 
-  const awaitGdriveAutoSaveRef = useRef(false);
-  const draftRef = useRef<SyncConfigUpdate | null>(null);
-  draftRef.current = draft;
-
-  const [renameDrafts, setRenameDrafts] = useState<
-    Record<string, { targetWorkUid: string; newVariant: string }>
-  >({});
   const [testResult, setTestResult] = useState<SyncConnectionTestResult | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const applyLoadedState = useCallback(
-    (nextStatus: SyncStatus, nextConflicts: SyncConflict[], resetDraft: boolean) => {
+  const saveSeqRef = useRef(0);
+  const awaitGdriveInitialSyncRef = useRef(false);
+
+  const applyStatus = useCallback(
+    (nextStatus: SyncStatus, syncInputs: boolean) => {
       setStatus(nextStatus);
       onStatusChange?.(nextStatus);
-      setConflicts(nextConflicts);
-      if (resetDraft) {
-        setDraft(configToUpdate(nextStatus.config));
+      if (syncInputs) {
+        const nextCfg = configToUpdate(nextStatus.config);
+        configRef.current = nextCfg;
+        setConfig(nextCfg);
+        setFolderPathDraft(nextCfg.localFolderPath);
+        setProfileDraft(nextCfg.profileId);
+        setIntervalDraft(String(nextCfg.autoSyncIntervalMinutes));
         setOauthClientIdDraft(nextStatus.googleDrive.customClientId);
         setOauthClientSecretDraft("");
         setClearOauthSecret(false);
       }
-      setRenameDrafts((prev) => {
-        const next: Record<string, { targetWorkUid: string; newVariant: string }> = {
-          ...prev,
-        };
-        for (const c of nextConflicts) {
-          if (c.duplicateCandidates && !next[c.id]) {
-            next[c.id] = {
-              targetWorkUid: c.duplicateCandidates.remoteWorkUid,
-              newVariant: c.duplicateCandidates.variant
-                ? `${c.duplicateCandidates.variant} (2)`
-                : "Alt",
-            };
-          }
-        }
-        return next;
-      });
     },
     [onStatusChange],
-  );
-
-  const refreshAll = useCallback(
-    async (resetDraft = false) => {
-      const [s, c] = await Promise.all([
-        services.getSyncStatus(),
-        services.getSyncConflicts(),
-      ]);
-      applyLoadedState(s, c, resetDraft);
-    },
-    [services, applyLoadedState],
   );
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    Promise.all([services.getSyncStatus(), services.getSyncConflicts()])
-      .then(([s, c]) => {
+    services
+      .getSyncStatus()
+      .then((s) => {
         if (!cancelled) {
-          applyLoadedState(s, c, true);
+          applyStatus(s, true);
         }
       })
       .catch((err) => {
@@ -211,7 +246,85 @@ export function SyncSettingsPanel({
     return () => {
       cancelled = true;
     };
-  }, [services, applyLoadedState]);
+  }, [services, applyStatus]);
+
+  const persistConfig = useCallback(
+    async (
+      patch: Partial<SyncConfigUpdate>,
+      options?: { silentNotice?: boolean },
+    ): Promise<SyncStatus | null> => {
+      const base = configRef.current;
+      if (!base) return null;
+      const next: SyncConfigUpdate = {
+        ...base,
+        ...patch,
+      };
+      configRef.current = next;
+      setConfig(next);
+      setError(null);
+      if (!options?.silentNotice) {
+        setTestResult(null);
+      }
+
+      const seq = ++saveSeqRef.current;
+      setSaving(true);
+      try {
+        const saved = await services.updateSyncConfig(next);
+        if (seq === saveSeqRef.current) {
+          setStatus(saved);
+          onStatusChange?.(saved);
+        }
+        return saved;
+      } catch (err) {
+        if (seq === saveSeqRef.current) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+        return null;
+      } finally {
+        if (seq === saveSeqRef.current) {
+          setSaving(false);
+        }
+      }
+    },
+    [services, onStatusChange],
+  );
+
+  const executeSync = useCallback(
+    async (verb: string) => {
+      setSyncing(true);
+      setError(null);
+      try {
+        const res = await services.runSync();
+        applyStatus(res.status, false);
+        setNotice(formatSyncSummary(res, verb));
+        onDataChanged?.();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        void services
+          .getSyncStatus()
+          .then((s) => applyStatus(s, false))
+          .catch(() => {});
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [services, applyStatus, onDataChanged],
+  );
+
+  const completeGoogleDriveConnection = useCallback(async () => {
+    const base = configRef.current;
+    if (base && (!base.enabled || base.transportKind !== "google_drive")) {
+      const saved = await persistConfig(
+        {
+          transportKind: "google_drive",
+          enabled: true,
+        },
+        { silentNotice: true },
+      );
+      if (!saved) return;
+    }
+    await executeSync("Connected & synced");
+  }, [persistConfig, executeSync]);
 
   const gdriveFlowState = status?.googleDrive.authFlowState ?? "idle";
   useEffect(() => {
@@ -226,34 +339,11 @@ export function SyncSettingsPanel({
           onStatusChange?.(nextStatus);
           if (nextStatus.googleDrive.authFlowState !== "pending") {
             setGdriveAuthStart(null);
-            if (nextStatus.googleDrive.connected) {
-              setNotice("Signed in to Google Drive.");
-              if (
-                awaitGdriveAutoSaveRef.current &&
-                draftRef.current &&
-                (!nextStatus.config.enabled ||
-                  nextStatus.config.transportKind !== "google_drive")
-              ) {
-                awaitGdriveAutoSaveRef.current = false;
-                const autoPayload: SyncConfigUpdate = {
-                  ...draftRef.current,
-                  transportKind: "google_drive",
-                  enabled: true,
-                };
-                try {
-                  const saved = await services.updateSyncConfig(autoPayload);
-                  if (active) {
-                    const nextConflicts = await services.getSyncConflicts();
-                    applyLoadedState(saved, nextConflicts, true);
-                  }
-                } catch (err) {
-                  if (active) {
-                    setError(err instanceof Error ? err.message : String(err));
-                  }
-                }
-              } else {
-                awaitGdriveAutoSaveRef.current = false;
-              }
+            if (nextStatus.googleDrive.connected && awaitGdriveInitialSyncRef.current) {
+              awaitGdriveInitialSyncRef.current = false;
+              await completeGoogleDriveConnection();
+            } else {
+              awaitGdriveInitialSyncRef.current = false;
             }
           }
         })
@@ -265,45 +355,63 @@ export function SyncSettingsPanel({
       active = false;
       window.clearInterval(timer);
     };
-  }, [gdriveFlowState, services, onStatusChange, applyLoadedState]);
+  }, [gdriveFlowState, services, onStatusChange, completeGoogleDriveConnection]);
 
-  const handleSaveConfig = async () => {
-    if (!draft) return;
-    setSaving(true);
-    setError(null);
+  const handleSelectProvider = (provider: SyncTransportKind) => {
     setNotice(null);
-    try {
-      const nextStatus = await services.updateSyncConfig(draft);
-      const nextConflicts = await services.getSyncConflicts();
-      applyLoadedState(nextStatus, nextConflicts, true);
-      setNotice("Sync settings saved.");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleTestConnection = async () => {
-    if (!draft) return;
-    setTesting(true);
-    setError(null);
     setTestResult(null);
+    if (provider === "disabled") {
+      void persistConfig({ transportKind: "disabled", enabled: false });
+      return;
+    }
+    if (provider === "google_drive") {
+      void persistConfig({ transportKind: "google_drive", enabled: true });
+      return;
+    }
+    const trimmedFolder = folderPathDraft.trim();
+    void persistConfig({
+      transportKind: "local_folder",
+      localFolderPath: trimmedFolder,
+      enabled: trimmedFolder.length > 0,
+    });
+  };
+
+  const commitFolderPath = async (rawPath: string) => {
+    const trimmed = rawPath.trim();
+    setFolderPathDraft(trimmed);
+    const current = configRef.current;
+    if (!current) return;
+    if (
+      current.transportKind === "local_folder" &&
+      current.localFolderPath === trimmed &&
+      current.enabled === (trimmed.length > 0)
+    ) {
+      return;
+    }
+    await persistConfig({
+      transportKind: "local_folder",
+      localFolderPath: trimmed,
+      enabled: trimmed.length > 0,
+    });
+  };
+
+  const handleBrowseFolder = async () => {
+    setError(null);
     try {
-      const res = await services.testSyncConnection(draft);
-      setTestResult(res);
+      const picked = await services.pickLocalFolder("Select Sync Folder");
+      if (picked && picked.trim().length > 0) {
+        await commitFolderPath(picked);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTesting(false);
     }
   };
 
-  const handleStartGoogleDriveAuth = async () => {
+  const handleConnectGoogleDrive = async () => {
     setGdriveStarting(true);
     setError(null);
     setNotice(null);
-    awaitGdriveAutoSaveRef.current = true;
+    awaitGdriveInitialSyncRef.current = true;
     try {
       const started = await services.startGoogleDriveAuth();
       const nextStatus = await services.getSyncStatus();
@@ -311,23 +419,8 @@ export function SyncSettingsPanel({
       onStatusChange?.(nextStatus);
       if (nextStatus.googleDrive.connected) {
         setGdriveAuthStart(null);
-        setNotice("Signed in to Google Drive.");
-        if (
-          draftRef.current &&
-          (!nextStatus.config.enabled ||
-            nextStatus.config.transportKind !== "google_drive")
-        ) {
-          awaitGdriveAutoSaveRef.current = false;
-          const saved = await services.updateSyncConfig({
-            ...draftRef.current,
-            transportKind: "google_drive",
-            enabled: true,
-          });
-          const nextConflicts = await services.getSyncConflicts();
-          applyLoadedState(saved, nextConflicts, true);
-        } else {
-          awaitGdriveAutoSaveRef.current = false;
-        }
+        awaitGdriveInitialSyncRef.current = false;
+        await completeGoogleDriveConnection();
       } else {
         setGdriveAuthStart(started);
         if (!started.openedBrowser) {
@@ -335,7 +428,7 @@ export function SyncSettingsPanel({
         }
       }
     } catch (err) {
-      awaitGdriveAutoSaveRef.current = false;
+      awaitGdriveInitialSyncRef.current = false;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setGdriveStarting(false);
@@ -343,7 +436,7 @@ export function SyncSettingsPanel({
   };
 
   const handleCancelGoogleDriveAuth = async () => {
-    awaitGdriveAutoSaveRef.current = false;
+    awaitGdriveInitialSyncRef.current = false;
     setError(null);
     try {
       const nextStatus = await services.cancelGoogleDriveAuth();
@@ -364,11 +457,59 @@ export function SyncSettingsPanel({
       setGdriveAuthStart(null);
       setStatus(nextStatus);
       onStatusChange?.(nextStatus);
-      setNotice("Signed out of Google Drive.");
+      setNotice("Disconnected from Google Drive.");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setGdriveDisconnecting(false);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    const current = configRef.current;
+    if (!current) return;
+    if (current.transportKind === "local_folder") {
+      await commitFolderPath(folderPathDraft);
+    }
+    const latest = configRef.current;
+    if (!latest) return;
+    setTesting(true);
+    setError(null);
+    setTestResult(null);
+    try {
+      const res = await services.testSyncConnection(latest);
+      setTestResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleSyncNow = async () => {
+    const current = configRef.current;
+    if (current?.transportKind === "local_folder") {
+      await commitFolderPath(folderPathDraft);
+    }
+    await executeSync("Sync finished");
+  };
+
+  const commitInterval = () => {
+    const parsed = Number.parseInt(intervalDraft, 10);
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(0, Math.min(1440, parsed))
+      : 0;
+    setIntervalDraft(String(clamped));
+    if (configRef.current && configRef.current.autoSyncIntervalMinutes !== clamped) {
+      void persistConfig({ autoSyncIntervalMinutes: clamped });
+    }
+  };
+
+  const commitProfile = () => {
+    const trimmed = profileDraft.trim() || "default";
+    setProfileDraft(trimmed);
+    if (configRef.current && configRef.current.profileId !== trimmed) {
+      void persistConfig({ profileId: trimmed });
     }
   };
 
@@ -390,78 +531,11 @@ export function SyncSettingsPanel({
       setOauthClientIdDraft(nextStatus.googleDrive.customClientId);
       setOauthClientSecretDraft("");
       setClearOauthSecret(false);
-      setNotice("Google OAuth credentials saved.");
+      setNotice("Google OAuth override saved.");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingOauth(false);
-    }
-  };
-
-  const applySyncRunResult = (res: SyncRunResult, verb: string) => {
-    applyLoadedState(res.status, res.conflicts, false);
-    if (res.conflicts.length > 0) {
-      setNotice(
-        `Sync paused: ${res.conflicts.length} conflict${res.conflicts.length === 1 ? "" : "s"} to resolve.`,
-      );
-    } else {
-      const parts: string[] = [];
-      const pulledWorks = res.pulledWorks ?? 0;
-      const pulledSessions = res.pulledSessions ?? 0;
-      if (pulledWorks > 0) {
-        parts.push(`pulled ${pulledWorks} work${pulledWorks === 1 ? "" : "s"}`);
-      }
-      if (pulledSessions > 0) {
-        parts.push(
-          `pulled ${pulledSessions} session${pulledSessions === 1 ? "" : "s"}`,
-        );
-      }
-      if (res.pulledChunks > 0) {
-        parts.push(
-          `${res.pulledChunks} chunk${res.pulledChunks === 1 ? "" : "s"} pulled`,
-        );
-      }
-      if (res.pushedGeneration !== null) parts.push(`pushed #${res.pushedGeneration}`);
-      if (res.pushedChunks > 0) parts.push(`${res.pushedChunks} uploaded`);
-      if (parts.length === 0 && res.localChanged) {
-        parts.push("updated local library from remote");
-      }
-      setNotice(
-        parts.length > 0 ? `${verb}: ${parts.join(", ")}.` : `${verb}: up to date.`,
-      );
-      onDataChanged?.();
-    }
-  };
-
-  const handleRunSync = async () => {
-    setSyncing(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await services.runSync();
-      applySyncRunResult(res, "Sync finished");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      void refreshAll(false).catch(() => {});
-    } finally {
-      setSyncing(false);
-    }
-  };
-
-  const handleResolveConflict = async (
-    conflictId: string,
-    resolution: Parameters<AppServices["resolveSyncConflict"]>[0]["resolution"],
-  ) => {
-    setResolvingId(conflictId);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await services.resolveSyncConflict({ conflictId, resolution });
-      applySyncRunResult(res, "Conflict resolved & synced");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setResolvingId(null);
     }
   };
 
@@ -474,13 +548,17 @@ export function SyncSettingsPanel({
         mode === "replace_local"
           ? await services.replaceLocalFromRemote()
           : await services.forcePublishLocal();
-      setConfirmRecovery(null);
-      applySyncRunResult(
-        res,
-        mode === "replace_local"
-          ? "Local library replaced from remote (emergency backup created)"
-          : "Local library force-published to remote (emergency backup created)",
+      applyStatus(res.status, false);
+      setNotice(
+        formatSyncSummary(
+          res,
+          mode === "replace_local"
+            ? "Replaced device from cloud"
+            : "Overwrote cloud with device",
+        ),
       );
+      onDataChanged?.();
+      setConfirmRecovery(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -488,391 +566,77 @@ export function SyncSettingsPanel({
     }
   };
 
-  if (loading || !status || !draft) {
+  if (loading || !status || !config) {
     return (
-      <div className="flex items-center justify-center gap-2 p-8 text-xs text-[var(--text-secondary)]">
+      <div className="flex items-center gap-2 py-8 text-xs text-[var(--m3-on-surface-variant)]">
         <Loader2 className="h-4 w-4 animate-spin" />
-        Loading sync state...
+        <span>Loading sync settings…</span>
       </div>
     );
   }
 
-  const badge = stateBadgeInfo(status.state);
-  const savedBaseline = configToUpdate(status.config);
-  const hasUnsavedConfig =
-    draft.enabled !== savedBaseline.enabled ||
-    draft.transportKind !== savedBaseline.transportKind ||
-    draft.profileId.trim() !== savedBaseline.profileId.trim() ||
-    draft.localFolderPath.trim() !== savedBaseline.localFolderPath.trim() ||
-    draft.syncCovers !== savedBaseline.syncCovers ||
-    (draft.syncMediaServers ?? false) !== (savedBaseline.syncMediaServers ?? false) ||
-    (draft.syncJimaku ?? false) !== (savedBaseline.syncJimaku ?? false) ||
-    draft.autoSyncIntervalMinutes !== savedBaseline.autoSyncIntervalMinutes;
-  const gdriveDisconnected =
-    draft.transportKind === "google_drive" && !status.googleDrive.connected;
-  const canRunSync =
-    status.config.enabled &&
-    status.config.transportKind !== "disabled" &&
-    (status.config.transportKind !== "google_drive" ||
-      status.googleDrive.connected) &&
-    !hasUnsavedConfig &&
+  const statusInfo = stateStatusText(status);
+  const isGoogleDrive = config.transportKind === "google_drive";
+  const isSharedFolder = config.transportKind === "local_folder";
+  const canSyncGoogleDrive =
+    isGoogleDrive && status.googleDrive.connected && !syncing && !recovering;
+  const canSyncSharedFolder =
+    isSharedFolder &&
+    folderPathDraft.trim().length > 0 &&
     !syncing &&
-    conflicts.length === 0;
+    !recovering;
 
   return (
-    <div className="space-y-4 text-xs">
-      {error && (
-        <div className="rounded-xl border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-3 py-2 text-[var(--danger)]">
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="rounded-xl border border-[var(--success)]/40 bg-[var(--success)]/10 px-3 py-2 text-[var(--success)]">
-          {notice}
-        </div>
-      )}
-
-      {/* Status & Quick Actions Banner */}
-      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              {status.config.enabled && status.config.transportKind !== "disabled" ? (
-                <Cloud className="h-4 w-4 text-[var(--m3-primary)]" />
-              ) : (
-                <CloudOff className="h-4 w-4 text-[var(--text-secondary)]" />
-              )}
-              <span className="text-sm font-semibold text-[var(--text-primary)]">
-                Sync
-              </span>
-              <span
-                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${badge.classes}`}
-              >
-                {badge.label}
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]">
-              <span>
-                Last synced:{" "}
-                <strong className="text-[var(--text-primary)]">
-                  {status.lastSyncAtMs
-                    ? new Date(status.lastSyncAtMs).toLocaleString()
-                    : "Never"}
-                </strong>
-              </span>
-              {status.pendingConflictsCount > 0 && (
-                <span className="font-medium text-amber-400">
-                  {status.pendingConflictsCount} conflict(s)
-                </span>
-              )}
-            </div>
+    <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] divide-y divide-[var(--border-subtle)] text-xs text-[var(--m3-on-surface)]">
+      {/* Section 1: Provider & Connection */}
+      <section className="space-y-4 p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-[var(--m3-on-surface)]">
+              Provider &amp; Connection
+            </h3>
+            <p className="mt-0.5 text-xs text-[var(--m3-on-surface-variant)]">
+              Changes save automatically and keep your devices in sync.
+            </p>
           </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleTestConnection()}
-              disabled={testing || draft.transportKind === "disabled" || gdriveDisconnected}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
-            >
-              {testing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Wifi className="h-3.5 w-3.5" />
-              )}
-              Test
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleRunSync()}
-              disabled={!canRunSync}
-              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
-            >
-              {syncing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-              Sync Now
-            </button>
-          </div>
-        </div>
-
-        {hasUnsavedConfig && (
-          <p className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
-            Save changes before syncing.
-          </p>
-        )}
-
-        {status.lastError && (
-          <p className="mt-2 rounded-lg bg-[var(--danger)]/10 px-2.5 py-1.5 text-[11px] text-[var(--danger)]">
-            Last error: {status.lastError}
-          </p>
-        )}
-
-        {testResult && (
-          <div className="mt-2 flex items-center gap-2 rounded-lg bg-[var(--success)]/10 px-2.5 py-1.5 text-[11px] text-[var(--success)]">
-            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-            <span>
-              {testResult.message} ({testResult.remoteFilesCount} remote files visible)
+          <div className="flex items-center gap-2 text-xs">
+            {saving && (
+              <span className="text-[var(--m3-on-surface-variant)]">Saving…</span>
+            )}
+            <span className={`font-medium ${statusInfo.toneClass}`}>
+              {statusInfo.label}
             </span>
-          </div>
-        )}
-      </div>
-
-      {/* Pending Conflict Queue */}
-      {conflicts.length > 0 && (
-        <div className="space-y-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4">
-          <div className="flex items-center gap-2 text-sm font-semibold text-amber-300">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            {conflicts.length} Sync Conflict{conflicts.length === 1 ? "" : "s"}
-          </div>
-          <p className="text-[11px] text-[var(--text-secondary)]">
-            Choose which version to keep.
-          </p>
-
-          <div className="space-y-2.5">
-            {conflicts.map((c) => {
-              const busy = resolvingId === c.id;
-              const dup = c.duplicateCandidates;
-              const rDraft = renameDrafts[c.id];
-              return (
-                <div
-                  key={c.id}
-                  className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface-low)] p-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <span className="font-semibold text-[var(--text-primary)]">
-                        {c.workTitle}
-                      </span>
-                      {c.workVariant && (
-                        <span className="ml-1.5 text-[var(--text-secondary)]">
-                          ({c.workVariant})
-                        </span>
-                      )}
-                      {c.fieldOrKey && (
-                        <span className="ml-2 rounded-md bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                          {c.fieldOrKey}
-                        </span>
-                      )}
-                    </div>
-                    <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 font-mono text-[10px] uppercase text-[var(--text-secondary)]">
-                      {c.kind.replace(/_/g, " ")}
-                    </span>
-                  </div>
-
-                  {(c.kind === "media_field" || c.kind === "extra_data_entry") && (
-                    <>
-                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-2">
-                          <div className="mb-0.5 text-[10px] font-semibold uppercase text-[var(--text-secondary)]">
-                            This Device (Local)
-                          </div>
-                          <div className="break-words text-[11px] text-[var(--text-primary)]">
-                            {formatValue(c.localValue)}
-                          </div>
-                        </div>
-                        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-2">
-                          <div className="mb-0.5 text-[10px] font-semibold uppercase text-[var(--text-secondary)]">
-                            Remote Device
-                          </div>
-                          <div className="break-words text-[11px] text-[var(--text-primary)]">
-                            {formatValue(c.remoteValue)}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void handleResolveConflict(c.id, { action: "keep_local" })
-                          }
-                          className="rounded-full bg-[var(--surface-2)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
-                        >
-                          Keep Local
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void handleResolveConflict(c.id, { action: "keep_remote" })
-                          }
-                          className="rounded-full bg-[var(--m3-primary)] px-3 py-1 text-[11px] font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
-                        >
-                          Keep Remote
-                        </button>
-                      </div>
-                    </>
-                  )}
-
-                  {c.kind === "delete_vs_update" && (
-                    <>
-                      <p className="text-[11px] text-[var(--text-secondary)]">
-                        Deleted on{" "}
-                        <strong className="text-[var(--text-primary)]">
-                          {c.deletedOn ?? "one device"}
-                        </strong>{" "}
-                        while modified on the other device ({c.entityKind}).
-                      </p>
-                      <div className="flex flex-wrap gap-2">
-                          <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void handleResolveConflict(c.id, { action: "respect_delete" })
-                          }
-                          className="rounded-full border border-[var(--danger)]/40 bg-[var(--danger)]/10 px-3 py-1 text-[11px] font-medium text-[var(--danger)] disabled:opacity-50 cursor-pointer"
-                        >
-                          Delete
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void handleResolveConflict(c.id, { action: "restore" })
-                          }
-                          className="rounded-full bg-[var(--m3-primary)] px-3 py-1 text-[11px] font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
-                        >
-                          Keep
-                        </button>
-                      </div>
-                    </>
-                  )}
-
-                  {c.kind === "duplicate_work_identity" && dup && (
-                    <div className="space-y-2.5">
-                      <p className="text-[11px] text-[var(--text-secondary)]">
-                        Two separate works share &ldquo;{dup.title}&rdquo;{" "}
-                        {dup.variant ? `(variant "${dup.variant}")` : "(default variant)"}:
-                        Local has <strong>{dup.localUnitsCount}</strong> units /{" "}
-                        <strong>{dup.localSessionsCount}</strong> sessions; Remote has{" "}
-                        <strong>{dup.remoteUnitsCount}</strong> units /{" "}
-                        <strong>{dup.remoteSessionsCount}</strong> sessions.
-                      </p>
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void handleResolveConflict(c.id, {
-                              action: "merge_histories",
-                              canonicalWorkUid: dup.localWorkUid,
-                            })
-                          }
-                          className="inline-flex items-center gap-1 rounded-full bg-[var(--m3-primary)] px-3 py-1 text-[11px] font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
-                        >
-                          <GitMerge className="h-3 w-3" />
-                          Merge (local)
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void handleResolveConflict(c.id, {
-                              action: "merge_histories",
-                              canonicalWorkUid: dup.remoteWorkUid,
-                            })
-                          }
-                          className="inline-flex items-center gap-1 rounded-full bg-[var(--surface-2)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
-                        >
-                          <GitMerge className="h-3 w-3" />
-                          Merge (remote)
-                        </button>
-                      </div>
-
-                      {rDraft && (
-                        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] p-2">
-                          <select
-                            value={rDraft.targetWorkUid}
-                            onChange={(e) =>
-                              setRenameDrafts((prev) => ({
-                                ...prev,
-                                [c.id]: { ...rDraft, targetWorkUid: e.target.value },
-                              }))
-                            }
-                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
-                          >
-                            <option value={dup.localWorkUid}>Rename Local Copy</option>
-                            <option value={dup.remoteWorkUid}>Rename Remote Copy</option>
-                          </select>
-                          <input
-                            type="text"
-                            value={rDraft.newVariant}
-                            onChange={(e) =>
-                              setRenameDrafts((prev) => ({
-                                ...prev,
-                                [c.id]: { ...rDraft, newVariant: e.target.value },
-                              }))
-                            }
-                            placeholder="New variant label..."
-                            className="min-w-[140px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] px-2.5 py-1 text-[11px] text-[var(--text-primary)]"
-                          />
-                          <button
-                            type="button"
-                            disabled={busy || !rDraft.newVariant.trim()}
-                            onClick={() =>
-                              void handleResolveConflict(c.id, {
-                                action: "rename_variant",
-                                targetWorkUid: rDraft.targetWorkUid,
-                                newVariant: rDraft.newVariant.trim(),
-                              })
-                            }
-                            className="rounded-full bg-[var(--surface-2)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
-                          >
-                            Rename &amp; Keep Both
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+            {status.lastSyncAtMs !== null && (
+              <span className="tabular-nums text-[var(--m3-on-surface-variant)]">
+                · Last synced {formatSyncTimestamp(status.lastSyncAtMs)}
+              </span>
+            )}
+            {status.remoteGeneration !== null && (
+              <span className="tabular-nums text-[var(--m3-on-surface-variant)]">
+                · Gen #{status.remoteGeneration}
+              </span>
+            )}
           </div>
         </div>
-      )}
 
-      {/* Transport Settings Form */}
-      <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="font-semibold text-[var(--text-primary)]">Provider</span>
-          <label className="flex cursor-pointer items-center gap-2 text-[var(--text-primary)]">
-            <input
-              type="checkbox"
-              checked={draft.enabled}
-              onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
-              className="accent-[var(--accent)]"
-            />
-            Enable sync
-          </label>
-        </div>
-
-        <div className="grid grid-cols-3 gap-2">
-          {(
-            [
-              { id: "disabled", label: "Off" },
-              { id: "google_drive", label: "Google Drive" },
-              { id: "local_folder", label: "Folder" },
-            ] as Array<{ id: SyncTransportKind; label: string }>
-          ).map((opt) => {
-            const active = draft.transportKind === opt.id;
+        {/* Segmented Provider Selector */}
+        <div
+          role="group"
+          aria-label="Sync provider"
+          className="inline-grid w-full max-w-md grid-cols-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] p-0.5"
+        >
+          {PROVIDER_OPTIONS.map((opt) => {
+            const active = config.transportKind === opt.id;
             return (
               <button
                 key={opt.id}
                 type="button"
-                onClick={() =>
-                  setDraft({
-                    ...draft,
-                    transportKind: opt.id,
-                    enabled: opt.id !== "disabled",
-                  })
-                }
-                className={`rounded-xl border px-3 py-2 text-center text-xs font-medium transition-colors cursor-pointer ${
+                aria-pressed={active}
+                onClick={() => handleSelectProvider(opt.id)}
+                className={`rounded-[10px] px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
                   active
-                    ? "border-[var(--m3-primary)] bg-[var(--m3-primary-container)] text-[var(--m3-on-primary-container)]"
-                    : "border-[var(--border-subtle)] bg-[var(--surface-2)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    ? "bg-[var(--m3-primary)] text-[var(--m3-on-primary)]"
+                    : "text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)]"
                 }`}
               >
                 {opt.label}
@@ -881,427 +645,528 @@ export function SyncSettingsPanel({
           })}
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <label className="block">
-            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-              Profile
-            </span>
-            <input
-              type="text"
-              value={draft.profileId}
-              onChange={(e) => setDraft({ ...draft, profileId: e.target.value })}
-              placeholder="default"
-              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--text-primary)]"
-            />
-          </label>
+        {/* Provider-Specific Connection Controls */}
+        {config.transportKind === "disabled" && (
+          <p className="text-xs text-[var(--m3-on-surface-variant)]">
+            Sync is off. Choose Google Drive or a Shared Folder (such as Syncthing) to keep your
+            library, reading progress, and preferences synchronized across devices.
+          </p>
+        )}
 
-          <label className="block">
-            <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-              Interval (min)
-            </span>
-            <input
-              type="number"
-              min={0}
-              max={1440}
-              value={draft.autoSyncIntervalMinutes}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  autoSyncIntervalMinutes: Math.max(0, Number.parseInt(e.target.value, 10) || 0),
-                })
-              }
-              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--text-primary)]"
-            />
-          </label>
-        </div>
-
-        {draft.transportKind === "google_drive" && (
-          <div className="space-y-3">
+        {isGoogleDrive && (
+          <div className="space-y-3 pt-1">
             {status.googleDrive.connected ? (
-              <div className="space-y-3 rounded-2xl border border-[var(--success)]/45 bg-[var(--surface-2)] p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-semibold text-[var(--text-primary)]">
-                        {status.googleDrive.accountEmail ||
-                          status.googleDrive.accountName ||
-                          "Google Account"}
-                      </span>
-                      <span className="rounded-full bg-[var(--success)]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[var(--success)]">
-                        Connected
-                      </span>
-                      <span className="rounded-full bg-[var(--surface-1)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                        Private
-                      </span>
-                    </div>
-                  </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs text-[var(--m3-on-surface)] tabular-nums">
+                  Connected as{" "}
+                  <span className="font-semibold">
+                    {status.googleDrive.accountEmail ??
+                      status.googleDrive.accountName ??
+                      "Google Account"}
+                  </span>
+                  {status.lastSyncAtMs !== null
+                    ? ` · Last synced ${formatSyncTimestamp(status.lastSyncAtMs)}`
+                    : " · Ready to sync"}
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={gdriveDisconnecting}
-                    onClick={() => void handleDisconnectGoogleDrive()}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                    disabled={!canSyncGoogleDrive}
+                    onClick={() => void handleSyncNow()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold text-[var(--m3-on-primary)] transition hover:opacity-90 disabled:opacity-50 cursor-pointer"
                   >
-                    {gdriveDisconnecting ? (
+                    {syncing ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
-                      <LogOut className="h-3.5 w-3.5" />
+                      <RefreshCw className="h-3.5 w-3.5" />
                     )}
-                    Sign out
+                    <span>{syncing ? "Syncing…" : "Sync Now"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={gdriveDisconnecting || syncing}
+                    onClick={() => void handleDisconnectGoogleDrive()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] px-3.5 text-xs font-medium text-[var(--m3-on-surface-variant)] transition hover:text-[var(--m3-on-surface)] disabled:opacity-50 cursor-pointer"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    <span>{gdriveDisconnecting ? "Disconnecting…" : "Disconnect"}</span>
+                  </button>
+                </div>
+              </div>
+            ) : status.googleDrive.authFlowState === "pending" ? (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="inline-flex items-center gap-2 text-xs text-[var(--m3-on-surface)]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--m3-primary)]" />
+                  Waiting for Google sign-in in your browser…
+                </span>
+                <div className="flex items-center gap-2">
+                  {gdriveAuthStart?.authUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void services.openExternalUrl(gdriveAuthStart.authUrl).catch(() => {})
+                      }
+                      className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface-high)] cursor-pointer"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Open Sign-In Page</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelGoogleDriveAuth()}
+                    className="inline-flex h-8 items-center rounded-full border border-[var(--border-subtle)] px-3.5 text-xs font-medium text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)] cursor-pointer"
+                  >
+                    Cancel
                   </button>
                 </div>
               </div>
             ) : (
-              <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-2)] p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="inline-flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-                    <Cloud className="h-4 w-4 text-[var(--m3-primary)]" />
-                    <span>Google Drive</span>
-                  </div>
-                  <span className="rounded-full bg-[var(--surface-1)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--text-secondary)]">
-                    {status.googleDrive.authFlowState === "pending"
-                      ? "Waiting for browser"
-                      : "Not connected"}
-                  </span>
-                </div>
-
-                <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                  Privately synced in Kyaru&apos;s own Drive folder.
-                </p>
-
-                {!status.googleDrive.oauthConfigured && (
-                  <p className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
-                    Add a Google OAuth Client ID below or set{" "}
-                    <code className="font-mono">KYARU_GOOGLE_CLIENT_ID</code>.
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <p className="text-xs text-[var(--m3-on-surface)]">
+                    Connect your Google account to sync via a dedicated{" "}
+                    <code className="font-mono text-[11px]">Kyaru Sync</code> folder in Google
+                    Drive.
                   </p>
-                )}
-
-                {status.googleDrive.authFlowState === "error" &&
-                  status.googleDrive.authFlowError && (
-                    <p className="rounded-lg bg-[var(--danger)]/10 px-2.5 py-1.5 text-[11px] text-[var(--danger)]">
-                      {status.googleDrive.authFlowError}
+                  {!status.googleDrive.oauthConfigured && (
+                    <p className="text-xs text-[var(--danger)]">
+                      No OAuth client is configured. Add a custom OAuth client under Advanced &amp;
+                      Recovery below.
                     </p>
                   )}
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={
-                      gdriveStarting ||
-                      !status.googleDrive.oauthConfigured ||
-                      status.googleDrive.authFlowState === "pending"
-                    }
-                    onClick={() => void handleStartGoogleDriveAuth()}
-                    className="inline-flex items-center gap-2 rounded-full bg-[var(--m3-primary)] px-4 py-2 text-xs font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
-                  >
-                    {gdriveStarting || status.googleDrive.authFlowState === "pending" ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Cloud className="h-3.5 w-3.5" />
-                    )}
-                    {status.googleDrive.authFlowState === "pending"
-                      ? "Waiting for Google Sign-In..."
-                      : "Sign in with Google"}
-                  </button>
-
-                  {status.googleDrive.authFlowState === "pending" && (
-                    <button
-                      type="button"
-                      onClick={() => void handleCancelGoogleDriveAuth()}
-                      className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                  )}
-
-                  {status.googleDrive.authFlowState === "pending" &&
-                    gdriveAuthStart?.authUrl && (
-                      <a
-                        href={gdriveAuthStart.authUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={(e) => {
-                          e.preventDefault();
-                          void services.openExternalUrl(gdriveAuthStart.authUrl).catch((err) => {
-                            setError(err instanceof Error ? err.message : String(err));
-                          });
-                        }}
-                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--m3-primary)] hover:underline cursor-pointer"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                        Open Google Sign-In Page
-                      </a>
-                    )}
                 </div>
+                <button
+                  type="button"
+                  disabled={!status.googleDrive.oauthConfigured || gdriveStarting || syncing}
+                  onClick={() => void handleConnectGoogleDrive()}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold text-[var(--m3-on-primary)] transition hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  {gdriveStarting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>
+                    {gdriveStarting ? "Connecting…" : "Connect Google Drive"}
+                  </span>
+                </button>
               </div>
             )}
 
-            {status.googleDrive.oauthProjectId && (
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)]/70 px-3 py-2 text-[11px] text-[var(--text-secondary)]">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-medium text-[var(--text-primary)]">
-                    OAuth Project: {status.googleDrive.oauthProjectId}
-                  </span>
-                </div>
-                <p className="mt-1 text-[10px] leading-relaxed text-[var(--text-secondary)]">
-                  Desktop and Android must use the same Google Cloud Project to share
-                  Drive <code className="font-mono">appDataFolder</code>.
-                </p>
-              </div>
+            {status.googleDrive.authFlowError && (
+              <p className="text-xs text-[var(--danger)]">
+                {status.googleDrive.authFlowError}
+              </p>
             )}
-
-            <details
-              open={!status.googleDrive.oauthConfigured}
-              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] p-3"
-            >
-              <summary className="flex cursor-pointer items-center justify-between gap-2 font-medium text-[var(--text-primary)]">
-                <span className="inline-flex items-center gap-1.5">
-                  <KeyRound className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                  Custom OAuth Client
-                </span>
-                <span className="rounded-full bg-[var(--surface-1)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-                  {credentialSourceLabel(status.googleDrive.credentialSource)}
-                </span>
-              </summary>
-              <div className="mt-3 space-y-2.5 text-[11px]">
-                <label className="block">
-                  <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                    Client ID
-                  </span>
-                  <input
-                    type="text"
-                    value={oauthClientIdDraft}
-                    onChange={(e) => setOauthClientIdDraft(e.target.value)}
-                    placeholder="123456789-abc.apps.googleusercontent.com"
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-                  />
-                </label>
-
-                <div>
-                  <div className="mb-1 flex items-center justify-between">
-                    <span className="font-medium text-[var(--text-secondary)]">
-                      Client Secret (Optional)
-                    </span>
-                    {status.googleDrive.hasCustomClientSecret && !clearOauthSecret && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setClearOauthSecret(true);
-                          setOauthClientSecretDraft("");
-                        }}
-                        className="text-[11px] text-[var(--danger)] hover:underline cursor-pointer"
-                      >
-                        Clear saved secret
-                      </button>
-                    )}
-                  </div>
-                  <input
-                    type="password"
-                    value={oauthClientSecretDraft}
-                    onChange={(e) => {
-                      setClearOauthSecret(false);
-                      setOauthClientSecretDraft(e.target.value);
-                    }}
-                    placeholder={
-                      clearOauthSecret
-                        ? "Secret will be cleared on save"
-                        : status.googleDrive.hasCustomClientSecret
-                          ? "Saved — leave blank to keep current secret"
-                          : "Enter OAuth client secret if required"
-                    }
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
-                  />
-                </div>
-
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    disabled={savingOauth}
-                    onClick={() => void handleSaveOAuthConfig()}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
-                  >
-                    {savingOauth && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    Save OAuth Credentials
-                  </button>
-                </div>
-              </div>
-            </details>
           </div>
         )}
 
-        {draft.transportKind === "local_folder" && (
-          <div className="space-y-1.5">
-            <label className="block">
-              <span className="mb-1 block font-medium text-[var(--text-secondary)]">
-                Folder path
+        {isSharedFolder && (
+          <div className="space-y-3 pt-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                aria-label="Sync folder path"
+                value={folderPathDraft}
+                onChange={(e) => setFolderPathDraft(e.target.value)}
+                onBlur={() => void commitFolderPath(folderPathDraft)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void commitFolderPath(folderPathDraft);
+                  }
+                }}
+                placeholder="/path/to/syncthing/kyaru-sync"
+                className="h-9 min-w-[220px] flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 font-mono text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:border-[var(--m3-primary)] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handleBrowseFolder()}
+                className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] cursor-pointer"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                <span>Browse Folder…</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={!canSyncSharedFolder}
+                onClick={() => void handleSyncNow()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold text-[var(--m3-on-primary)] transition hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                {syncing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                <span>{syncing ? "Syncing…" : "Sync Now"}</span>
+              </button>
+              <button
+                type="button"
+                disabled={folderPathDraft.trim().length === 0 || testing}
+                onClick={() => void handleTestConnection()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
+              >
+                {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{testing ? "Testing…" : "Test Connection"}</span>
+              </button>
+              {testResult && (
+                <span
+                  className={`tabular-nums text-xs ${
+                    testResult.ok ? "text-[var(--success)]" : "text-[var(--danger)]"
+                  }`}
+                >
+                  {testResult.message}
+                  {testResult.remoteManifestFound && testResult.remoteGeneration !== null
+                    ? ` (Gen #${testResult.remoteGeneration}, ${testResult.remoteFilesCount} files)`
+                    : ""}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Inline Status / Feedback Lines */}
+        {notice && (
+          <p className="tabular-nums text-xs font-medium text-[var(--success)]">
+            {notice}
+          </p>
+        )}
+        {(error || status.lastError) && (
+          <p className="text-xs text-[var(--danger)]">{error ?? status.lastError}</p>
+        )}
+      </section>
+
+      {/* Section 2: What to Sync */}
+      <section className="space-y-4 p-5">
+        <h3 className="text-sm font-semibold text-[var(--m3-on-surface)]">
+          What to Sync
+        </h3>
+
+        {/* Books & Manga Files Policy */}
+        <fieldset className="space-y-2">
+          <legend className="text-xs font-medium text-[var(--m3-on-surface)]">
+            Books &amp; Manga Files
+          </legend>
+          <div className="space-y-2 pt-1">
+            {MEDIA_POLICY_OPTIONS.map((opt) => (
+              <label
+                key={opt.id}
+                className="flex cursor-pointer items-start gap-2.5 text-xs"
+              >
+                <input
+                  type="radio"
+                  name="sync-media-policy"
+                  value={opt.id}
+                  checked={config.syncMediaPolicy === opt.id}
+                  onChange={() => void persistConfig({ syncMediaPolicy: opt.id })}
+                  className="mt-0.5 accent-[var(--m3-primary)]"
+                />
+                <span>
+                  <span className="font-medium text-[var(--m3-on-surface)]">
+                    {opt.label}
+                  </span>
+                  <span className="block text-[11px] text-[var(--m3-on-surface-variant)]">
+                    {opt.description}
+                  </span>
+                </span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+
+        {/* Core Sync Toggles */}
+        <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
+          <label className="flex cursor-pointer items-start gap-2.5">
+            <input
+              type="checkbox"
+              checked={config.syncPreferences}
+              onChange={(e) =>
+                void persistConfig({ syncPreferences: e.target.checked })
+              }
+              className="mt-0.5 accent-[var(--m3-primary)]"
+            />
+            <span>
+              <span className="font-medium text-[var(--m3-on-surface)]">
+                Preferences &amp; Settings
+              </span>
+              <span className="block text-[11px] text-[var(--m3-on-surface-variant)]">
+                Syncs portable reader, theme, Library view/sort, goal, EPUB title, and Watch
+                mining preferences.
+              </span>
+            </span>
+          </label>
+
+          <label className="flex cursor-pointer items-start gap-2.5">
+            <input
+              type="checkbox"
+              checked={config.syncCovers}
+              onChange={(e) => void persistConfig({ syncCovers: e.target.checked })}
+              className="mt-0.5 accent-[var(--m3-primary)]"
+            />
+            <span>
+              <span className="font-medium text-[var(--m3-on-surface)]">
+                Cover Images
+              </span>
+              <span className="block text-[11px] text-[var(--m3-on-surface-variant)]">
+                Syncs work and volume cover artwork alongside your library.
+              </span>
+            </span>
+          </label>
+        </div>
+
+        {/* Opt-In Sensitive Items */}
+        <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
+          <label className="flex cursor-pointer items-start gap-2.5">
+            <input
+              type="checkbox"
+              checked={Boolean(config.syncMediaServers)}
+              onChange={(e) =>
+                void persistConfig({ syncMediaServers: e.target.checked })
+              }
+              className="mt-0.5 accent-[var(--m3-primary)]"
+            />
+            <span>
+              <span className="font-medium text-[var(--m3-on-surface)]">
+                Media Servers (Jellyfin / Plex)
+              </span>
+              <span className="block text-[11px] text-[var(--m3-on-surface-variant)]">
+                Opt-in: includes server URLs and access tokens in your sync target.
+              </span>
+            </span>
+          </label>
+
+          <label className="flex cursor-pointer items-start gap-2.5">
+            <input
+              type="checkbox"
+              checked={Boolean(config.syncJimaku)}
+              onChange={(e) => void persistConfig({ syncJimaku: e.target.checked })}
+              className="mt-0.5 accent-[var(--m3-primary)]"
+            />
+            <span>
+              <span className="font-medium text-[var(--m3-on-surface)]">
+                Jimaku API Key
+              </span>
+              <span className="block text-[11px] text-[var(--m3-on-surface-variant)]">
+                Opt-in: includes your personal Jimaku API key in your sync target.
+              </span>
+            </span>
+          </label>
+        </div>
+
+        <p className="text-[11px] text-[var(--m3-on-surface-variant)]">
+          Device-local file paths, MPV plugins, HTTP server bind settings, and torrent jobs are
+          always excluded.
+        </p>
+      </section>
+
+      {/* Section 3: Advanced & Recovery */}
+      <details data-testid="sync-advanced-details" className="group">
+        <summary className="flex cursor-pointer list-none items-center justify-between p-5 text-sm font-semibold text-[var(--m3-on-surface)] hover:bg-[var(--m3-surface)]/50">
+          <span>Advanced &amp; Recovery</span>
+          <ChevronRight className="h-4 w-4 text-[var(--m3-on-surface-variant)] transition-transform group-open:rotate-90" />
+        </summary>
+
+        <div className="space-y-5 border-t border-[var(--border-subtle)] px-5 py-4">
+          {/* Background Interval & Profile Name */}
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className="block space-y-1">
+              <span className="font-medium text-[var(--m3-on-surface)]">
+                Background Sync Interval (minutes)
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={1440}
+                value={intervalDraft}
+                onChange={(e) => setIntervalDraft(e.target.value)}
+                onBlur={commitInterval}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitInterval();
+                  }
+                }}
+                className="h-9 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 tabular-nums text-xs text-[var(--m3-on-surface)] focus:border-[var(--m3-primary)] focus:outline-none"
+              />
+              <span className="block text-[11px] text-[var(--m3-on-surface-variant)]">
+                Set to <span className="tabular-nums">0</span> for manual sync only.
+              </span>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="font-medium text-[var(--m3-on-surface)]">
+                Profile Name
               </span>
               <input
                 type="text"
-                value={draft.localFolderPath}
-                onChange={(e) => setDraft({ ...draft, localFolderPath: e.target.value })}
-                placeholder="/home/user/Sync/kyaru"
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                value={profileDraft}
+                onChange={(e) => setProfileDraft(e.target.value)}
+                onBlur={commitProfile}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitProfile();
+                  }
+                }}
+                placeholder="default"
+                className="h-9 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 font-mono text-xs text-[var(--m3-on-surface)] focus:border-[var(--m3-primary)] focus:outline-none"
               />
+              <span className="block text-[11px] text-[var(--m3-on-surface-variant)]">
+                Isolates separate sync namespaces within the same provider.
+              </span>
             </label>
           </div>
-        )}
 
-        {draft.transportKind !== "disabled" && (
-          <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-2)]/70 p-3">
-            <div className="text-[11px] font-semibold text-[var(--text-primary)]">
-              Sync Scope
+          {/* Custom Google OAuth Override */}
+          <div className="space-y-3 border-t border-[var(--border-subtle)] pt-4">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h4 className="font-semibold text-[var(--m3-on-surface)]">
+                Custom Google OAuth Override
+              </h4>
+              <span className="tabular-nums text-[11px] text-[var(--m3-on-surface-variant)]">
+                {credentialSourceLabel(status.googleDrive.credentialSource)} · OAuth Project:{" "}
+                {status.googleDrive.oauthProjectId ?? "—"}
+              </span>
             </div>
-            <label className="flex cursor-pointer items-center gap-2 text-[var(--text-primary)]">
-              <input
-                type="checkbox"
-                checked={draft.syncCovers}
-                onChange={(e) =>
-                  setDraft({ ...draft, syncCovers: e.target.checked })
-                }
-                className="accent-[var(--accent)]"
-              />
-              <span>Sync cover images</span>
-            </label>
-
-            <label className="flex cursor-pointer items-start gap-2 text-[var(--text-primary)]">
-              <input
-                type="checkbox"
-                checked={draft.syncMediaServers ?? false}
-                onChange={(e) =>
-                  setDraft({ ...draft, syncMediaServers: e.target.checked })
-                }
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>
-                <span className="block">Sync Jellyfin / Plex media servers</span>
-                <span className="block text-[10px] text-[var(--text-secondary)]">
-                  Includes server URLs &amp; access tokens; off by default.
-                </span>
-              </span>
-            </label>
-
-            <label className="flex cursor-pointer items-start gap-2 text-[var(--text-primary)]">
-              <input
-                type="checkbox"
-                checked={draft.syncJimaku ?? false}
-                onChange={(e) =>
-                  setDraft({ ...draft, syncJimaku: e.target.checked })
-                }
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>
-                <span className="block">Sync Jimaku API key</span>
-                <span className="block text-[10px] text-[var(--text-secondary)]">
-                  Includes personal Jimaku API key; off by default.
-                </span>
-              </span>
-            </label>
-
-            <p className="text-[10px] leading-relaxed text-[var(--text-secondary)]">
-              All portable preferences (telemetry rules, Library view/sort, custom
-              goals, Watch mining fields, EPUB title rules, theme &amp; reader defaults)
-              sync automatically across devices. Media Servers and Jimaku are opt-in.
+            <p className="text-[11px] text-[var(--m3-on-surface-variant)]">
+              Optional: leave blank to use Kyaru&apos;s bundled Google OAuth credentials.
             </p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block space-y-1">
+                <span className="text-[11px] text-[var(--m3-on-surface-variant)]">
+                  OAuth Client ID
+                </span>
+                <input
+                  type="text"
+                  value={oauthClientIdDraft}
+                  onChange={(e) => setOauthClientIdDraft(e.target.value)}
+                  placeholder="123456789012-xxxx.apps.googleusercontent.com"
+                  className="h-9 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 font-mono text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:border-[var(--m3-primary)] focus:outline-none"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[11px] text-[var(--m3-on-surface-variant)]">
+                  OAuth Client Secret (optional)
+                </span>
+                <input
+                  type="password"
+                  value={oauthClientSecretDraft}
+                  onChange={(e) => {
+                    setOauthClientSecretDraft(e.target.value);
+                    if (e.target.value.length > 0) setClearOauthSecret(false);
+                  }}
+                  placeholder={
+                    status.googleDrive.hasCustomClientSecret
+                      ? "•••••••• (saved)"
+                      : "Optional desktop secret"
+                  }
+                  className="h-9 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--m3-surface)] px-3 font-mono text-xs text-[var(--m3-on-surface)] placeholder:text-[var(--m3-on-surface-variant)] focus:border-[var(--m3-primary)] focus:outline-none"
+                />
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {status.googleDrive.hasCustomClientSecret ? (
+                <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-[var(--m3-on-surface-variant)]">
+                  <input
+                    type="checkbox"
+                    checked={clearOauthSecret}
+                    onChange={(e) => {
+                      setClearOauthSecret(e.target.checked);
+                      if (e.target.checked) setOauthClientSecretDraft("");
+                    }}
+                    className="accent-[var(--m3-primary)]"
+                  />
+                  <span>Clear saved secret</span>
+                </label>
+              ) : (
+                <span />
+              )}
+              <button
+                type="button"
+                disabled={savingOauth}
+                onClick={() => void handleSaveOAuthConfig()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
+              >
+                {savingOauth && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>Save OAuth Override</span>
+              </button>
+            </div>
           </div>
-        )}
 
-        <div className="flex justify-end pt-1">
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => void handleSaveConfig()}
-            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] disabled:opacity-50 cursor-pointer"
-          >
-            {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            Save
-          </button>
-        </div>
-      </div>
-
-      {/* Hoshi-Reader-Android EPUB Progress Adapter (collapsed by default) */}
-      <details
-        data-testid="hoshi-compatibility-details"
-        className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4"
-      >
-        <summary className="cursor-pointer list-none">
-          <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
-            <BookOpen className="h-4 w-4 text-[var(--accent)]" />
-            <span>Hoshi Reader App Compatibility (External App Progress Only)</span>
+          {/* Hoshi-Reader-Android Compatibility */}
+          <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
+            <h4 className="font-semibold text-[var(--m3-on-surface)]">
+              Hoshi-Reader-Android Compatibility
+            </h4>
+            <HoshiAndroidSyncPanel
+              services={services}
+              googleDriveStatus={status.googleDrive}
+              onDataChanged={onDataChanged}
+            />
           </div>
-          <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
-            Only for syncing progress with the separate Hoshi Reader app — not for
-            Kyaru-to-Kyaru sync (use Kyaru Sync above for Desktop &amp; Android).
-          </p>
-        </summary>
-        <div className="mt-3">
-          <HoshiAndroidSyncPanel
-            services={services}
-            googleDriveStatus={status.googleDrive}
-            onDataChanged={onDataChanged}
-          />
-        </div>
-      </details>
 
-      {/* Overwrite Controls */}
-      <details className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-4">
-        <summary className="flex cursor-pointer items-center gap-2 font-semibold text-[var(--text-primary)]">
-          <ShieldAlert className="h-4 w-4 text-amber-400" />
-          Overwrite
-        </summary>
-        <div className="mt-3 space-y-3 text-[11px] text-[var(--text-secondary)]">
-          <p>A safety backup is saved first.</p>
-
-          {confirmRecovery ? (
-            <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3">
-              <div className="font-semibold text-amber-300">
-                {confirmRecovery === "replace_local"
-                  ? "Replace local data with remote?"
-                  : "Overwrite remote with local data?"}
-              </div>
-              <p>
-                {confirmRecovery === "replace_local"
-                  ? "Replaces your local library and sessions with the remote copy."
-                  : "Replaces the remote copy with your local library and sessions."}
+          {/* Recovery Actions */}
+          <div className="space-y-3 border-t border-[var(--border-subtle)] pt-4">
+            <div className="space-y-0.5">
+              <h4 className="font-semibold text-[var(--m3-on-surface)]">Recovery</h4>
+              <p className="text-[11px] text-[var(--m3-on-surface-variant)]">
+                An automatic emergency ZIP backup of your local database is created before either
+                recovery action runs.
               </p>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  disabled={recovering}
-                  onClick={() => void handleRecoveryAction(confirmRecovery)}
-                  className="inline-flex items-center gap-1 rounded-full bg-amber-500 px-3 py-1 font-semibold text-black disabled:opacity-50 cursor-pointer"
-                >
-                  {recovering && <Loader2 className="h-3 w-3 animate-spin" />}
-                  Confirm
-                </button>
-                <button
-                  type="button"
-                  disabled={recovering}
-                  onClick={() => setConfirmRecovery(null)}
-                  className="rounded-full bg-[var(--surface-2)] px-3 py-1 text-[var(--text-primary)] cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
             </div>
-          ) : (
-            <div className="flex flex-wrap gap-2">
+
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={draft.transportKind === "disabled"}
+                disabled={recovering || syncing}
                 onClick={() => setConfirmRecovery("replace_local")}
-                className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3.5 py-1.5 font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                className="inline-flex h-8 items-center rounded-full border border-[var(--border-subtle)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
               >
-                Use remote
+                Replace Device from Cloud
               </button>
               <button
                 type="button"
-                disabled={draft.transportKind === "disabled"}
+                disabled={recovering || syncing}
                 onClick={() => setConfirmRecovery("force_publish")}
-                className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-2)] px-3.5 py-1.5 font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] disabled:opacity-50 cursor-pointer"
+                className="inline-flex h-8 items-center rounded-full border border-[var(--border-subtle)] px-3.5 text-xs font-medium text-[var(--m3-on-surface)] transition hover:bg-[var(--m3-surface-high)] disabled:opacity-50 cursor-pointer"
               >
-                Use local
+                Overwrite Cloud with Device
               </button>
             </div>
-          )}
+
+            {confirmRecovery !== null && (
+              <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
+                <p className="text-xs text-[var(--danger)]">
+                  {confirmRecovery === "replace_local"
+                    ? "Replace this device's library and history with the latest cloud snapshot? An automatic emergency ZIP backup will be created first."
+                    : "Overwrite the cloud sync target with this device's current data? An automatic emergency ZIP backup will be created first."}
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={recovering}
+                    onClick={() => void handleRecoveryAction(confirmRecovery)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--danger)] px-4 text-xs font-semibold text-white transition hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  >
+                    {recovering && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>
+                      {confirmRecovery === "replace_local"
+                        ? "Confirm Replace Device"
+                        : "Confirm Overwrite Cloud"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={recovering}
+                    onClick={() => setConfirmRecovery(null)}
+                    className="inline-flex h-8 items-center rounded-full border border-[var(--border-subtle)] px-3.5 text-xs font-medium text-[var(--m3-on-surface-variant)] hover:text-[var(--m3-on-surface)] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </details>
     </div>

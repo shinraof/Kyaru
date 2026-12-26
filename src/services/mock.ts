@@ -27,6 +27,7 @@ import type {
   DashboardRangeRequest,
   DashboardRangeResponse,
   DashboardSnapshot,
+  DownloadSyncedMediaResult,
   GoalInput,
   GoalWithProgress,
   GsmImportApplyRequest,
@@ -70,6 +71,7 @@ import type {
   SentenceSearchResponse,
   SessionSummary,
   StreakSummary,
+  SyncTransferProgress,
   SystemThemePalette,
   Tag,
   TelemetryConfig,
@@ -964,6 +966,19 @@ export function createMockServices(): AppServices {
       mimeType: string;
       assetKind: MediaAssetKind;
       bytes?: Uint8Array;
+    }
+  >();
+
+  const mediaDownloadProgressListeners = new Set<
+    (progress: SyncTransferProgress) => void
+  >();
+
+  const mockCloudMedia = new Map<
+    string,
+    {
+      sha256: string;
+      sizeBytes: number;
+      mokuroSha256: string | null;
     }
   >();
 
@@ -4230,30 +4245,12 @@ export function createMockServices(): AppServices {
         profileId: config.profileId.trim() || "default",
         localFolderPath: config.localFolderPath.trim(),
         syncCovers: config.syncCovers,
+        syncMediaPolicy: config.syncMediaPolicy ?? "auto_novels_ondemand_manga",
+        syncPreferences: config.syncPreferences ?? true,
         syncMediaServers: config.syncMediaServers ?? false,
         syncJimaku: config.syncJimaku ?? false,
         autoSyncIntervalMinutes: config.autoSyncIntervalMinutes,
       };
-      if (config.profileId.trim() === "conflict-demo" && mockSyncConflicts.length === 0) {
-        const firstWork = Array.from(works.values())[0];
-        mockSyncConflicts = [
-          {
-            id: `work_field:${firstWork?.uid ?? "w-demo"}:description`,
-            kind: "media_field",
-            entityKind: "work",
-            entityUid: firstWork?.uid ?? "w-demo",
-            workUid: firstWork?.uid ?? "w-demo",
-            workTitle: firstWork?.title ?? "Sample Work",
-            workVariant: firstWork?.variant ?? "",
-            fieldOrKey: "description",
-            baseValue: "Previous description",
-            localValue: firstWork?.description ?? "Local description",
-            remoteValue: "Remote updated description",
-            deletedOn: null,
-            duplicateCandidates: null,
-          },
-        ];
-      }
       return buildMockSyncStatus();
     },
 
@@ -4284,25 +4281,11 @@ export function createMockServices(): AppServices {
       if (mockSyncConfig.transportKind === "google_drive" && !mockGoogleDriveAuth.connected) {
         throw new Error("Google Drive is not connected");
       }
-      if (mockSyncConflicts.length > 0) {
-        return {
-          status: buildMockSyncStatus(),
-          conflicts: [...mockSyncConflicts],
-          pushedGeneration: null,
-          pulledChunks: 0,
-          pushedChunks: 0,
-          invalidatedDates: [],
-          localChanged: false,
-          pulledWorks: 0,
-          pulledSessions: 0,
-        };
-      }
       mockRemoteGeneration = (mockRemoteGeneration ?? 0) + 1;
       mockLastSyncAtMs = Date.now();
       mockRemoteBackupState = Array.from(works.values()).map((w) => ({ ...w }));
       return {
         status: buildMockSyncStatus(),
-        conflicts: [],
         pushedGeneration: mockRemoteGeneration,
         pulledChunks: 0,
         pushedChunks: 1,
@@ -4310,49 +4293,9 @@ export function createMockServices(): AppServices {
         localChanged: false,
         pulledWorks: 0,
         pulledSessions: 0,
-      };
-    },
-
-    async getSyncConflicts() {
-      return [...mockSyncConflicts];
-    },
-
-    async resolveSyncConflict(req) {
-      const idx = mockSyncConflicts.findIndex((c) => c.id === req.conflictId);
-      if (idx < 0) {
-        throw new Error(`Unknown sync conflict '${req.conflictId}'`);
-      }
-      const conflict = mockSyncConflicts[idx];
-      let localChanged = false;
-      if (
-        req.resolution.action === "keep_remote" &&
-        conflict.kind === "media_field" &&
-        conflict.workUid &&
-        works.has(conflict.workUid) &&
-        conflict.fieldOrKey === "description" &&
-        typeof conflict.remoteValue === "string"
-      ) {
-        const w = works.get(conflict.workUid)!;
-        works.set(w.uid, { ...w, description: conflict.remoteValue, updatedAt: Date.now() });
-        localChanged = true;
-      }
-      mockSyncConflicts.splice(idx, 1);
-      let pushedGeneration: number | null = null;
-      if (mockSyncConflicts.length === 0) {
-        mockRemoteGeneration = (mockRemoteGeneration ?? 0) + 1;
-        mockLastSyncAtMs = Date.now();
-        pushedGeneration = mockRemoteGeneration;
-      }
-      return {
-        status: buildMockSyncStatus(),
-        conflicts: [...mockSyncConflicts],
-        pushedGeneration,
-        pulledChunks: 0,
-        pushedChunks: pushedGeneration ? 1 : 0,
-        invalidatedDates: [],
-        localChanged,
-        pulledWorks: localChanged ? 1 : 0,
-        pulledSessions: 0,
+        autoMergedDuplicates: 0,
+        uploadedMediaBlobs: 0,
+        downloadedMediaBlobs: 0,
       };
     },
 
@@ -4361,11 +4304,9 @@ export function createMockServices(): AppServices {
         works.clear();
         for (const w of mockRemoteBackupState) works.set(w.uid, { ...w });
       }
-      mockSyncConflicts = [];
       mockLastSyncAtMs = Date.now();
       return {
         status: buildMockSyncStatus(),
-        conflicts: [],
         pushedGeneration: null,
         pulledChunks: 1,
         pushedChunks: 0,
@@ -4373,17 +4314,18 @@ export function createMockServices(): AppServices {
         localChanged: true,
         pulledWorks: works.size,
         pulledSessions: 0,
+        autoMergedDuplicates: 0,
+        uploadedMediaBlobs: 0,
+        downloadedMediaBlobs: 0,
       };
     },
 
     async forcePublishLocal() {
       mockRemoteGeneration = (mockRemoteGeneration ?? 0) + 1;
       mockLastSyncAtMs = Date.now();
-      mockSyncConflicts = [];
       mockRemoteBackupState = Array.from(works.values()).map((w) => ({ ...w }));
       return {
         status: buildMockSyncStatus(),
-        conflicts: [],
         pushedGeneration: mockRemoteGeneration,
         pulledChunks: 0,
         pushedChunks: 1,
@@ -4391,6 +4333,9 @@ export function createMockServices(): AppServices {
         localChanged: false,
         pulledWorks: 0,
         pulledSessions: 0,
+        autoMergedDuplicates: 0,
+        uploadedMediaBlobs: 0,
+        downloadedMediaBlobs: 0,
       };
     },
 
@@ -4455,6 +4400,95 @@ export function createMockServices(): AppServices {
         authFlowError: null,
       };
       return buildMockSyncStatus();
+    },
+
+    async downloadSyncedUnitMedia(unitUid: string): Promise<DownloadSyncedMediaResult> {
+      const unit = units.get(unitUid);
+      if (!unit) {
+        throw new Error(`Unit not found: ${unitUid}`);
+      }
+      const work = works.get(unit.workUid);
+      const parsedProgress = parseUnitReaderProgress(unit.readerProgressJson);
+      const isManga =
+        parsedProgress.activeSurface === "manga" ||
+        Boolean(parsedProgress.manga) ||
+        (work ? isMangaSubcategory(work.subcategory) : false);
+      const cloudEntry = mockCloudMedia.get(unitUid);
+      const sha =
+        unit.mediaAssetSha256?.trim() ||
+        cloudEntry?.sha256 ||
+        computeMockSha256Hex(new TextEncoder().encode(`cloud:${unitUid}`));
+      const ext = isManga ? "cbz" : "epub";
+      const totalBytes = cloudEntry?.sizeBytes ?? (isManga ? 4_400_000 : 1_250_000);
+      const mokuroSha =
+        cloudEntry?.mokuroSha256 ?? (isManga ? `mokuro-${sha.slice(0, 16)}` : null);
+
+      const emit = (bytesTransferred: number) => {
+        const evt: SyncTransferProgress = {
+          unitUid,
+          sha256: sha,
+          bytesTransferred,
+          totalBytes,
+        };
+        for (const listener of mediaDownloadProgressListeners) {
+          listener(evt);
+        }
+      };
+
+      emit(Math.round(totalBytes * 0.35));
+      emit(Math.round(totalBytes * 0.75));
+      emit(totalBytes);
+
+      const mediaAssetUri = `managed://${sha}.${ext}`;
+      const mokuroAssetUri = mokuroSha ? `managed://${mokuroSha}.mokuro` : null;
+
+      let nextProgressJson = unit.readerProgressJson;
+      if (mokuroAssetUri) {
+        const nextProgress: UnitReaderProgress = {
+          ...parsedProgress,
+          schemaVersion: 1,
+          activeSurface: "manga",
+          manga: {
+            currentPage: parsedProgress.manga?.currentPage ?? 1,
+            totalPages: parsedProgress.manga?.totalPages ?? Math.max(1, unit.pageCount),
+            pageMode: parsedProgress.manga?.pageMode ?? "single",
+            readingDirection: parsedProgress.manga?.readingDirection ?? "rtl",
+            zoomMode: parsedProgress.manga?.zoomMode ?? "fit_screen",
+            firstPageSingle: parsedProgress.manga?.firstPageSingle ?? true,
+            mokuroVisible: parsedProgress.manga?.mokuroVisible ?? true,
+            mokuroDisplayMode: parsedProgress.manga?.mokuroDisplayMode ?? "hover",
+            mokuroAssetUri,
+          },
+          updatedAt: Date.now(),
+        };
+        nextProgressJson = JSON.stringify(nextProgress);
+      }
+
+      invalidateMockEpub(unitUid);
+      invalidateMockManga(unitUid);
+      units.set(unitUid, {
+        ...unit,
+        mediaAssetUri,
+        mediaAssetSha256: sha,
+        readerProgressJson: nextProgressJson,
+        updatedAt: Date.now(),
+      });
+      mockCloudMedia.delete(unitUid);
+
+      return {
+        unitUid,
+        mediaAssetUri,
+        mediaAssetSha256: sha,
+        mokuroAssetUri,
+        bytesDownloaded: totalBytes,
+      };
+    },
+
+    async subscribeMediaDownloadProgress(cb) {
+      mediaDownloadProgressListeners.add(cb);
+      return () => {
+        mediaDownloadProgressListeners.delete(cb);
+      };
     },
 
     async inspectUnitMediaAsset(unitUid: string): Promise<MediaAssetInfo> {
@@ -4907,13 +4941,16 @@ export function createMockServices(): AppServices {
           }
 
           const hasSyncedSha = Boolean(u.mediaAssetSha256?.trim());
+          const cloudEntry = mockCloudMedia.get(u.uid);
+          const cloudAvailable = !isBound && (Boolean(cloudEntry) || hasSyncedSha);
           const hasReaderProgress = Boolean(
             progress.epub ||
               progress.manga ||
               progress.activeSurface === "epub" ||
               progress.activeSurface === "manga",
           );
-          const isSyncedUnbound = !isBound && (hasSyncedSha || hasReaderProgress);
+          const isSyncedUnbound =
+            !isBound && (cloudAvailable || hasSyncedSha || hasReaderProgress);
 
           const surface: BookshelfSurface =
             (trimmedUri && mangaExtRe.test(trimmedUri)) ||
@@ -4922,6 +4959,16 @@ export function createMockServices(): AppServices {
             isMangaSubcategory(work.subcategory)
               ? "manga"
               : "epub";
+
+          const cloudSizeBytes = cloudAvailable
+            ? (cloudEntry?.sizeBytes ?? (surface === "manga" ? 4_400_000 : 1_250_000))
+            : null;
+          const cloudMokuroSha256 = cloudAvailable
+            ? (cloudEntry?.mokuroSha256 ??
+                (surface === "manga"
+                  ? `mokuro-${(u.mediaAssetSha256 ?? u.uid).slice(0, 16)}`
+                  : null))
+            : null;
 
           let pct = progress.percentComplete ?? 0;
           if (pct <= 0) {
@@ -4945,7 +4992,7 @@ export function createMockServices(): AppServices {
           let progressLabel: string;
           if (isFinished) {
             progressLabel = "Finished";
-          } else if (!isBound && percentComplete <= 0) {
+          } else if (!isBound && !cloudAvailable && percentComplete <= 0) {
             progressLabel = "No file";
           } else if (percentComplete > 0 || roundedPct > 0) {
             progressLabel = `${roundedPct}%`;
@@ -4968,7 +5015,7 @@ export function createMockServices(): AppServices {
               surface,
               assetBadge: trimmedUri
                 ? formatAssetBadge(trimmedUri, surface)
-                : isSyncedUnbound
+                : isSyncedUnbound && !cloudAvailable
                   ? "Bind file"
                   : null,
               percentComplete,
@@ -4976,6 +5023,9 @@ export function createMockServices(): AppServices {
               lastOpenedAt: progress.lastOpenedAt ?? null,
               isBound,
               isFinished,
+              cloudAvailable,
+              cloudSizeBytes,
+              cloudMokuroSha256,
             },
             recency,
             shortLabel: formatUnitLabel(u),
@@ -8639,6 +8689,8 @@ let mockSyncConfig: import("./types").SyncConfig = {
   profileId: "default",
   localFolderPath: "",
   syncCovers: true,
+  syncMediaPolicy: "auto_novels_ondemand_manga",
+  syncPreferences: true,
   syncMediaServers: false,
   syncJimaku: false,
   autoSyncIntervalMinutes: 0,
@@ -8658,7 +8710,6 @@ let mockGoogleDriveAuth: import("./types").GoogleDriveAuthStatus = {
 };
 let mockRemoteGeneration: number | null = null;
 let mockLastSyncAtMs: number | null = null;
-let mockSyncConflicts: import("./types").SyncConflict[] = [];
 let mockRemoteBackupState: Work[] | null = null;
 
 function buildMockSyncStatus(): import("./types").SyncStatus {
@@ -8666,16 +8717,11 @@ function buildMockSyncStatus(): import("./types").SyncStatus {
     !mockSyncConfig.enabled ||
     mockSyncConfig.transportKind === "disabled" ||
     (mockSyncConfig.transportKind === "google_drive" && !mockGoogleDriveAuth.connected);
-  const state = unconfigured
-    ? "unconfigured"
-    : mockSyncConflicts.length > 0
-      ? "conflict"
-      : "clean";
+  const state = unconfigured ? "unconfigured" : "clean";
   return {
     config: { ...mockSyncConfig },
     state,
     dirty: false,
-    pendingConflictsCount: mockSyncConflicts.length,
     lastSyncAtMs: mockLastSyncAtMs,
     lastSyncDeviceId: mockLastSyncAtMs ? "mock-device" : null,
     remoteGeneration: mockRemoteGeneration,

@@ -240,7 +240,8 @@ pub fn build_router_with_runtime(
         db.clone(),
         covers.clone(),
         telemetry.clone(),
-    );
+    )
+    .with_media_assets(media_assets.clone());
     build_router_with_services(db, covers, media_assets, telemetry, sync, opts)
 }
 
@@ -407,10 +408,9 @@ pub fn build_router_with_services(
             .route("/api/v1/sync/config", put(update_sync_config_handler))
             .route("/api/v1/sync/test", post(test_sync_connection_handler))
             .route("/api/v1/sync/run", post(run_sync_handler))
-            .route("/api/v1/sync/conflicts", get(get_sync_conflicts_handler))
             .route(
-                "/api/v1/sync/conflicts/resolve",
-                post(resolve_sync_conflict_handler),
+                "/api/v1/sync/units/{unit_uid}/download-media",
+                post(download_synced_unit_media_handler),
             )
             .route(
                 "/api/v1/sync/recover/replace-local",
@@ -1877,21 +1877,14 @@ async fn run_sync_handler(
     Ok(Json(res).into_response())
 }
 
-async fn get_sync_conflicts_handler(
+async fn download_synced_unit_media_handler(
     State(state): State<AppState>,
-) -> Result<impl IntoResponse, SyncApiError> {
-    let conflicts = state.sync.get_conflicts().await?;
-    Ok(Json(conflicts))
-}
-
-async fn resolve_sync_conflict_handler(
-    State(state): State<AppState>,
-    Json(req): Json<crate::sync::SyncConflictResolveRequest>,
+    Path(unit_uid): Path<String>,
 ) -> Result<Response, SyncApiError> {
     if let Some(resp) = reject_local_folder_over_lan(&state).await? {
         return Ok(resp);
     }
-    let res = state.sync.resolve_conflict(req).await?;
+    let res = state.sync.download_synced_unit_media(&unit_uid).await?;
     Ok(Json(res).into_response())
 }
 
@@ -6067,6 +6060,7 @@ mod tests {
             ("GET", "/api/v1/sync/status", ""),
             ("PUT", "/api/v1/sync/config", "{}"),
             ("POST", "/api/v1/sync/run", "{}"),
+            ("POST", "/api/v1/sync/units/u1/download-media", "{}"),
             ("POST", "/api/v1/sync/gdrive/oauth-config", r#"{"clientId":""}"#),
             ("POST", "/api/v1/sync/gdrive/auth/start", "{}"),
             ("POST", "/api/v1/sync/gdrive/auth/cancel", "{}"),
@@ -6103,7 +6097,8 @@ mod tests {
             db.clone(),
             covers.clone(),
             telemetry.clone(),
-        );
+        )
+        .with_media_assets(media_assets.clone());
         let lan_app = build_router_with_services(
             db.clone(),
             covers.clone(),

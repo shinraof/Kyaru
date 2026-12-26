@@ -1,12 +1,14 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EpubImportModal } from "../reader/EpubImportModal";
 import { createMockServices } from "../services/mock";
 import type {
   BookshelfWork,
+  DownloadSyncedMediaResult,
   EpubImportPreview,
   ImportedEpubResult,
   ImportEpubTargetInput,
+  SyncTransferProgress,
 } from "../services/types";
 import { BookshelfView } from "./BookshelfView";
 
@@ -473,6 +475,239 @@ describe("BookshelfView", () => {
           gridZoom: 130,
         }),
       );
+    });
+  });
+
+  it("displays unboxed Cloud size with tabular-nums on cloud-available single-book cards, shows live download progress, and opens the reader on completion", async () => {
+    const services = createMockServices();
+    const onOpenReader = vi.fn();
+    const onShelfMutated = vi.fn();
+
+    const cloudSize = Math.round(4.2 * 1024 * 1024);
+    let isDownloaded = false;
+
+    vi.spyOn(services, "getReadingBookshelf").mockImplementation(async () => [
+      {
+        uid: "work-cloud-manga",
+        title: "クラウド漫画 1",
+        variant: "",
+        subcategory: "Manga",
+        description: "",
+        coverBlobSha256: null,
+        updatedAt: 3000,
+        lastReadAt: 3000,
+        resumeUnitUid: "unit-cloud-1",
+        resumeUnitLabel: "Vol. 1",
+        overallPercentComplete: 0,
+        bookmarkSummary: "Unread",
+        isFinished: false,
+        boundUnitCount: isDownloaded ? 1 : 0,
+        units: [
+          {
+            uid: "unit-cloud-1",
+            workUid: "work-cloud-manga",
+            unitKind: "volume",
+            sortIndex: 1,
+            numberLabel: "1",
+            title: "クラウド漫画 1",
+            coverBlobSha256: null,
+            mediaAssetUri: isDownloaded ? "managed://abc123.cbz" : null,
+            mediaAssetSha256: "abc123",
+            surface: "manga",
+            assetBadge: isDownloaded ? "CBZ · Managed" : null,
+            percentComplete: 0,
+            progressLabel: "Unread",
+            lastOpenedAt: null,
+            isBound: isDownloaded,
+            isFinished: false,
+            cloudAvailable: !isDownloaded,
+            cloudSizeBytes: isDownloaded ? null : cloudSize,
+            cloudMokuroSha256: isDownloaded ? null : "mokuro-abc123",
+          },
+        ],
+      },
+    ]);
+
+    let progressCb: ((p: SyncTransferProgress) => void) | null = null;
+    vi.spyOn(services, "subscribeMediaDownloadProgress").mockImplementation(
+      async (cb) => {
+        progressCb = cb;
+        return () => {
+          progressCb = null;
+        };
+      },
+    );
+
+    let resolveDownload!: (res: DownloadSyncedMediaResult) => void;
+    const downloadSpy = vi
+      .spyOn(services, "downloadSyncedUnitMedia")
+      .mockImplementation(
+        () =>
+          new Promise<DownloadSyncedMediaResult>((resolve) => {
+            resolveDownload = resolve;
+          }),
+      );
+
+    render(
+      <BookshelfView
+        services={services}
+        onTitleChange={vi.fn()}
+        onOpenReader={onOpenReader}
+        onShelfMutated={onShelfMutated}
+      />,
+    );
+
+    const cloudIndicator = await screen.findByText("Cloud · 4.2 MB");
+    expect(cloudIndicator.closest("span")?.parentElement?.className).toContain(
+      "tabular-nums",
+    );
+    expect(screen.queryByText("Bind file")).toBeNull();
+    expect(document.body.textContent).not.toMatch(/\b(chars|cph|pph|lookup)\b/i);
+
+    // Clicking the card starts on-demand download
+    fireEvent.click(screen.getByText("クラウド漫画 1"));
+
+    await waitFor(() => {
+      expect(downloadSpy).toHaveBeenCalledWith("unit-cloud-1");
+      expect(progressCb).not.toBeNull();
+    });
+
+    // Emit live progress tick and verify tabular-nums progress display
+    await act(async () => {
+      progressCb?.({
+        unitUid: "unit-cloud-1",
+        sha256: "abc123",
+        bytesTransferred: Math.round(2.1 * 1024 * 1024),
+        totalBytes: cloudSize,
+      });
+    });
+
+    const progressMatches = await screen.findAllByText("Downloading · 2.1 / 4.2 MB");
+    expect(progressMatches.length).toBeGreaterThanOrEqual(1);
+    expect(
+      progressMatches.some(
+        (el) => el.closest("span")?.parentElement?.className.includes("tabular-nums"),
+      ),
+    ).toBe(true);
+
+    // Complete download -> refreshes bookshelf and opens reader
+    isDownloaded = true;
+    await act(async () => {
+      resolveDownload({
+        unitUid: "unit-cloud-1",
+        mediaAssetUri: "managed://abc123.cbz",
+        mediaAssetSha256: "abc123",
+        mokuroAssetUri: "managed://mokuro-abc123.mokuro",
+        bytesDownloaded: cloudSize,
+      });
+    });
+
+    await waitFor(() => {
+      expect(onShelfMutated).toHaveBeenCalledTimes(1);
+      expect(onOpenReader).toHaveBeenCalledWith("work-cloud-manga", "unit-cloud-1");
+    });
+  });
+
+  it("shows unboxed Cloud indicator and Download & Read button on series drill-down volume rows while keeping Bind File available", async () => {
+    const services = createMockServices();
+    const onOpenReader = vi.fn();
+
+    const cloudSize = Math.round(6.5 * 1024 * 1024);
+    let vol2Downloaded = false;
+
+    vi.spyOn(services, "getReadingBookshelf").mockImplementation(async () => [
+      {
+        uid: "work-series-cloud",
+        title: "クラウド連載",
+        variant: "",
+        subcategory: "Manga",
+        description: "",
+        coverBlobSha256: null,
+        updatedAt: 3000,
+        lastReadAt: 3000,
+        resumeUnitUid: "u-series-1",
+        resumeUnitLabel: "Vol. 1",
+        overallPercentComplete: 50,
+        bookmarkSummary: "Vol. 1 · 100%",
+        isFinished: false,
+        boundUnitCount: vol2Downloaded ? 2 : 1,
+        units: [
+          {
+            uid: "u-series-1",
+            workUid: "work-series-cloud",
+            unitKind: "volume",
+            sortIndex: 1,
+            numberLabel: "1",
+            title: "クラウド連載 1",
+            coverBlobSha256: null,
+            mediaAssetUri: "managed://v1.cbz",
+            mediaAssetSha256: "sha-v1",
+            surface: "manga",
+            assetBadge: "CBZ · Managed",
+            percentComplete: 100,
+            progressLabel: "Finished",
+            lastOpenedAt: 3000,
+            isBound: true,
+            isFinished: true,
+            cloudAvailable: false,
+            cloudSizeBytes: null,
+            cloudMokuroSha256: null,
+          },
+          {
+            uid: "u-series-2",
+            workUid: "work-series-cloud",
+            unitKind: "volume",
+            sortIndex: 2,
+            numberLabel: "2",
+            title: "クラウド連載 2",
+            coverBlobSha256: null,
+            mediaAssetUri: vol2Downloaded ? "managed://v2.cbz" : null,
+            mediaAssetSha256: "sha-v2",
+            surface: "manga",
+            assetBadge: vol2Downloaded ? "CBZ · Managed" : null,
+            percentComplete: 0,
+            progressLabel: "Unread",
+            lastOpenedAt: null,
+            isBound: vol2Downloaded,
+            isFinished: false,
+            cloudAvailable: !vol2Downloaded,
+            cloudSizeBytes: vol2Downloaded ? null : cloudSize,
+            cloudMokuroSha256: vol2Downloaded ? null : "mokuro-v2",
+          },
+        ],
+      },
+    ]);
+
+    const downloadSpy = vi
+      .spyOn(services, "downloadSyncedUnitMedia")
+      .mockImplementation(async (unitUid) => {
+        vol2Downloaded = true;
+        return {
+          unitUid,
+          mediaAssetUri: "managed://v2.cbz",
+          mediaAssetSha256: "sha-v2",
+          mokuroAssetUri: "managed://mokuro-v2.mokuro",
+          bytesDownloaded: cloudSize,
+        };
+      });
+
+    render(
+      <BookshelfView
+        services={services}
+        onTitleChange={vi.fn()}
+        onOpenReader={onOpenReader}
+      />,
+    );
+
+    fireEvent.click(await screen.findByText("クラウド連載"));
+
+    expect(await screen.findByText("Cloud · 6.5 MB")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Bind File" })).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Download & Read" }));
+    await waitFor(() => {
+      expect(downloadSpy).toHaveBeenCalledWith("u-series-2");
+      expect(onOpenReader).toHaveBeenCalledWith("work-series-cloud", "u-series-2");
     });
   });
 });

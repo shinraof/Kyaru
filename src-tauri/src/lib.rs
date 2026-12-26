@@ -680,7 +680,8 @@ pub fn run() {
                 db.clone(),
                 covers.clone(),
                 telemetry.clone(),
-            );
+            )
+            .with_media_assets(media_assets.clone());
             sync.set_app_handle(app.handle().clone());
             let _ = tauri::async_runtime::block_on(sync.recover_on_startup());
             let http_server = HttpServerController::new(
@@ -912,8 +913,7 @@ pub fn run() {
             commands::update_sync_config_cmd,
             commands::test_sync_connection_cmd,
             commands::run_sync_cmd,
-            commands::get_sync_conflicts_cmd,
-            commands::resolve_sync_conflict_cmd,
+            commands::download_synced_unit_media_cmd,
             commands::replace_local_from_remote_cmd,
             commands::force_publish_local_cmd,
             commands::update_google_drive_oauth_config_cmd,

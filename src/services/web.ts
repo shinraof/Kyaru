@@ -479,15 +479,6 @@ export function createWebServices(baseUrl = ""): AppServices {
         body: "{}",
       });
     },
-    getSyncConflicts() {
-      return requestJson(api("/sync/conflicts"));
-    },
-    resolveSyncConflict(req) {
-      return requestJson(api("/sync/conflicts/resolve"), {
-        method: "POST",
-        body: JSON.stringify(req),
-      });
-    },
     replaceLocalFromRemote() {
       return requestJson(api("/sync/recover/replace-local"), {
         method: "POST",
@@ -523,6 +514,17 @@ export function createWebServices(baseUrl = ""): AppServices {
         method: "POST",
         body: "{}",
       });
+    },
+    downloadSyncedUnitMedia(unitUid) {
+      return requestJson(
+        api(`/sync/units/${encodeURIComponent(unitUid)}/download-media`),
+        {
+          method: "POST",
+        },
+      );
+    },
+    async subscribeMediaDownloadProgress() {
+      return () => {};
     },
     inspectUnitMediaAsset(unitUid: string): Promise<MediaAssetInfo> {
       return requestJson<MediaAssetInfo>(

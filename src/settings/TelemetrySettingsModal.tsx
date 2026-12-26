@@ -651,12 +651,7 @@ export function TelemetrySettingsModal({
           >
             <Cloud className="h-3.5 w-3.5" />
             Sync
-            {syncStatus && syncStatus.pendingConflictsCount > 0 && (
-              <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-black">
-                {syncStatus.pendingConflictsCount}
-              </span>
-            )}
-            {syncStatus && syncStatus.pendingConflictsCount === 0 && syncStatus.dirty && (
+            {syncStatus && syncStatus.dirty && (
               <span
                 className="h-2 w-2 rounded-full bg-[var(--accent)]"
                 aria-label="Unsynced local changes"

@@ -306,6 +306,9 @@ pub struct BookshelfUnit {
     pub last_opened_at: Option<i64>,
     pub is_bound: bool,
     pub is_finished: bool,
+    pub cloud_available: bool,
+    pub cloud_size_bytes: Option<u64>,
+    pub cloud_mokuro_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2026,6 +2029,8 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
         units: Vec<(BookshelfUnit, i64, String, bool)>, // (unit, recency_ts, short_label, is_synced_digital)
     }
 
+    let cloud_catalog = crate::sync::snapshot::load_synced_media_catalog_conn(conn);
+
     let mut order: Vec<String> = Vec::new();
     let mut grouped: HashMap<String, WorkAcc> = HashMap::new();
 
@@ -2046,6 +2051,26 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
 
         let is_bound = trimmed_uri.is_some();
         let progress = parse_unit_progress(&raw.unit.reader_progress_json);
+        let (cloud_available, cloud_size_bytes, cloud_mokuro_sha256) = if !is_bound {
+            if let Some(entry) = cloud_catalog.by_unit_uid.get(&raw.unit.uid) {
+                (
+                    true,
+                    Some(entry.media_asset_size_bytes),
+                    entry.mokuro_asset_sha256.clone(),
+                )
+            } else if let Some(blob) = raw
+                .unit
+                .media_asset_sha256
+                .as_deref()
+                .and_then(|sha| cloud_catalog.blobs.get(sha))
+            {
+                (true, Some(blob.size_bytes), None)
+            } else {
+                (false, None, None)
+            }
+        } else {
+            (false, None, None)
+        };
         let has_asset_sha256 = raw
             .unit
             .media_asset_sha256
@@ -2053,7 +2078,10 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
         let is_synced_digital = !is_bound
-            && (has_asset_sha256 || progress.epub.is_some() || progress.manga.is_some());
+            && (cloud_available
+                || has_asset_sha256
+                || progress.epub.is_some()
+                || progress.manga.is_some());
         let surface = if matches!(asset_meta, Some((MediaAssetKind::Manga, _, _)))
             || progress.active_surface.as_deref() == Some("manga")
             || progress.manga.is_some()
@@ -2105,7 +2133,15 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
 
         let asset_badge = trimmed_uri
             .map(|u| format_bookshelf_asset_badge(u, asset_meta.map(|m| m.0)))
-            .or_else(|| is_synced_digital.then(|| "Bind file".to_string()));
+            .or_else(|| {
+                if cloud_available {
+                    Some("Cloud".to_string())
+                } else if is_synced_digital {
+                    Some("Bind file".to_string())
+                } else {
+                    None
+                }
+            });
         let recency = progress.last_opened_at.unwrap_or(0).max(progress.updated_at);
         let short_label = format_bookshelf_unit_label(&raw.unit);
 
@@ -2126,6 +2162,9 @@ pub fn list_reading_bookshelf(conn: &Connection) -> Result<Vec<BookshelfWork>, D
             last_opened_at: progress.last_opened_at,
             is_bound,
             is_finished,
+            cloud_available,
+            cloud_size_bytes,
+            cloud_mokuro_sha256,
         };
 
         let entry = grouped.entry(raw.work_uid.clone()).or_insert_with(|| {

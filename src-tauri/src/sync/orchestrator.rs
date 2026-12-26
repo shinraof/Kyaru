@@ -11,8 +11,13 @@ use uuid::Uuid;
 
 use crate::backup::create_emergency_zip_backup;
 use crate::covers::CoverStore;
+use crate::db::models::MediaCategory;
 use crate::db::schema::CURRENT_SCHEMA_VERSION;
 use crate::db::{DbError, DbHandle, DbPriority};
+use crate::media_assets::{
+    compute_file_sha256_sync, is_remote_stream_uri, parse_managed_uri, parse_unit_progress,
+    MangaReaderProgress, MediaAssetStore, MANAGED_URI_PREFIX, MAX_MANAGED_UPLOAD_BYTES,
+};
 use crate::telemetry::rollups::rebuild_stale_rollups;
 use crate::telemetry::runtime::TelemetryRuntime;
 
@@ -22,28 +27,36 @@ use super::google_drive::{
 };
 use super::local_folder::LocalFolderTransport;
 use super::merge::{
-    apply_conflict_resolutions, remap_event_payload, three_way_merge_with_options, EntityUidRemap,
-    MergeOutcome, SyncConflict, SyncConflictResolution,
+    recompute_media_blobs, remap_event_payload, three_way_merge_with_options, EntityUidRemap,
+    MergeOutcome,
 };
 use super::snapshot::{
-    allowed_sync_setting_keys, build_incremental_event_chunks,
+    allowed_sync_setting_keys, build_incremental_event_chunks, build_synced_media_catalog,
     capture_aggregate_snapshot_conn_with_options, compress_json_gzip, decompress_json_gzip,
-    load_local_events_conn, materialize_snapshot_to_db_conn_with_options, AggregateSnapshot,
-    EventChunkPayload, SyncManifest, SyncSettingsOptions, SYNC_PROTOCOL_VERSION,
+    load_local_events_conn, load_synced_media_catalog_conn,
+    materialize_snapshot_to_db_conn_with_options, save_synced_media_catalog_conn,
+    AggregateSnapshot, EventChunkPayload, MediaBlobMeta, SyncManifest, SyncMediaBlobKind,
+    SyncSettingsOptions, SyncedUnitMediaEntry, SYNC_PROTOCOL_VERSION,
 };
-use super::transport::{RemoteFileMeta, SyncError, SyncTransport};
+use super::transport::{
+    ProgressCallback, RemoteFileMeta, SyncError, SyncNamespace, SyncProviderKind,
+    SyncTransferProgress, SyncTransport,
+};
+
+pub use super::transport::SyncTransportKind;
 
 const SETTINGS_SYNC_CONFIG: &str = "__sync_config";
 const SETTINGS_SYNC_COMMIT_MARKER: &str = "__sync_apply_commit_marker";
 const MAX_CAS_RETRIES: usize = 3;
+const MANIFEST_KEY: &str = "manifest.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum SyncTransportKind {
+pub enum SyncMediaPolicy {
+    ProgressOnly,
     #[default]
-    Disabled,
-    LocalFolder,
-    GoogleDrive,
+    AutoNovelsOndemandManga,
+    AutoAll,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +65,7 @@ struct StoredSyncConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
-    pub transport_kind: SyncTransportKind,
+    pub transport_kind: SyncProviderKind,
     #[serde(default = "default_profile_id")]
     pub profile_id: String,
     #[serde(default)]
@@ -60,16 +73,21 @@ struct StoredSyncConfig {
     #[serde(default = "default_true")]
     pub sync_covers: bool,
     #[serde(default)]
-    pub auto_sync_interval_minutes: u32,
+    pub sync_media_policy: SyncMediaPolicy,
+    #[serde(default = "default_true")]
+    pub sync_preferences: bool,
     #[serde(default)]
     pub sync_media_servers: bool,
     #[serde(default)]
     pub sync_jimaku: bool,
+    #[serde(default = "default_auto_sync_interval")]
+    pub auto_sync_interval_minutes: u32,
 }
 
 impl StoredSyncConfig {
     fn settings_options(&self) -> SyncSettingsOptions {
         SyncSettingsOptions {
+            sync_preferences: self.sync_preferences,
             sync_media_servers: self.sync_media_servers,
             sync_jimaku: self.sync_jimaku,
         }
@@ -84,17 +102,23 @@ fn default_true() -> bool {
     true
 }
 
+fn default_auto_sync_interval() -> u32 {
+    15
+}
+
 impl Default for StoredSyncConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            transport_kind: SyncTransportKind::Disabled,
+            transport_kind: SyncProviderKind::Disabled,
             profile_id: default_profile_id(),
             local_folder_path: String::new(),
             sync_covers: true,
-            auto_sync_interval_minutes: 0,
+            sync_media_policy: SyncMediaPolicy::AutoNovelsOndemandManga,
+            sync_preferences: true,
             sync_media_servers: false,
             sync_jimaku: false,
+            auto_sync_interval_minutes: default_auto_sync_interval(),
         }
     }
 }
@@ -103,22 +127,27 @@ impl Default for StoredSyncConfig {
 #[serde(rename_all = "camelCase")]
 pub struct SyncConfig {
     pub enabled: bool,
-    pub transport_kind: SyncTransportKind,
+    pub transport_kind: SyncProviderKind,
     pub profile_id: String,
     pub local_folder_path: String,
     pub sync_covers: bool,
-    pub auto_sync_interval_minutes: u32,
+    #[serde(default)]
+    pub sync_media_policy: SyncMediaPolicy,
+    #[serde(default = "default_true")]
+    pub sync_preferences: bool,
     #[serde(default)]
     pub sync_media_servers: bool,
     #[serde(default)]
     pub sync_jimaku: bool,
+    #[serde(default = "default_auto_sync_interval")]
+    pub auto_sync_interval_minutes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncConfigUpdate {
     pub enabled: bool,
-    pub transport_kind: SyncTransportKind,
+    pub transport_kind: SyncProviderKind,
     #[serde(default = "default_profile_id")]
     pub profile_id: String,
     #[serde(default)]
@@ -126,11 +155,15 @@ pub struct SyncConfigUpdate {
     #[serde(default = "default_true")]
     pub sync_covers: bool,
     #[serde(default)]
-    pub auto_sync_interval_minutes: u32,
+    pub sync_media_policy: SyncMediaPolicy,
+    #[serde(default = "default_true")]
+    pub sync_preferences: bool,
     #[serde(default)]
     pub sync_media_servers: bool,
     #[serde(default)]
     pub sync_jimaku: bool,
+    #[serde(default = "default_auto_sync_interval")]
+    pub auto_sync_interval_minutes: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,7 +173,6 @@ pub enum SyncLifecycleState {
     Clean,
     Dirty,
     Syncing,
-    Conflict,
     IncompatibleRemote,
     Error,
 }
@@ -151,7 +183,6 @@ pub struct SyncStatus {
     pub config: SyncConfig,
     pub state: SyncLifecycleState,
     pub dirty: bool,
-    pub pending_conflicts_count: usize,
     pub last_sync_at_ms: Option<i64>,
     pub last_sync_device_id: Option<String>,
     pub remote_generation: Option<u64>,
@@ -173,7 +204,6 @@ pub struct SyncConnectionTestResult {
 #[serde(rename_all = "camelCase")]
 pub struct SyncRunResult {
     pub status: SyncStatus,
-    pub conflicts: Vec<SyncConflict>,
     pub pushed_generation: Option<u64>,
     pub pulled_chunks: usize,
     pub pushed_chunks: usize,
@@ -184,40 +214,22 @@ pub struct SyncRunResult {
     pub pulled_works: usize,
     #[serde(default)]
     pub pulled_sessions: usize,
+    #[serde(default)]
+    pub auto_merged_duplicates: usize,
+    #[serde(default)]
+    pub uploaded_media_blobs: usize,
+    #[serde(default)]
+    pub downloaded_media_blobs: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SyncConflictResolveRequest {
-    pub conflict_id: String,
-    pub resolution: SyncConflictResolution,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum PendingSyncPhase {
-    AwaitingConflictResolution,
-    ApplyingLocal,
-    PublishingRemote,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PendingSyncState {
-    operation_id: String,
-    profile_id: String,
-    phase: PendingSyncPhase,
-    local_baseline: AggregateSnapshot,
-    remote_snapshot: Option<AggregateSnapshot>,
-    remote_manifest: Option<SyncManifest>,
-    remote_manifest_etag: Option<String>,
-    merged_snapshot: AggregateSnapshot,
-    conflicts: Vec<SyncConflict>,
-    resolutions: BTreeMap<String, SyncConflictResolution>,
-    uid_remap: EntityUidRemap,
-    original_conflicts: Vec<SyncConflict>,
-    base_merged_snapshot: AggregateSnapshot,
-    base_uid_remap: EntityUidRemap,
+pub struct DownloadSyncedMediaResult {
+    pub unit_uid: String,
+    pub media_asset_uri: String,
+    pub media_asset_sha256: String,
+    pub mokuro_asset_uri: Option<String>,
+    pub bytes_downloaded: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +265,7 @@ pub struct SyncController {
     app_data_dir: PathBuf,
     db: DbHandle,
     covers: CoverStore,
+    media_assets: MediaAssetStore,
     telemetry: TelemetryRuntime,
     coord: Arc<SharedSyncCoord>,
     gdrive_endpoints: Option<GoogleDriveEndpoints>,
@@ -293,9 +306,11 @@ fn normalize_stored_config(update: &SyncConfigUpdate) -> Result<StoredSyncConfig
         profile_id,
         local_folder_path: update.local_folder_path.trim().to_string(),
         sync_covers: update.sync_covers,
-        auto_sync_interval_minutes: update.auto_sync_interval_minutes,
+        sync_media_policy: update.sync_media_policy,
+        sync_preferences: update.sync_preferences,
         sync_media_servers: update.sync_media_servers,
         sync_jimaku: update.sync_jimaku,
+        auto_sync_interval_minutes: update.auto_sync_interval_minutes,
     })
 }
 
@@ -328,20 +343,20 @@ fn count_pulled_works_and_sessions(
     (pulled_works, pulled_sessions)
 }
 
-fn manifest_key(profile_id: &str) -> String {
-    format!("kyaru-manifest-{profile_id}.json")
-}
-
 fn snapshot_key(snapshot_id: &str) -> String {
-    format!("kyaru-snapshot-{snapshot_id}.json.gz")
-}
-
-fn blob_key(sha256: &str) -> String {
-    format!("kyaru-blob-{sha256}")
+    format!("snapshot-{snapshot_id}.json.gz")
 }
 
 fn event_chunk_key(sha256: &str) -> String {
+    format!("{sha256}.json.gz")
+}
+
+fn local_chunk_cache_filename(sha256: &str) -> String {
     format!("kyaru-events-{sha256}.json.gz")
+}
+
+fn media_blob_key(sha256: &str, ext: &str) -> String {
+    format!("{sha256}.{ext}")
 }
 
 fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), SyncError> {
@@ -359,6 +374,33 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), SyncError> {
     Ok(())
 }
 
+fn classify_syncable_primary_media(
+    category: MediaCategory,
+    path: &Path,
+) -> Option<(SyncMediaBlobKind, &'static str)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())?;
+    match ext.as_str() {
+        "epub" => Some((SyncMediaBlobKind::Epub, "epub")),
+        "cbz" if category == MediaCategory::Reading => Some((SyncMediaBlobKind::MangaArchive, "cbz")),
+        "zip" if category == MediaCategory::Reading => Some((SyncMediaBlobKind::MangaArchive, "zip")),
+        _ => None,
+    }
+}
+
+fn resolve_local_uri_path(uri: &str, media_assets: &MediaAssetStore) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || is_remote_stream_uri(trimmed) || trimmed.starts_with("local:///") {
+        return None;
+    }
+    if trimmed.starts_with(MANAGED_URI_PREFIX) {
+        return media_assets.resolve_managed_path(trimmed).ok();
+    }
+    Some(PathBuf::from(trimmed))
+}
+
 struct SharedSyncCoord {
     lock: Mutex<()>,
     auto_notify: tokio::sync::Notify,
@@ -371,7 +413,8 @@ fn shared_sync_coord(app_data_dir: &Path) -> Arc<SharedSyncCoord> {
     use std::sync::{Mutex as StdMutex, OnceLock};
 
     static COORDS: OnceLock<StdMutex<HashMap<PathBuf, Arc<SharedSyncCoord>>>> = OnceLock::new();
-    let canonical = std::fs::canonicalize(app_data_dir).unwrap_or_else(|_| app_data_dir.to_path_buf());
+    let canonical =
+        std::fs::canonicalize(app_data_dir).unwrap_or_else(|_| app_data_dir.to_path_buf());
     let map_lock = COORDS.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
     map.entry(canonical)
@@ -387,6 +430,17 @@ fn shared_sync_coord(app_data_dir: &Path) -> Arc<SharedSyncCoord> {
         .clone()
 }
 
+struct LocalUnitMediaRow {
+    unit_uid: String,
+    work_uid: String,
+    category: MediaCategory,
+    media_asset_uri: Option<String>,
+    media_asset_sha256: Option<String>,
+    reader_progress_json: String,
+}
+
+type UploadSourceMap = HashMap<String, (PathBuf, MediaBlobMeta)>;
+
 impl SyncController {
     pub fn new(
         app_data_dir: PathBuf,
@@ -394,15 +448,23 @@ impl SyncController {
         covers: CoverStore,
         telemetry: TelemetryRuntime,
     ) -> Self {
+        let media_assets = MediaAssetStore::new(app_data_dir.join("media"))
+            .expect("initialize sync MediaAssetStore");
         let coord = shared_sync_coord(&app_data_dir);
         Self {
             app_data_dir,
             db,
             covers,
+            media_assets,
             telemetry,
             coord,
             gdrive_endpoints: None,
         }
+    }
+
+    pub fn with_media_assets(mut self, media_assets: MediaAssetStore) -> Self {
+        self.media_assets = media_assets;
+        self
     }
 
     pub fn set_app_handle(&self, handle: tauri::AppHandle) {
@@ -423,6 +485,13 @@ impl SyncController {
         if let Some(app) = self.app_handle() {
             use tauri::Emitter;
             let _ = app.emit("kyaru://sync-completed", ());
+        }
+    }
+
+    fn emit_media_download_progress(&self, progress: &SyncTransferProgress) {
+        if let Some(app) = self.app_handle() {
+            use tauri::Emitter;
+            let _ = app.emit("kyaru://media-download-progress", progress);
         }
     }
 
@@ -449,30 +518,37 @@ impl SyncController {
     }
 
     pub fn google_drive_transport(&self) -> Result<GoogleDriveTransport, SyncError> {
-        GoogleDriveTransport::from_auth_path(
+        self.google_drive_transport_for_profile("default")
+    }
+
+    pub fn google_drive_transport_for_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<GoogleDriveTransport, SyncError> {
+        GoogleDriveTransport::from_auth_path_for_profile(
             self.google_drive_auth_path(),
             self.google_drive_endpoints(),
+            profile_id,
         )
     }
 
     fn build_transport(&self, cfg: &StoredSyncConfig) -> Result<Box<dyn SyncTransport>, SyncError> {
         match cfg.transport_kind {
-            SyncTransportKind::Disabled => Err(SyncError::Validation(
+            SyncProviderKind::Disabled => Err(SyncError::Validation(
                 "Multi-device sync transport is currently disabled".into(),
             )),
-            SyncTransportKind::LocalFolder => {
-                Ok(Box::new(LocalFolderTransport::new(&cfg.local_folder_path)?))
+            SyncProviderKind::LocalFolder => Ok(Box::new(LocalFolderTransport::new(
+                &cfg.local_folder_path,
+                &cfg.profile_id,
+            )?)),
+            SyncProviderKind::GoogleDrive => {
+                Ok(Box::new(self.google_drive_transport_for_profile(&cfg.profile_id)?))
             }
-            SyncTransportKind::GoogleDrive => Ok(Box::new(self.google_drive_transport()?)),
         }
     }
 
     fn base_snapshot_path(&self) -> PathBuf {
         self.sync_dir().join("base_snapshot.json.gz")
-    }
-
-    fn pending_state_path(&self) -> PathBuf {
-        self.sync_dir().join("pending_sync_state.json.gz")
     }
 
     fn runtime_meta_path(&self) -> PathBuf {
@@ -515,28 +591,6 @@ impl SyncController {
         atomic_write_file(&self.base_snapshot_path(), &gz)
     }
 
-    fn load_pending_state(&self) -> Result<Option<PendingSyncState>, SyncError> {
-        let path = self.pending_state_path();
-        if !path.exists() {
-            return Ok(None);
-        }
-        let gz = std::fs::read(&path)?;
-        let pending = decompress_json_gzip(&gz, None)?;
-        Ok(Some(pending))
-    }
-
-    fn save_pending_state(&self, pending: &PendingSyncState) -> Result<(), SyncError> {
-        let (gz, _) = compress_json_gzip(pending)?;
-        atomic_write_file(&self.pending_state_path(), &gz)
-    }
-
-    fn remove_pending_state(&self) {
-        let p = self.pending_state_path();
-        if p.exists() {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-
     pub async fn clear_local_sync_state_after_restore(&self) {
         let _guard = self.coord.lock.lock().await;
         self.clear_local_sync_files_locked();
@@ -544,7 +598,6 @@ impl SyncController {
     }
 
     fn clear_local_sync_files_locked(&self) {
-        self.remove_pending_state();
         let base_p = self.base_snapshot_path();
         if base_p.exists() {
             let _ = std::fs::remove_file(base_p);
@@ -588,7 +641,8 @@ impl SyncController {
             .await
         {
             let covers = self.covers.clone();
-            let _ = tokio::task::spawn_blocking(move || covers.prune_unreferenced(&referenced)).await;
+            let _ =
+                tokio::task::spawn_blocking(move || covers.prune_unreferenced(&referenced)).await;
         }
     }
 
@@ -621,24 +675,20 @@ impl SyncController {
     async fn compute_status(&self) -> Result<SyncStatus, SyncError> {
         let (cfg, _) = self.load_config().await?;
         let meta = self.read_runtime_meta();
-        let pending = self.load_pending_state()?;
         let dirty = self.db.is_sync_dirty();
-        let pending_count = pending.as_ref().map(|p| p.conflicts.len()).unwrap_or(0);
         let google_drive = {
             let rt = self.coord.gdrive_auth_runtime.lock().await;
             google_drive::build_auth_status(&self.google_drive_auth_path(), &rt)
         };
 
         let unconfigured = !cfg.enabled
-            || cfg.transport_kind == SyncTransportKind::Disabled
-            || (cfg.transport_kind == SyncTransportKind::GoogleDrive && !google_drive.connected);
+            || cfg.transport_kind == SyncProviderKind::Disabled
+            || (cfg.transport_kind == SyncProviderKind::GoogleDrive && !google_drive.connected);
 
         let state = if unconfigured {
             SyncLifecycleState::Unconfigured
         } else if meta.incompatible_remote {
             SyncLifecycleState::IncompatibleRemote
-        } else if pending_count > 0 {
-            SyncLifecycleState::Conflict
         } else if meta.last_error.is_some() {
             SyncLifecycleState::Error
         } else if dirty {
@@ -654,13 +704,14 @@ impl SyncController {
                 profile_id: cfg.profile_id,
                 local_folder_path: cfg.local_folder_path,
                 sync_covers: cfg.sync_covers,
-                auto_sync_interval_minutes: cfg.auto_sync_interval_minutes,
+                sync_media_policy: cfg.sync_media_policy,
+                sync_preferences: cfg.sync_preferences,
                 sync_media_servers: cfg.sync_media_servers,
                 sync_jimaku: cfg.sync_jimaku,
+                auto_sync_interval_minutes: cfg.auto_sync_interval_minutes,
             },
             state,
             dirty,
-            pending_conflicts_count: pending_count,
             last_sync_at_ms: meta.last_sync_at_ms,
             last_sync_device_id: meta.last_sync_device_id,
             remote_generation: meta.remote_generation,
@@ -693,8 +744,8 @@ impl SyncController {
     async fn auto_enable_google_drive_after_oauth(&self) -> Result<(), SyncError> {
         let _guard = self.coord.lock.lock().await;
         let (mut cfg, _) = self.load_config().await?;
-        if cfg.transport_kind == SyncTransportKind::Disabled || !cfg.enabled {
-            cfg.transport_kind = SyncTransportKind::GoogleDrive;
+        if cfg.transport_kind == SyncProviderKind::Disabled || !cfg.enabled {
+            cfg.transport_kind = SyncProviderKind::GoogleDrive;
             cfg.enabled = true;
             let cfg_json = serde_json::to_string(&cfg)
                 .map_err(|e| SyncError::Validation(format!("Serialize config failed: {e}")))?;
@@ -777,7 +828,7 @@ impl SyncController {
         let (prev_cfg, _) = self.load_config().await?;
         let normalized = normalize_stored_config(&update)?;
         if normalized.enabled
-            && normalized.transport_kind == SyncTransportKind::LocalFolder
+            && normalized.transport_kind == SyncProviderKind::LocalFolder
             && normalized.local_folder_path.is_empty()
         {
             return Err(SyncError::Validation(
@@ -785,10 +836,15 @@ impl SyncController {
             ));
         }
 
-        let opt_in_changed = prev_cfg.sync_media_servers != normalized.sync_media_servers
-            || prev_cfg.sync_jimaku != normalized.sync_jimaku;
-        let opt_in_enabled = (!prev_cfg.sync_media_servers && normalized.sync_media_servers)
-            || (!prev_cfg.sync_jimaku && normalized.sync_jimaku);
+        let opt_in_changed = prev_cfg.sync_preferences != normalized.sync_preferences
+            || prev_cfg.sync_media_servers != normalized.sync_media_servers
+            || prev_cfg.sync_jimaku != normalized.sync_jimaku
+            || prev_cfg.sync_media_policy != normalized.sync_media_policy;
+        let opt_in_enabled = (!prev_cfg.sync_preferences && normalized.sync_preferences)
+            || (!prev_cfg.sync_media_servers && normalized.sync_media_servers)
+            || (!prev_cfg.sync_jimaku && normalized.sync_jimaku)
+            || (prev_cfg.sync_media_policy != normalized.sync_media_policy
+                && normalized.sync_media_policy != SyncMediaPolicy::ProgressOnly);
 
         let cfg_json = serde_json::to_string(&normalized)
             .map_err(|e| SyncError::Validation(format!("Serialize config failed: {e}")))?;
@@ -850,9 +906,10 @@ impl SyncController {
         };
 
         let transport = self.build_transport(&cfg)?;
-        let files: Vec<RemoteFileMeta> = transport.list_files("kyaru-").await?;
-        let m_key = manifest_key(&cfg.profile_id);
-        let manifest_opt = transport.get_bytes(&m_key).await?;
+        let files: Vec<RemoteFileMeta> = transport.list_objects(SyncNamespace::State).await?;
+        let manifest_opt = transport
+            .get_bytes(SyncNamespace::State, MANIFEST_KEY)
+            .await?;
 
         if let Some((bytes, _etag)) = manifest_opt {
             let manifest: SyncManifest = serde_json::from_slice(&bytes).map_err(|e| {
@@ -912,28 +969,6 @@ impl SyncController {
         if let Some(raw) = marker_raw {
             if let Ok(marker) = serde_json::from_str::<SyncApplyCommitMarker>(&raw) {
                 self.materialize_staged_covers(&marker.cover_hashes).await?;
-                if let Some(pending) = self.load_pending_state()? {
-                    if pending.phase == PendingSyncPhase::ApplyingLocal {
-                        if let Some(rem_snap) = pending.remote_snapshot.clone() {
-                            let stored_base = StoredBaseSnapshot {
-                                profile_id: pending.profile_id.clone(),
-                                remote_generation: pending
-                                    .remote_manifest
-                                    .as_ref()
-                                    .map(|m| m.remote_generation)
-                                    .unwrap_or(0),
-                                snapshot_sha256: pending
-                                    .remote_manifest
-                                    .as_ref()
-                                    .map(|m| m.snapshot_sha256.clone()),
-                                snapshot: rem_snap,
-                            };
-                            self.save_base_snapshot(&stored_base)?;
-                        }
-                        let _ = self.db.set_sync_dirty_persisted().await;
-                        self.remove_pending_state();
-                    }
-                }
             }
             self.db
                 .write_internal(DbPriority::High, |conn| {
@@ -955,14 +990,6 @@ impl SyncController {
             }
         }
         Ok(())
-    }
-
-    pub async fn get_conflicts(&self) -> Result<Vec<SyncConflict>, SyncError> {
-        let _guard = self.coord.lock.lock().await;
-        Ok(self
-            .load_pending_state()?
-            .map(|p| p.conflicts)
-            .unwrap_or_default())
     }
 
     pub async fn run_sync(&self) -> Result<SyncRunResult, SyncError> {
@@ -987,29 +1014,671 @@ impl SyncController {
         }
     }
 
-    async fn run_sync_locked(&self) -> Result<SyncRunResult, SyncError> {
-        if let Some(pending) = self.load_pending_state()? {
-            if !pending.conflicts.is_empty() {
-                let status = self.compute_status().await?;
-                return Ok(SyncRunResult {
-                    status,
-                    conflicts: pending.conflicts,
-                    pushed_generation: None,
-                    pulled_chunks: 0,
-                    pushed_chunks: 0,
-                    invalidated_dates: Vec::new(),
-                    local_changed: false,
-                    pulled_works: 0,
-                    pulled_sessions: 0,
+    async fn enrich_snapshot_with_local_media(
+        &self,
+        snapshot: &mut AggregateSnapshot,
+        policy: SyncMediaPolicy,
+    ) -> Result<UploadSourceMap, SyncError> {
+        if policy == SyncMediaPolicy::ProgressOnly {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<LocalUnitMediaRow> = self
+            .db
+            .read(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT u.uid, u.work_uid, w.category, u.media_asset_uri, u.media_asset_sha256, u.reader_progress_json
+                     FROM units u
+                     JOIN works w ON w.id = u.work_id",
+                )?;
+                let mapped = stmt.query_map([], |r| {
+                    let cat_s: String = r.get(2)?;
+                    let category = MediaCategory::from_db(&cat_s).unwrap_or(MediaCategory::Reading);
+                    Ok(LocalUnitMediaRow {
+                        unit_uid: r.get(0)?,
+                        work_uid: r.get(1)?,
+                        category,
+                        media_asset_uri: r.get(3)?,
+                        media_asset_sha256: r.get(4)?,
+                        reader_progress_json: r.get(5)?,
+                    })
+                })?;
+                let mut out = Vec::new();
+                for row in mapped {
+                    out.push(row?);
+                }
+                Ok(out)
+            })
+            .await?;
+
+        let media_assets = self.media_assets.clone();
+        struct DiscoveredUnitMedia {
+            work_uid: String,
+            unit_uid: String,
+            primary_meta: MediaBlobMeta,
+            primary_path: PathBuf,
+            mokuro: Option<(MediaBlobMeta, PathBuf)>,
+        }
+
+        let discovered: Vec<DiscoveredUnitMedia> = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for row in rows {
+                let Some(ref raw_uri) = row.media_asset_uri else {
+                    continue;
+                };
+                let Some(primary_path) = resolve_local_uri_path(raw_uri, &media_assets) else {
+                    continue;
+                };
+                if !primary_path.is_file() {
+                    continue;
+                }
+                let Some((kind, ext)) =
+                    classify_syncable_primary_media(row.category, &primary_path)
+                else {
+                    continue;
+                };
+                let Ok(file_meta) = std::fs::metadata(&primary_path) else {
+                    continue;
+                };
+                let size_bytes = file_meta.len();
+                if size_bytes == 0 || size_bytes > MAX_MANAGED_UPLOAD_BYTES as u64 {
+                    continue;
+                }
+
+                let sha = if let Some((managed_sha, _)) = parse_managed_uri(raw_uri) {
+                    managed_sha
+                } else if let Some(existing_sha) = row
+                    .media_asset_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| is_valid_sha256_hex(s))
+                {
+                    existing_sha.to_string()
+                } else {
+                    match compute_file_sha256_sync(&primary_path) {
+                        Ok((computed_sha, _)) => computed_sha,
+                        Err(_) => continue,
+                    }
+                };
+
+                let primary_meta = MediaBlobMeta {
+                    sha256: sha,
+                    ext: ext.to_string(),
+                    size_bytes,
+                    kind,
+                };
+
+                // Discover optional `.mokuro` sidecar (managed URI, local URI, or sibling `<stem>.mokuro`).
+                let mut mokuro = None;
+                if kind == SyncMediaBlobKind::MangaArchive {
+                    let progress = parse_unit_progress(&row.reader_progress_json);
+                    let mokuro_candidate = progress
+                        .manga
+                        .as_ref()
+                        .and_then(|m| m.mokuro_asset_uri.as_deref())
+                        .and_then(|u| resolve_local_uri_path(u, &media_assets))
+                        .filter(|p| p.is_file())
+                        .or_else(|| {
+                            if !raw_uri.trim().starts_with(MANAGED_URI_PREFIX) {
+                                let sib = primary_path.with_extension("mokuro");
+                                if sib.is_file() {
+                                    return Some(sib);
+                                }
+                            }
+                            None
+                        });
+                    if let Some(m_path) = mokuro_candidate {
+                        if let Ok(m_meta) = std::fs::metadata(&m_path) {
+                            let m_size = m_meta.len();
+                            if m_size > 0 && m_size <= MAX_MANAGED_UPLOAD_BYTES as u64 {
+                                let m_sha_opt = progress
+                                    .manga
+                                    .as_ref()
+                                    .and_then(|m| m.mokuro_asset_uri.as_deref())
+                                    .and_then(parse_managed_uri)
+                                    .map(|(s, _)| s)
+                                    .or_else(|| {
+                                        compute_file_sha256_sync(&m_path).ok().map(|(s, _)| s)
+                                    });
+                                if let Some(m_sha) = m_sha_opt {
+                                    mokuro = Some((
+                                        MediaBlobMeta {
+                                            sha256: m_sha,
+                                            ext: "mokuro".to_string(),
+                                            size_bytes: m_size,
+                                            kind: SyncMediaBlobKind::MokuroSidecar,
+                                        },
+                                        m_path,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                out.push(DiscoveredUnitMedia {
+                    work_uid: row.work_uid,
+                    unit_uid: row.unit_uid,
+                    primary_meta,
+                    primary_path,
+                    mokuro,
                 });
             }
-            if pending.phase == PendingSyncPhase::ApplyingLocal {
-                return self.finish_resolved_pending_locked(pending).await;
+            out
+        })
+        .await
+        .map_err(|e| SyncError::Transport(format!("Media scan task failed: {e}")))?;
+
+        let mut upload_sources: UploadSourceMap = HashMap::new();
+        for item in discovered {
+            if let Some(work) = snapshot.works.get_mut(&item.work_uid) {
+                if let Some(unit) = work.units.get_mut(&item.unit_uid) {
+                    unit.media_asset_sha256 = Some(item.primary_meta.sha256.clone());
+                    unit.media_asset_ext = Some(item.primary_meta.ext.clone());
+                    unit.media_asset_size_bytes = Some(item.primary_meta.size_bytes);
+                    let primary_key =
+                        media_blob_key(&item.primary_meta.sha256, &item.primary_meta.ext);
+                    snapshot
+                        .media_blobs
+                        .insert(item.primary_meta.sha256.clone(), item.primary_meta.clone());
+                    upload_sources
+                        .entry(primary_key)
+                        .or_insert((item.primary_path, item.primary_meta));
+
+                    if let Some((m_meta, m_path)) = item.mokuro {
+                        unit.mokuro_asset_sha256 = Some(m_meta.sha256.clone());
+                        unit.mokuro_asset_size_bytes = Some(m_meta.size_bytes);
+                        let m_key = media_blob_key(&m_meta.sha256, &m_meta.ext);
+                        snapshot
+                            .media_blobs
+                            .insert(m_meta.sha256.clone(), m_meta.clone());
+                        upload_sources.entry(m_key).or_insert((m_path, m_meta));
+                    }
+                }
+            }
+        }
+        recompute_media_blobs(snapshot);
+        Ok(upload_sources)
+    }
+
+    async fn upload_missing_media_blobs(
+        &self,
+        transport: &dyn SyncTransport,
+        policy: SyncMediaPolicy,
+        merged_snapshot: &AggregateSnapshot,
+        upload_sources: &UploadSourceMap,
+    ) -> Result<usize, SyncError> {
+        if policy == SyncMediaPolicy::ProgressOnly || upload_sources.is_empty() {
+            return Ok(0);
+        }
+        let remote_keys: std::collections::HashSet<String> = transport
+            .list_objects(SyncNamespace::Media)
+            .await?
+            .into_iter()
+            .map(|m| m.key)
+            .collect();
+
+        let mut uploaded = 0usize;
+        let mut sorted_keys: Vec<&String> = upload_sources.keys().collect();
+        sorted_keys.sort();
+        for key in sorted_keys {
+            let (local_path, meta) = &upload_sources[key];
+            if !merged_snapshot.media_blobs.contains_key(&meta.sha256) {
+                continue;
+            }
+            if remote_keys.contains(key) {
+                continue;
+            }
+            transport
+                .upload_file(SyncNamespace::Media, key, local_path, None)
+                .await?;
+            uploaded += 1;
+        }
+        Ok(uploaded)
+    }
+
+    async fn reconcile_synced_media_after_apply(
+        &self,
+        transport: &dyn SyncTransport,
+        policy: SyncMediaPolicy,
+        merged_snapshot: &AggregateSnapshot,
+    ) -> Result<usize, SyncError> {
+        let catalog = build_synced_media_catalog(merged_snapshot);
+        let catalog_for_save = catalog.clone();
+        self.db
+            .write_internal(DbPriority::High, move |conn| {
+                save_synced_media_catalog_conn(conn, &catalog_for_save)
+                    .map_err(|e| DbError::Validation(e.to_string()))
+            })
+            .await?;
+
+        if catalog.by_unit_uid.is_empty() {
+            return Ok(0);
+        }
+
+        let local_units: HashMap<String, (Option<String>, String)> = self
+            .db
+            .read(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT uid, media_asset_uri, reader_progress_json FROM units")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                let mut map = HashMap::new();
+                for r in rows {
+                    let (uid, uri, prog) = r?;
+                    map.insert(uid, (uri, prog));
+                }
+                Ok(map)
+            })
+            .await?;
+
+        struct PendingUnitMediaBinding {
+            unit_uid: String,
+            primary: Option<(String, String)>,
+            mokuro_uri: Option<String>,
+        }
+
+        let mut downloaded = 0usize;
+        let mut unit_bindings: Vec<PendingUnitMediaBinding> = Vec::new();
+
+        for (unit_uid, entry) in &catalog.by_unit_uid {
+            let Some((existing_uri, existing_prog_json)) = local_units.get(unit_uid) else {
+                continue;
+            };
+            let has_valid_local_primary = existing_uri.as_deref().is_some_and(|u| {
+                let trimmed = u.trim();
+                if trimmed.is_empty() || trimmed.starts_with("local:///") {
+                    false
+                } else if is_remote_stream_uri(trimmed) {
+                    true
+                } else {
+                    resolve_local_uri_path(trimmed, &self.media_assets)
+                        .is_some_and(|p| p.is_file())
+                }
+            });
+
+            let existing_prog = parse_unit_progress(existing_prog_json);
+            let has_valid_local_mokuro = existing_prog
+                .manga
+                .as_ref()
+                .and_then(|m| m.mokuro_asset_uri.as_deref())
+                .is_some_and(|u| {
+                    let trimmed = u.trim();
+                    if trimmed.is_empty() || trimmed.starts_with("local:///") {
+                        false
+                    } else if is_remote_stream_uri(trimmed) {
+                        true
+                    } else {
+                        resolve_local_uri_path(trimmed, &self.media_assets)
+                            .is_some_and(|p| p.is_file())
+                    }
+                });
+
+            let primary_key = media_blob_key(&entry.media_asset_sha256, &entry.media_asset_ext);
+            let managed_primary_uri = format!("{MANAGED_URI_PREFIX}{primary_key}");
+            let managed_primary_path = self
+                .media_assets
+                .resolve_managed_path(&managed_primary_uri)
+                .ok();
+
+            let mut bind_primary: Option<(String, String)> = None;
+            let mut primary_now_present = has_valid_local_primary;
+            let mut primary_downloaded = false;
+
+            if !has_valid_local_primary {
+                if managed_primary_path.as_ref().is_some_and(|p| p.is_file()) {
+                    bind_primary = Some((
+                        managed_primary_uri.clone(),
+                        entry.media_asset_sha256.clone(),
+                    ));
+                    primary_now_present = true;
+                } else {
+                    let should_auto_download = match policy {
+                        SyncMediaPolicy::ProgressOnly => false,
+                        SyncMediaPolicy::AutoNovelsOndemandManga => {
+                            entry.kind == SyncMediaBlobKind::Epub
+                        }
+                        SyncMediaPolicy::AutoAll => true,
+                    };
+                    if should_auto_download {
+                        let tmp = self.media_assets.temp_staging_path(&entry.media_asset_ext);
+                        match transport
+                            .download_file(
+                                SyncNamespace::Media,
+                                &primary_key,
+                                &tmp,
+                                Some(&entry.media_asset_sha256),
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(bytes) => {
+                                let (uri, sha, _, _) = self.media_assets.commit_staged_file(
+                                    &primary_key,
+                                    &tmp,
+                                    &entry.media_asset_sha256,
+                                    bytes,
+                                )?;
+                                downloaded += 1;
+                                primary_downloaded = true;
+                                primary_now_present = true;
+                                bind_primary = Some((uri, sha));
+                            }
+                            Err(SyncError::CorruptPayload(msg)) => {
+                                return Err(SyncError::CorruptPayload(msg));
+                            }
+                            Err(_) => {
+                                let _ = std::fs::remove_file(&tmp);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut bind_mokuro: Option<String> = None;
+            if !has_valid_local_mokuro {
+                if let Some(ref msha) = entry.mokuro_asset_sha256 {
+                    let m_key = media_blob_key(msha, "mokuro");
+                    let managed_m_uri = format!("{MANAGED_URI_PREFIX}{m_key}");
+                    let managed_m_path = self.media_assets.resolve_managed_path(&managed_m_uri).ok();
+                    if managed_m_path.as_ref().is_some_and(|p| p.is_file()) {
+                        bind_mokuro = Some(managed_m_uri);
+                    } else if primary_downloaded
+                        || (policy == SyncMediaPolicy::AutoAll && primary_now_present)
+                    {
+                        let tmp_m = self.media_assets.temp_staging_path("mokuro");
+                        match transport
+                            .download_file(
+                                SyncNamespace::Media,
+                                &m_key,
+                                &tmp_m,
+                                Some(msha),
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(bytes) => {
+                                let (m_uri, _, _, _) = self
+                                    .media_assets
+                                    .commit_staged_file(&m_key, &tmp_m, msha, bytes)?;
+                                downloaded += 1;
+                                bind_mokuro = Some(m_uri);
+                            }
+                            Err(SyncError::CorruptPayload(msg)) => {
+                                return Err(SyncError::CorruptPayload(msg));
+                            }
+                            Err(_) => {
+                                let _ = std::fs::remove_file(&tmp_m);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if bind_primary.is_some() || bind_mokuro.is_some() {
+                unit_bindings.push(PendingUnitMediaBinding {
+                    unit_uid: unit_uid.clone(),
+                    primary: bind_primary,
+                    mokuro_uri: bind_mokuro,
+                });
             }
         }
 
+        if !unit_bindings.is_empty() {
+            self.db
+                .write_internal(DbPriority::High, move |conn| {
+                    let tx = conn.transaction()?;
+                    for binding in unit_bindings {
+                        let unit_uid = binding.unit_uid;
+                        if let Some((uri, sha)) = binding.primary {
+                            tx.execute(
+                                "UPDATE units
+                                 SET media_asset_uri = ?1, media_asset_sha256 = ?2
+                                 WHERE uid = ?3",
+                                params![uri, sha, unit_uid],
+                            )?;
+                        }
+                        if let Some(m_uri) = binding.mokuro_uri {
+                            let existing_raw: String = tx
+                                .query_row(
+                                    "SELECT reader_progress_json FROM units WHERE uid = ?1",
+                                    params![unit_uid],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or_else(|_| "{}".to_string());
+                            let mut prog = parse_unit_progress(&existing_raw);
+                            if let Some(ref mut manga) = prog.manga {
+                                manga.mokuro_asset_uri = Some(m_uri);
+                            } else {
+                                prog.manga = Some(MangaReaderProgress {
+                                    current_page: 0,
+                                    total_pages: 0,
+                                    page_mode: None,
+                                    reading_direction: None,
+                                    zoom_mode: None,
+                                    first_page_single: None,
+                                    mokuro_visible: None,
+                                    mokuro_display_mode: None,
+                                    mokuro_font_scale: None,
+                                    reader_theme: None,
+                                    mokuro_asset_uri: Some(m_uri),
+                                });
+                            }
+                            let updated_json =
+                                serde_json::to_string(&prog).unwrap_or(existing_raw);
+                            tx.execute(
+                                "UPDATE units SET reader_progress_json = ?1 WHERE uid = ?2",
+                                params![updated_json, unit_uid],
+                            )?;
+                        }
+                    }
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await?;
+        }
+
+        Ok(downloaded)
+    }
+
+    pub async fn download_synced_unit_media(
+        &self,
+        unit_uid: &str,
+    ) -> Result<DownloadSyncedMediaResult, SyncError> {
+        let uid = unit_uid.trim();
+        if uid.is_empty() {
+            return Err(SyncError::Validation("Unit UID cannot be empty".into()));
+        }
+        let (cfg, _) = self.load_config().await?;
+        if !cfg.enabled || cfg.transport_kind == SyncProviderKind::Disabled {
+            return Err(SyncError::Validation("Sync is disabled".into()));
+        }
+
+        let uid_owned = uid.to_string();
+        let entry_opt: Option<SyncedUnitMediaEntry> = self
+            .db
+            .read(move |conn| {
+                let unit_sha: Option<String> = conn
+                    .query_row(
+                        "SELECT media_asset_sha256 FROM units WHERE uid = ?1",
+                        params![uid_owned],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| match e {
+                        rusqlite::Error::QueryReturnedNoRows => {
+                            DbError::NotFound(format!("Unit '{uid_owned}' not found"))
+                        }
+                        other => DbError::Sqlite(other),
+                    })?;
+                let catalog = load_synced_media_catalog_conn(conn);
+                if let Some(entry) = catalog.by_unit_uid.get(&uid_owned) {
+                    return Ok(Some(entry.clone()));
+                }
+                if let Some(sha) = unit_sha {
+                    if let Some(blob) = catalog.blobs.get(&sha) {
+                        return Ok(Some(SyncedUnitMediaEntry {
+                            media_asset_sha256: blob.sha256.clone(),
+                            media_asset_ext: blob.ext.clone(),
+                            media_asset_size_bytes: blob.size_bytes,
+                            kind: blob.kind,
+                            mokuro_asset_sha256: None,
+                            mokuro_asset_size_bytes: None,
+                        }));
+                    }
+                }
+                Ok(None)
+            })
+            .await?;
+
+        let entry = entry_opt.ok_or_else(|| {
+            SyncError::Validation(format!(
+                "No synced cloud media file is available for unit '{uid}'"
+            ))
+        })?;
+
+        let transport = self.build_transport(&cfg)?;
+        let mut total_downloaded = 0u64;
+
+        let primary_key = media_blob_key(&entry.media_asset_sha256, &entry.media_asset_ext);
+        let primary_uri = format!("{MANAGED_URI_PREFIX}{primary_key}");
+        let primary_path = self.media_assets.resolve_managed_path(&primary_uri)?;
+        let (bound_primary_uri, bound_primary_sha) = if primary_path.is_file() {
+            (primary_uri, entry.media_asset_sha256.clone())
+        } else {
+            let tmp = self.media_assets.temp_staging_path(&entry.media_asset_ext);
+            let ctrl_cb = self.clone();
+            let unit_uid_cb = uid.to_string();
+            let sha_cb = entry.media_asset_sha256.clone();
+            let progress_cb: ProgressCallback = Arc::new(move |transferred, total| {
+                ctrl_cb.emit_media_download_progress(&SyncTransferProgress {
+                    unit_uid: Some(unit_uid_cb.clone()),
+                    sha256: sha_cb.clone(),
+                    bytes_transferred: transferred,
+                    total_bytes: total,
+                });
+            });
+            let bytes = transport
+                .download_file(
+                    SyncNamespace::Media,
+                    &primary_key,
+                    &tmp,
+                    Some(&entry.media_asset_sha256),
+                    Some(progress_cb),
+                )
+                .await?;
+            total_downloaded += bytes;
+            let (uri, sha, _, _) = self.media_assets.commit_staged_file(
+                &primary_key,
+                &tmp,
+                &entry.media_asset_sha256,
+                bytes,
+            )?;
+            (uri, sha)
+        };
+
+        let mut bound_mokuro_uri: Option<String> = None;
+        if let Some(ref msha) = entry.mokuro_asset_sha256 {
+            let m_key = media_blob_key(msha, "mokuro");
+            let m_uri = format!("{MANAGED_URI_PREFIX}{m_key}");
+            let m_path = self.media_assets.resolve_managed_path(&m_uri)?;
+            if m_path.is_file() {
+                bound_mokuro_uri = Some(m_uri);
+            } else {
+                let tmp_m = self.media_assets.temp_staging_path("mokuro");
+                let ctrl_cb = self.clone();
+                let unit_uid_cb = uid.to_string();
+                let sha_cb = msha.clone();
+                let progress_cb: ProgressCallback = Arc::new(move |transferred, total| {
+                    ctrl_cb.emit_media_download_progress(&SyncTransferProgress {
+                        unit_uid: Some(unit_uid_cb.clone()),
+                        sha256: sha_cb.clone(),
+                        bytes_transferred: transferred,
+                        total_bytes: total,
+                    });
+                });
+                let bytes = transport
+                    .download_file(
+                        SyncNamespace::Media,
+                        &m_key,
+                        &tmp_m,
+                        Some(msha),
+                        Some(progress_cb),
+                    )
+                    .await?;
+                total_downloaded += bytes;
+                let (committed_m_uri, _, _, _) = self
+                    .media_assets
+                    .commit_staged_file(&m_key, &tmp_m, msha, bytes)?;
+                bound_mokuro_uri = Some(committed_m_uri);
+            }
+        }
+
+        let uid_db = uid.to_string();
+        let primary_uri_db = bound_primary_uri.clone();
+        let primary_sha_db = bound_primary_sha.clone();
+        let mokuro_uri_db = bound_mokuro_uri.clone();
+        self.db
+            .write_internal(DbPriority::High, move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "UPDATE units
+                     SET media_asset_uri = ?1, media_asset_sha256 = ?2
+                     WHERE uid = ?3",
+                    params![primary_uri_db, primary_sha_db, uid_db],
+                )?;
+                if let Some(m_uri) = mokuro_uri_db {
+                    let existing_raw: String = tx
+                        .query_row(
+                            "SELECT reader_progress_json FROM units WHERE uid = ?1",
+                            params![uid_db],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let mut prog = parse_unit_progress(&existing_raw);
+                    if let Some(ref mut manga) = prog.manga {
+                        manga.mokuro_asset_uri = Some(m_uri);
+                    } else {
+                        prog.manga = Some(MangaReaderProgress {
+                            current_page: 0,
+                            total_pages: 0,
+                            page_mode: None,
+                            reading_direction: None,
+                            zoom_mode: None,
+                            first_page_single: None,
+                            mokuro_visible: None,
+                            mokuro_display_mode: None,
+                            mokuro_font_scale: None,
+                            reader_theme: None,
+                            mokuro_asset_uri: Some(m_uri),
+                        });
+                    }
+                    let updated_json = serde_json::to_string(&prog).unwrap_or(existing_raw);
+                    tx.execute(
+                        "UPDATE units SET reader_progress_json = ?1 WHERE uid = ?2",
+                        params![updated_json, uid_db],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+
+        Ok(DownloadSyncedMediaResult {
+            unit_uid: uid.to_string(),
+            media_asset_uri: bound_primary_uri,
+            media_asset_sha256: bound_primary_sha,
+            mokuro_asset_uri: bound_mokuro_uri,
+            bytes_downloaded: total_downloaded,
+        })
+    }
+
+    async fn run_sync_locked(&self) -> Result<SyncRunResult, SyncError> {
         let (cfg, device_id) = self.load_config().await?;
-        if !cfg.enabled || cfg.transport_kind == SyncTransportKind::Disabled {
+        if !cfg.enabled || cfg.transport_kind == SyncProviderKind::Disabled {
             return Err(SyncError::Validation("Sync is disabled".into()));
         }
         let settings_opts = cfg.settings_options();
@@ -1018,14 +1687,13 @@ impl SyncController {
         for attempt in 0..MAX_CAS_RETRIES {
             let dirty = self.db.is_sync_dirty();
             let (remote_manifest, remote_etag, remote_snapshot) =
-                self.fetch_remote_state(&*transport, &cfg.profile_id).await?;
+                self.fetch_remote_state(&*transport).await?;
 
             let meta = self.read_runtime_meta();
             if !dirty {
                 if let (Some(rem_m), Some(last_sha)) = (&remote_manifest, &meta.last_snapshot_sha256)
                 {
                     if rem_m.snapshot_sha256 == *last_sha {
-                        self.remove_pending_state();
                         let mut clean_meta = meta;
                         clean_meta.last_error = None;
                         clean_meta.incompatible_remote = false;
@@ -1033,7 +1701,6 @@ impl SyncController {
                         let status = self.compute_status().await?;
                         return Ok(SyncRunResult {
                             status,
-                            conflicts: Vec::new(),
                             pushed_generation: None,
                             pulled_chunks: 0,
                             pushed_chunks: 0,
@@ -1041,6 +1708,9 @@ impl SyncController {
                             local_changed: false,
                             pulled_works: 0,
                             pulled_sessions: 0,
+                            auto_merged_duplicates: 0,
+                            uploaded_media_blobs: 0,
+                            downloaded_media_blobs: 0,
                         });
                     }
                 }
@@ -1053,7 +1723,7 @@ impl SyncController {
                 .unwrap_or_default();
 
             let captured_gen = self.db.write_generation();
-            let (local_snapshot, local_events) = self
+            let (mut local_snapshot, local_events) = self
                 .db
                 .read(move |conn| {
                     let snap = capture_aggregate_snapshot_conn_with_options(
@@ -1068,6 +1738,10 @@ impl SyncController {
                 })
                 .await?;
 
+            let upload_sources = self
+                .enrich_snapshot_with_local_media(&mut local_snapshot, cfg.sync_media_policy)
+                .await?;
+
             let outcome = if let Some(ref rem_snap) = remote_snapshot {
                 three_way_merge_with_options(
                     base_opt.as_ref().map(|b| &b.snapshot),
@@ -1078,342 +1752,30 @@ impl SyncController {
             } else {
                 MergeOutcome {
                     merged: local_snapshot.clone(),
-                    conflicts: Vec::new(),
                     uid_remap: EntityUidRemap::default(),
+                    auto_merged_duplicates: 0,
                 }
             };
-
-            if !outcome.conflicts.is_empty() {
-                let pending = PendingSyncState {
-                    operation_id: Uuid::new_v4().to_string(),
-                    profile_id: cfg.profile_id.clone(),
-                    phase: PendingSyncPhase::AwaitingConflictResolution,
-                    local_baseline: local_snapshot,
-                    remote_snapshot,
-                    remote_manifest,
-                    remote_manifest_etag: remote_etag,
-                    merged_snapshot: outcome.merged.clone(),
-                    conflicts: outcome.conflicts.clone(),
-                    resolutions: BTreeMap::new(),
-                    uid_remap: outcome.uid_remap,
-                    original_conflicts: outcome.conflicts.clone(),
-                    base_merged_snapshot: outcome.merged,
-                    base_uid_remap: EntityUidRemap::default(),
-                };
-                self.save_pending_state(&pending)?;
-                let mut m = self.read_runtime_meta();
-                m.last_error = None;
-                m.incompatible_remote = false;
-                let _ = self.write_runtime_meta(&m);
-                let status = self.compute_status().await?;
-                return Ok(SyncRunResult {
-                    status,
-                    conflicts: pending.conflicts,
-                    pushed_generation: None,
-                    pulled_chunks: 0,
-                    pushed_chunks: 0,
-                    invalidated_dates: Vec::new(),
-                    local_changed: false,
-                    pulled_works: 0,
-                    pulled_sessions: 0,
-                });
-            }
 
             match self
                 .finalize_apply_and_publish(
                     &*transport,
-                    &cfg.profile_id,
+                    &cfg,
                     &device_id,
                     outcome,
                     &local_snapshot,
                     &local_events,
+                    &upload_sources,
                     remote_manifest.as_ref(),
                     remote_etag.as_deref(),
                     remote_snapshot.as_ref(),
                     captured_gen,
-                    cfg.sync_covers,
                     settings_opts,
                 )
                 .await
             {
                 Ok(res) => return Ok(res),
                 Err(SyncError::LostRace) if attempt + 1 < MAX_CAS_RETRIES => continue,
-                Err(err) => return Err(err),
-            }
-        }
-
-        Err(SyncError::LostRace)
-    }
-
-    pub async fn resolve_conflict(
-        &self,
-        req: SyncConflictResolveRequest,
-    ) -> Result<SyncRunResult, SyncError> {
-        let _guard = self.coord.lock.lock().await;
-        let mut pending = self.load_pending_state()?.ok_or_else(|| {
-            SyncError::Validation("There are no pending sync conflicts to resolve".into())
-        })?;
-
-        if !pending.conflicts.iter().any(|c| c.id == req.conflict_id) {
-            return Err(SyncError::Validation(format!(
-                "Unknown pending conflict ID '{}'",
-                req.conflict_id
-            )));
-        }
-
-        pending
-            .resolutions
-            .insert(req.conflict_id.clone(), req.resolution.clone());
-
-        let base_outcome = MergeOutcome {
-            merged: pending.base_merged_snapshot.clone(),
-            conflicts: pending.original_conflicts.clone(),
-            uid_remap: pending.base_uid_remap.clone(),
-        };
-        let remote_for_resolve = pending
-            .remote_snapshot
-            .as_ref()
-            .unwrap_or(&pending.local_baseline);
-        let (resolved_outcome, remaining) = apply_conflict_resolutions(
-            &base_outcome,
-            &pending.local_baseline,
-            remote_for_resolve,
-            &pending.resolutions,
-        )?;
-
-        if !remaining.is_empty() {
-            pending.merged_snapshot = resolved_outcome.merged;
-            pending.conflicts = remaining.clone();
-            pending.uid_remap = resolved_outcome.uid_remap;
-            self.save_pending_state(&pending)?;
-            let status = self.compute_status().await?;
-            return Ok(SyncRunResult {
-                status,
-                conflicts: remaining,
-                pushed_generation: None,
-                pulled_chunks: 0,
-                pushed_chunks: 0,
-                invalidated_dates: Vec::new(),
-                local_changed: false,
-                pulled_works: 0,
-                pulled_sessions: 0,
-            });
-        }
-
-        pending.phase = PendingSyncPhase::ApplyingLocal;
-        pending.merged_snapshot = resolved_outcome.merged;
-        pending.conflicts.clear();
-        pending.uid_remap = resolved_outcome.uid_remap;
-        self.save_pending_state(&pending)?;
-
-        self.finish_resolved_pending_locked(pending).await
-    }
-
-    async fn finish_resolved_pending_locked(
-        &self,
-        mut pending: PendingSyncState,
-    ) -> Result<SyncRunResult, SyncError> {
-        let (cfg, device_id) = self.load_config().await?;
-        if !cfg.enabled || cfg.transport_kind == SyncTransportKind::Disabled {
-            return Err(SyncError::Validation("Sync is disabled".into()));
-        }
-        let settings_opts = cfg.settings_options();
-        let transport = self.build_transport(&cfg)?;
-
-        for attempt in 0..MAX_CAS_RETRIES {
-            let captured_gen = self.db.write_generation();
-            let (live_local_snapshot, live_events) = self
-                .db
-                .read(move |conn| {
-                    let snap = capture_aggregate_snapshot_conn_with_options(
-                        conn,
-                        BTreeMap::new(),
-                        settings_opts,
-                    )
-                    .map_err(|e| DbError::Validation(e.to_string()))?;
-                    let evs = load_local_events_conn(conn)
-                        .map_err(|e| DbError::Validation(e.to_string()))?;
-                    Ok((snap, evs))
-                })
-                .await?;
-
-            let resolved_outcome = MergeOutcome {
-                merged: pending.merged_snapshot.clone(),
-                conflicts: Vec::new(),
-                uid_remap: pending.uid_remap.clone(),
-            };
-
-            let mut combined_remap = resolved_outcome.uid_remap.clone();
-            let final_outcome = if live_local_snapshot != pending.local_baseline {
-                let rebased = three_way_merge_with_options(
-                    Some(&pending.local_baseline),
-                    &live_local_snapshot,
-                    &resolved_outcome.merged,
-                    settings_opts,
-                );
-                if !rebased.conflicts.is_empty() {
-                    let next_pending = PendingSyncState {
-                        operation_id: Uuid::new_v4().to_string(),
-                        profile_id: cfg.profile_id.clone(),
-                        phase: PendingSyncPhase::AwaitingConflictResolution,
-                        local_baseline: live_local_snapshot,
-                        remote_snapshot: Some(resolved_outcome.merged),
-                        remote_manifest: pending.remote_manifest.clone(),
-                        remote_manifest_etag: pending.remote_manifest_etag.clone(),
-                        merged_snapshot: rebased.merged.clone(),
-                        conflicts: rebased.conflicts.clone(),
-                        resolutions: BTreeMap::new(),
-                        uid_remap: combined_remap.clone(),
-                        original_conflicts: rebased.conflicts.clone(),
-                        base_merged_snapshot: rebased.merged,
-                        base_uid_remap: combined_remap,
-                    };
-                    self.save_pending_state(&next_pending)?;
-                    let status = self.compute_status().await?;
-                    return Ok(SyncRunResult {
-                        status,
-                        conflicts: next_pending.conflicts,
-                        pushed_generation: None,
-                        pulled_chunks: 0,
-                        pushed_chunks: 0,
-                        invalidated_dates: Vec::new(),
-                        local_changed: false,
-                        pulled_works: 0,
-                        pulled_sessions: 0,
-                    });
-                }
-                for (k, v) in rebased.uid_remap.work_uid_map {
-                    combined_remap.work_uid_map.insert(k, v);
-                }
-                for (k, v) in rebased.uid_remap.unit_uid_map {
-                    combined_remap.unit_uid_map.insert(k, v);
-                }
-                MergeOutcome {
-                    merged: rebased.merged,
-                    conflicts: Vec::new(),
-                    uid_remap: combined_remap,
-                }
-            } else {
-                resolved_outcome
-            };
-
-            let (latest_manifest, latest_etag, latest_remote_snap) =
-                self.fetch_remote_state(&*transport, &cfg.profile_id).await?;
-            let remote_changed_during_resolve =
-                match (&pending.remote_manifest, &latest_manifest) {
-                    (Some(old_m), Some(new_m)) => old_m.snapshot_sha256 != new_m.snapshot_sha256,
-                    (None, Some(_)) => true,
-                    _ => false,
-                };
-
-            let (publish_outcome, publish_remote_snap, publish_manifest, publish_etag) =
-                if remote_changed_during_resolve {
-                    if let Some(ref new_rem_snap) = latest_remote_snap {
-                        let remerged = three_way_merge_with_options(
-                            pending.remote_snapshot.as_ref(),
-                            &final_outcome.merged,
-                            new_rem_snap,
-                            settings_opts,
-                        );
-                        if !remerged.conflicts.is_empty() {
-                            let next_pending = PendingSyncState {
-                                operation_id: Uuid::new_v4().to_string(),
-                                profile_id: cfg.profile_id.clone(),
-                                phase: PendingSyncPhase::AwaitingConflictResolution,
-                                local_baseline: final_outcome.merged.clone(),
-                                remote_snapshot: latest_remote_snap,
-                                remote_manifest: latest_manifest,
-                                remote_manifest_etag: latest_etag,
-                                merged_snapshot: remerged.merged.clone(),
-                                conflicts: remerged.conflicts.clone(),
-                                resolutions: BTreeMap::new(),
-                                uid_remap: final_outcome.uid_remap.clone(),
-                                original_conflicts: remerged.conflicts.clone(),
-                                base_merged_snapshot: remerged.merged,
-                                base_uid_remap: final_outcome.uid_remap,
-                            };
-                            self.save_pending_state(&next_pending)?;
-                            let status = self.compute_status().await?;
-                            return Ok(SyncRunResult {
-                                status,
-                                conflicts: next_pending.conflicts,
-                                pushed_generation: None,
-                                pulled_chunks: 0,
-                                pushed_chunks: 0,
-                                invalidated_dates: Vec::new(),
-                                local_changed: false,
-                                pulled_works: 0,
-                                pulled_sessions: 0,
-                            });
-                        }
-                        let mut remap_merged = final_outcome.uid_remap;
-                        for (k, v) in remerged.uid_remap.work_uid_map {
-                            remap_merged.work_uid_map.insert(k, v);
-                        }
-                        for (k, v) in remerged.uid_remap.unit_uid_map {
-                            remap_merged.unit_uid_map.insert(k, v);
-                        }
-                        (
-                            MergeOutcome {
-                                merged: remerged.merged,
-                                conflicts: Vec::new(),
-                                uid_remap: remap_merged,
-                            },
-                            latest_remote_snap,
-                            latest_manifest,
-                            latest_etag,
-                        )
-                    } else {
-                        (
-                            final_outcome,
-                            latest_remote_snap,
-                            latest_manifest,
-                            latest_etag,
-                        )
-                    }
-                } else {
-                    (
-                        final_outcome,
-                        pending.remote_snapshot.clone(),
-                        pending.remote_manifest.clone(),
-                        pending.remote_manifest_etag.clone(),
-                    )
-                };
-
-            pending.phase = PendingSyncPhase::ApplyingLocal;
-            pending.conflicts.clear();
-            pending.local_baseline = live_local_snapshot.clone();
-            pending.remote_snapshot = publish_remote_snap.clone();
-            pending.remote_manifest = publish_manifest.clone();
-            pending.remote_manifest_etag = publish_etag.clone();
-            pending.merged_snapshot = publish_outcome.merged.clone();
-            pending.uid_remap = publish_outcome.uid_remap.clone();
-            let _ = self.save_pending_state(&pending);
-
-            match self
-                .finalize_apply_and_publish(
-                    &*transport,
-                    &cfg.profile_id,
-                    &device_id,
-                    publish_outcome,
-                    &live_local_snapshot,
-                    &live_events,
-                    publish_manifest.as_ref(),
-                    publish_etag.as_deref(),
-                    publish_remote_snap.as_ref(),
-                    captured_gen,
-                    cfg.sync_covers,
-                    settings_opts,
-                )
-                .await
-            {
-                Ok(res) => return Ok(res),
-                Err(SyncError::LostRace) if attempt + 1 < MAX_CAS_RETRIES => {
-                    if self.load_pending_state()?.is_none() {
-                        return Box::pin(self.run_sync_locked()).await;
-                    }
-                    continue;
-                }
                 Err(err) => return Err(err),
             }
         }
@@ -1428,7 +1790,7 @@ impl SyncController {
         let transport = self.build_transport(&cfg)?;
 
         let (remote_manifest, _remote_etag, remote_snapshot) =
-            self.fetch_remote_state(&*transport, &cfg.profile_id).await?;
+            self.fetch_remote_state(&*transport).await?;
         let (manifest, snapshot) = match (remote_manifest, remote_snapshot) {
             (Some(m), Some(s)) => (m, s),
             _ => {
@@ -1500,6 +1862,10 @@ impl SyncController {
             })
             .await?;
 
+        let downloaded_media_blobs = self
+            .reconcile_synced_media_after_apply(&*transport, cfg.sync_media_policy, &snapshot)
+            .await?;
+
         self.prune_unreferenced_covers().await;
         self.telemetry.reset_cache();
         let _ = rebuild_stale_rollups(&self.db).await;
@@ -1513,7 +1879,6 @@ impl SyncController {
             snapshot_sha256: Some(manifest.snapshot_sha256.clone()),
             snapshot: snapshot.clone(),
         })?;
-        self.remove_pending_state();
         let _ = self.db.clear_sync_dirty_if_generation(captured_gen).await;
         self.write_runtime_meta(&SyncRuntimeMeta {
             profile_id: cfg.profile_id,
@@ -1530,7 +1895,6 @@ impl SyncController {
         let status = self.compute_status().await?;
         Ok(SyncRunResult {
             status,
-            conflicts: Vec::new(),
             pushed_generation: None,
             pulled_chunks,
             pushed_chunks: 0,
@@ -1538,6 +1902,9 @@ impl SyncController {
             local_changed: true,
             pulled_works,
             pulled_sessions,
+            auto_merged_duplicates: 0,
+            uploaded_media_blobs: 0,
+            downloaded_media_blobs,
         })
     }
 
@@ -1556,7 +1923,9 @@ impl SyncController {
         )
         .await?;
 
-        let remote_manifest_raw = transport.get_bytes(&manifest_key(&cfg.profile_id)).await?;
+        let remote_manifest_raw = transport
+            .get_bytes(SyncNamespace::State, MANIFEST_KEY)
+            .await?;
         let (prev_gen, prev_etag) = match remote_manifest_raw {
             Some((bytes, etag)) => {
                 let m: SyncManifest = serde_json::from_slice(&bytes).map_err(|e| {
@@ -1595,6 +1964,10 @@ impl SyncController {
             })
             .await?;
 
+        let upload_sources = self
+            .enrich_snapshot_with_local_media(&mut local_snapshot, cfg.sync_media_policy)
+            .await?;
+
         let (chunk_index, new_chunks) =
             build_incremental_event_chunks(&local_events, &self.chunks_dir(), &BTreeMap::new())?;
         local_snapshot.event_chunk_index = chunk_index;
@@ -1608,11 +1981,19 @@ impl SyncController {
         let pushed_chunks = self
             .upload_missing_blobs_and_chunks(&*transport, cover_set, &new_chunks)
             .await?;
+        let uploaded_media_blobs = self
+            .upload_missing_media_blobs(
+                &*transport,
+                cfg.sync_media_policy,
+                &local_snapshot,
+                &upload_sources,
+            )
+            .await?;
 
         let (snap_gz, snap_sha256) = compress_json_gzip(&local_snapshot)?;
         let snapshot_id = Uuid::new_v4().simple().to_string();
         transport
-            .put_bytes_cas(&snapshot_key(&snapshot_id), &snap_gz, None)
+            .put_bytes_cas(SyncNamespace::State, &snapshot_key(&snapshot_id), &snap_gz, None)
             .await?;
 
         let next_gen = prev_gen.saturating_add(1);
@@ -1631,10 +2012,19 @@ impl SyncController {
             .map_err(|e| SyncError::Transport(format!("Serialize manifest failed: {e}")))?;
         transport
             .put_bytes_cas(
-                &manifest_key(&cfg.profile_id),
+                SyncNamespace::State,
+                MANIFEST_KEY,
                 &manifest_bytes,
                 prev_etag.as_deref(),
             )
+            .await?;
+
+        let catalog = build_synced_media_catalog(&local_snapshot);
+        self.db
+            .write_internal(DbPriority::High, move |conn| {
+                save_synced_media_catalog_conn(conn, &catalog)
+                    .map_err(|e| DbError::Validation(e.to_string()))
+            })
             .await?;
 
         self.save_base_snapshot(&StoredBaseSnapshot {
@@ -1643,7 +2033,6 @@ impl SyncController {
             snapshot_sha256: Some(snap_sha256.clone()),
             snapshot: local_snapshot,
         })?;
-        self.remove_pending_state();
         let _ = self.db.clear_sync_dirty_if_generation(captured_gen).await;
         self.write_runtime_meta(&SyncRuntimeMeta {
             profile_id: cfg.profile_id,
@@ -1658,7 +2047,6 @@ impl SyncController {
         let status = self.compute_status().await?;
         Ok(SyncRunResult {
             status,
-            conflicts: Vec::new(),
             pushed_generation: Some(next_gen),
             pulled_chunks: 0,
             pushed_chunks,
@@ -1666,16 +2054,20 @@ impl SyncController {
             local_changed: false,
             pulled_works: 0,
             pulled_sessions: 0,
+            auto_merged_duplicates: 0,
+            uploaded_media_blobs,
+            downloaded_media_blobs: 0,
         })
     }
 
     async fn fetch_remote_state(
         &self,
         transport: &dyn SyncTransport,
-        profile_id: &str,
     ) -> Result<(Option<SyncManifest>, Option<String>, Option<AggregateSnapshot>), SyncError> {
-        let m_key = manifest_key(profile_id);
-        let Some((manifest_bytes, manifest_etag)) = transport.get_bytes(&m_key).await? else {
+        let Some((manifest_bytes, manifest_etag)) = transport
+            .get_bytes(SyncNamespace::State, MANIFEST_KEY)
+            .await?
+        else {
             return Ok((None, None, None));
         };
         let manifest: SyncManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
@@ -1695,7 +2087,7 @@ impl SyncController {
         }
 
         let s_key = snapshot_key(&manifest.snapshot_id);
-        let Some((snap_gz, _)) = transport.get_bytes(&s_key).await? else {
+        let Some((snap_gz, _)) = transport.get_bytes(SyncNamespace::State, &s_key).await? else {
             return Err(SyncError::CorruptPayload(format!(
                 "Remote manifest references missing snapshot '{}'",
                 manifest.snapshot_id
@@ -1757,7 +2149,7 @@ impl SyncController {
                     }
                 }
             }
-            let Some((bytes, _)) = transport.get_bytes(&blob_key(sha)).await? else {
+            let Some((bytes, _)) = transport.get_bytes(SyncNamespace::Covers, sha).await? else {
                 continue;
             };
             if sha256_hex(&bytes) != *sha {
@@ -1831,14 +2223,15 @@ impl SyncController {
                     "Invalid event chunk sha256 '{sha}'"
                 )));
             }
-            let local_chunk = chunks_dir.join(event_chunk_key(sha));
+            let local_chunk = chunks_dir.join(local_chunk_cache_filename(sha));
+            let remote_key = event_chunk_key(sha);
             let payload: EventChunkPayload = if local_chunk.exists() {
                 let gz = std::fs::read(&local_chunk)?;
                 match decompress_json_gzip(&gz, Some(sha)) {
                     Ok(p) => p,
                     Err(_) => {
                         let Some((remote_gz, _)) =
-                            transport.get_bytes(&event_chunk_key(sha)).await?
+                            transport.get_bytes(SyncNamespace::Events, &remote_key).await?
                         else {
                             return Err(SyncError::CorruptPayload(format!(
                                 "Missing remote event chunk '{sha}'"
@@ -1851,7 +2244,9 @@ impl SyncController {
                     }
                 }
             } else {
-                let Some((remote_gz, _)) = transport.get_bytes(&event_chunk_key(sha)).await? else {
+                let Some((remote_gz, _)) =
+                    transport.get_bytes(SyncNamespace::Events, &remote_key).await?
+                else {
                     return Err(SyncError::CorruptPayload(format!(
                         "Missing remote event chunk '{sha}'"
                     )));
@@ -1898,10 +2293,9 @@ impl SyncController {
         cover_hashes: &BTreeSet<String>,
         new_chunks: &[(super::snapshot::EventChunkMeta, Vec<u8>)],
     ) -> Result<usize, SyncError> {
-        // Upload missing cover blobs (content-addressed, immutable).
         if !cover_hashes.is_empty() {
             let remote_blobs: std::collections::HashSet<String> = transport
-                .list_files("kyaru-blob-")
+                .list_objects(SyncNamespace::Covers)
                 .await?
                 .into_iter()
                 .map(|m| m.key)
@@ -1916,8 +2310,7 @@ impl SyncController {
                 .map(|(sha, _, bytes)| (sha, bytes))
                 .collect();
             for sha in cover_hashes {
-                let k = blob_key(sha);
-                if remote_blobs.contains(&k) {
+                if remote_blobs.contains(sha) {
                     continue;
                 }
                 let bytes = if let Some(b) = by_sha.remove(sha) {
@@ -1927,7 +2320,7 @@ impl SyncController {
                     std::fs::read(staged).ok()
                 };
                 if let Some(b) = bytes {
-                    match transport.put_bytes_cas(&k, &b, None).await {
+                    match transport.put_bytes_cas(SyncNamespace::Covers, sha, &b, None).await {
                         Ok(_) | Err(SyncError::LostRace) => {}
                         Err(e) => return Err(e),
                     }
@@ -1938,7 +2331,7 @@ impl SyncController {
         let mut pushed_chunks = 0usize;
         if !new_chunks.is_empty() {
             let remote_chunks: std::collections::HashSet<String> = transport
-                .list_files("kyaru-events-")
+                .list_objects(SyncNamespace::Events)
                 .await?
                 .into_iter()
                 .map(|m| m.key)
@@ -1948,7 +2341,10 @@ impl SyncController {
                 if remote_chunks.contains(&k) {
                     continue;
                 }
-                match transport.put_bytes_cas(&k, gz_bytes, None).await {
+                match transport
+                    .put_bytes_cas(SyncNamespace::Events, &k, gz_bytes, None)
+                    .await
+                {
                     Ok(_) => pushed_chunks += 1,
                     Err(SyncError::LostRace) => {}
                     Err(e) => return Err(e),
@@ -1963,22 +2359,23 @@ impl SyncController {
     async fn finalize_apply_and_publish(
         &self,
         transport: &dyn SyncTransport,
-        profile_id: &str,
+        cfg: &StoredSyncConfig,
         device_id: &str,
         outcome: MergeOutcome,
         local_snapshot: &AggregateSnapshot,
         local_events: &EventChunkPayload,
+        upload_sources: &UploadSourceMap,
         remote_manifest: Option<&SyncManifest>,
         remote_etag: Option<&str>,
         remote_snapshot: Option<&AggregateSnapshot>,
         captured_gen: u64,
-        sync_covers: bool,
         settings_opts: SyncSettingsOptions,
     ) -> Result<SyncRunResult, SyncError> {
         let mut merged_snapshot = outcome.merged;
         let uid_remap = outcome.uid_remap;
+        let auto_merged_duplicates = outcome.auto_merged_duplicates;
         let empty_covers = BTreeSet::new();
-        let cover_set = if sync_covers {
+        let cover_set = if cfg.sync_covers {
             &merged_snapshot.cover_blobs
         } else {
             &empty_covers
@@ -1990,7 +2387,7 @@ impl SyncController {
             .stage_and_load_remote_chunks(transport, &merged_snapshot.event_chunk_index)
             .await?;
 
-        // 2. Combine local + downloaded events cleanly and apply any UID remaps from MergeHistories.
+        // 2. Combine local + downloaded events cleanly and apply any UID remaps from auto-merged duplicates.
         let mut combined_events =
             merge_event_payloads(local_events, &remote_chunk_events, &merged_snapshot.works);
         let remapped = remap_event_payload(&mut combined_events, &uid_remap);
@@ -2013,7 +2410,8 @@ impl SyncController {
             || local_snapshot.goals != merged_snapshot.goals
             || settings_changed
             || local_snapshot.sync_tombstones != merged_snapshot.sync_tombstones
-            || local_snapshot.cover_blobs != merged_snapshot.cover_blobs;
+            || local_snapshot.cover_blobs != merged_snapshot.cover_blobs
+            || local_snapshot.media_blobs != merged_snapshot.media_blobs;
         let local_changed = remote_snapshot.is_some()
             && (snapshot_data_changed
                 || pulled_chunks > 0
@@ -2030,7 +2428,7 @@ impl SyncController {
         let mut invalidated_dates = Vec::new();
         if local_changed {
             let op_id = Uuid::new_v4().to_string();
-            let marker_covers: Vec<String> = if sync_covers {
+            let marker_covers: Vec<String> = if cfg.sync_covers {
                 merged_snapshot.cover_blobs.iter().cloned().collect()
             } else {
                 Vec::new()
@@ -2073,19 +2471,15 @@ impl SyncController {
                 self.materialize_staged_covers(&marker_covers).await?;
             }
 
-            // SQLite now contains both local edits and the fetched remote state. Update the 3-way
-            // base snapshot to `remote_snapshot` and mark dirty before deleting the commit marker so
-            // any subsequent remote CAS race or offline publish still merges cleanly on retry.
             if let Some(rem_snap) = remote_snapshot {
                 let _ = self.save_base_snapshot(&StoredBaseSnapshot {
-                    profile_id: profile_id.to_string(),
+                    profile_id: cfg.profile_id.clone(),
                     remote_generation: remote_manifest.map(|m| m.remote_generation).unwrap_or(0),
                     snapshot_sha256: remote_manifest.map(|m| m.snapshot_sha256.clone()),
                     snapshot: rem_snap.clone(),
                 });
                 let _ = self.db.set_sync_dirty_persisted().await;
             }
-            self.remove_pending_state();
 
             self.db
                 .write_internal(DbPriority::High, |conn| {
@@ -2105,67 +2499,98 @@ impl SyncController {
             }
         }
 
-        // 5. Clean pull optimization: skip remote snapshot & manifest upload when remote already equals merged!
+        // 5. Persist synced media catalog and auto-download / auto-bind media per policy.
+        let downloaded_media_blobs = self
+            .reconcile_synced_media_after_apply(transport, cfg.sync_media_policy, &merged_snapshot)
+            .await?;
+
+        // 6. Clean pull optimization: skip remote snapshot & manifest upload when remote already equals merged!
         let clean_pull = remote_snapshot.is_some_and(|rem| *rem == merged_snapshot)
             && chunks_to_upload.is_empty()
             && !remapped;
 
         let now = Utc::now().timestamp_millis();
-        let (pushed_generation, pushed_chunks, final_sha, final_gen) = if clean_pull {
-            let rm = remote_manifest.expect("remote_manifest present when remote_snapshot is Some");
-            (
-                None,
-                0usize,
-                Some(rm.snapshot_sha256.clone()),
-                rm.remote_generation,
-            )
-        } else {
-            let upload_covers = if sync_covers {
-                &merged_snapshot.cover_blobs
+        let (pushed_generation, pushed_chunks, uploaded_media_blobs, final_sha, final_gen) =
+            if clean_pull {
+                let rm =
+                    remote_manifest.expect("remote_manifest present when remote_snapshot is Some");
+                (
+                    None,
+                    0usize,
+                    0usize,
+                    Some(rm.snapshot_sha256.clone()),
+                    rm.remote_generation,
+                )
             } else {
-                &empty_covers
+                let upload_covers = if cfg.sync_covers {
+                    &merged_snapshot.cover_blobs
+                } else {
+                    &empty_covers
+                };
+                let pushed_chunks = self
+                    .upload_missing_blobs_and_chunks(transport, upload_covers, &chunks_to_upload)
+                    .await?;
+                let uploaded_media_blobs = self
+                    .upload_missing_media_blobs(
+                        transport,
+                        cfg.sync_media_policy,
+                        &merged_snapshot,
+                        upload_sources,
+                    )
+                    .await?;
+
+                let (snap_gz, snap_sha256) = compress_json_gzip(&merged_snapshot)?;
+                let snapshot_id = Uuid::new_v4().simple().to_string();
+                transport
+                    .put_bytes_cas(
+                        SyncNamespace::State,
+                        &snapshot_key(&snapshot_id),
+                        &snap_gz,
+                        None,
+                    )
+                    .await?;
+
+                let prev_gen = remote_manifest.map(|m| m.remote_generation).unwrap_or(0);
+                let next_gen = prev_gen.saturating_add(1);
+                let manifest = SyncManifest {
+                    sync_protocol_version: SYNC_PROTOCOL_VERSION,
+                    profile_id: cfg.profile_id.clone(),
+                    db_schema_version: CURRENT_SCHEMA_VERSION,
+                    snapshot_id,
+                    snapshot_sha256: snap_sha256.clone(),
+                    remote_generation: next_gen,
+                    last_writer_device_id: device_id.to_string(),
+                    updated_at_ms: now,
+                };
+                let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+                    .map_err(|e| SyncError::Transport(format!("Serialize manifest failed: {e}")))?;
+                transport
+                    .put_bytes_cas(
+                        SyncNamespace::State,
+                        MANIFEST_KEY,
+                        &manifest_bytes,
+                        remote_etag,
+                    )
+                    .await?;
+
+                (
+                    Some(next_gen),
+                    pushed_chunks,
+                    uploaded_media_blobs,
+                    Some(snap_sha256),
+                    next_gen,
+                )
             };
-            let pushed_chunks = self
-                .upload_missing_blobs_and_chunks(transport, upload_covers, &chunks_to_upload)
-                .await?;
-
-            let (snap_gz, snap_sha256) = compress_json_gzip(&merged_snapshot)?;
-            let snapshot_id = Uuid::new_v4().simple().to_string();
-            transport
-                .put_bytes_cas(&snapshot_key(&snapshot_id), &snap_gz, None)
-                .await?;
-
-            let prev_gen = remote_manifest.map(|m| m.remote_generation).unwrap_or(0);
-            let next_gen = prev_gen.saturating_add(1);
-            let manifest = SyncManifest {
-                sync_protocol_version: SYNC_PROTOCOL_VERSION,
-                profile_id: profile_id.to_string(),
-                db_schema_version: CURRENT_SCHEMA_VERSION,
-                snapshot_id,
-                snapshot_sha256: snap_sha256.clone(),
-                remote_generation: next_gen,
-                last_writer_device_id: device_id.to_string(),
-                updated_at_ms: now,
-            };
-            let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-                .map_err(|e| SyncError::Transport(format!("Serialize manifest failed: {e}")))?;
-            transport
-                .put_bytes_cas(&manifest_key(profile_id), &manifest_bytes, remote_etag)
-                .await?;
-
-            (Some(next_gen), pushed_chunks, Some(snap_sha256), next_gen)
-        };
 
         self.save_base_snapshot(&StoredBaseSnapshot {
-            profile_id: profile_id.to_string(),
+            profile_id: cfg.profile_id.clone(),
             remote_generation: final_gen,
             snapshot_sha256: final_sha.clone(),
             snapshot: merged_snapshot,
         })?;
-        self.remove_pending_state();
         let _ = self.db.clear_sync_dirty_if_generation(captured_gen).await;
         self.write_runtime_meta(&SyncRuntimeMeta {
-            profile_id: profile_id.to_string(),
+            profile_id: cfg.profile_id.clone(),
             last_sync_at_ms: Some(now),
             last_sync_device_id: Some(device_id.to_string()),
             remote_generation: Some(final_gen),
@@ -2174,21 +2599,23 @@ impl SyncController {
             last_error: None,
         })?;
 
-        if local_changed {
+        if local_changed || downloaded_media_blobs > 0 {
             self.emit_sync_completed();
         }
 
         let status = self.compute_status().await?;
         Ok(SyncRunResult {
             status,
-            conflicts: Vec::new(),
             pushed_generation,
             pulled_chunks,
             pushed_chunks,
             invalidated_dates,
-            local_changed,
+            local_changed: local_changed || downloaded_media_blobs > 0,
             pulled_works,
             pulled_sessions,
+            auto_merged_duplicates,
+            uploaded_media_blobs,
+            downloaded_media_blobs,
         })
     }
 
@@ -2199,17 +2626,12 @@ impl SyncController {
     ) -> Result<bool, SyncError> {
         let (cfg, _) = self.load_config().await?;
         if !cfg.enabled
-            || cfg.transport_kind == SyncTransportKind::Disabled
+            || cfg.transport_kind == SyncProviderKind::Disabled
             || cfg.auto_sync_interval_minutes == 0
-            || (cfg.transport_kind == SyncTransportKind::GoogleDrive
+            || (cfg.transport_kind == SyncProviderKind::GoogleDrive
                 && !google_drive::is_connected(&self.google_drive_auth_path()))
         {
             return Ok(false);
-        }
-        if let Some(pending) = self.load_pending_state()? {
-            if !pending.conflicts.is_empty() {
-                return Ok(false);
-            }
         }
         let interval_ms = i64::from(cfg.auto_sync_interval_minutes) * 60_000;
         if *last_attempt_ms > 0 && now_ms.saturating_sub(*last_attempt_ms) < interval_ms {
@@ -2251,9 +2673,9 @@ impl SyncController {
                 let wait_dur = match ctrl.load_config().await {
                     Ok((cfg, _))
                         if cfg.enabled
-                            && cfg.transport_kind != SyncTransportKind::Disabled
+                            && cfg.transport_kind != SyncProviderKind::Disabled
                             && cfg.auto_sync_interval_minutes > 0
-                            && (cfg.transport_kind != SyncTransportKind::GoogleDrive
+                            && (cfg.transport_kind != SyncProviderKind::GoogleDrive
                                 || google_drive::is_connected(&ctrl.google_drive_auth_path())) =>
                     {
                         let interval_ms = i64::from(cfg.auto_sync_interval_minutes) * 60_000;
@@ -2347,12 +2769,15 @@ mod tests {
     use image::{ImageBuffer, ImageFormat, Rgba};
     use tempfile::tempdir;
 
-    use super::super::snapshot::capture_aggregate_snapshot_conn;
     use super::*;
-    use crate::db::library::{create_work, get_library_snapshot, get_work_detail, update_work};
+    use crate::db::library::{create_work, get_library_snapshot, get_work_detail, upsert_unit};
     use crate::db::models::{
-        CreateWorkInput, LibrarySnapshotRequest, MediaCategory, TrackingStatus, UpdateWorkInput,
+        CreateWorkInput, LibrarySnapshotRequest, TrackingStatus, UnitKind, UpsertUnitInput,
         WorkStatus,
+    };
+    use crate::media_assets::{
+        bind_unit_local_path_conn, list_reading_bookshelf, save_unit_reader_progress_conn,
+        SaveUnitReaderProgressInput, UnitReaderProgress,
     };
 
     fn make_png(rgba: [u8; 4]) -> Vec<u8> {
@@ -2362,31 +2787,64 @@ mod tests {
         buf.into_inner()
     }
 
+    fn make_work_input(
+        title: &str,
+        category: MediaCategory,
+        subcategory: &str,
+        cover_blob_sha256: Option<String>,
+    ) -> CreateWorkInput {
+        CreateWorkInput {
+            title: title.to_string(),
+            variant: String::new(),
+            category,
+            subcategory: subcategory.to_string(),
+            status: WorkStatus::Active,
+            tracking_status: TrackingStatus::Ongoing,
+            language: "Japanese".to_string(),
+            description: String::new(),
+            cover_blob_sha256,
+            character_count_target: 0,
+            unit_count_target: 0,
+            extra_data: BTreeMap::new(),
+            tag_uids: Vec::new(),
+        }
+    }
+
     struct TestDevice {
         _dir: tempfile::TempDir,
         app_data_dir: PathBuf,
         db: DbHandle,
         covers: CoverStore,
+        media_assets: MediaAssetStore,
         ctrl: SyncController,
     }
 
     impl TestDevice {
-        async fn new(sync_folder: &Path) -> Self {
+        async fn new_with_policy(
+            sync_folder: &Path,
+            media_policy: SyncMediaPolicy,
+            sync_preferences: bool,
+        ) -> Self {
             let dir = tempdir().unwrap();
             let app_data_dir = dir.path().to_path_buf();
             let db = DbHandle::open(app_data_dir.join("kyaru.db")).unwrap();
             let covers = CoverStore::new(app_data_dir.join("covers")).unwrap();
+            let media_assets = MediaAssetStore::new(app_data_dir.join("media")).unwrap();
             let telemetry = TelemetryRuntime::new(db.clone());
-            let ctrl = SyncController::new(app_data_dir.clone(), db.clone(), covers.clone(), telemetry);
+            let ctrl =
+                SyncController::new(app_data_dir.clone(), db.clone(), covers.clone(), telemetry)
+                    .with_media_assets(media_assets.clone());
             ctrl.update_config(SyncConfigUpdate {
                 enabled: true,
-                transport_kind: SyncTransportKind::LocalFolder,
+                transport_kind: SyncProviderKind::LocalFolder,
                 profile_id: "default".into(),
                 local_folder_path: sync_folder.to_string_lossy().to_string(),
                 sync_covers: true,
-                auto_sync_interval_minutes: 0,
+                sync_media_policy: media_policy,
+                sync_preferences,
                 sync_media_servers: false,
                 sync_jimaku: false,
+                auto_sync_interval_minutes: 0,
             })
             .await
             .unwrap();
@@ -2395,1487 +2853,499 @@ mod tests {
                 app_data_dir,
                 db,
                 covers,
+                media_assets,
                 ctrl,
             }
         }
+
+        async fn new(sync_folder: &Path) -> Self {
+            Self::new_with_policy(sync_folder, SyncMediaPolicy::AutoNovelsOndemandManga, true).await
+        }
     }
 
-    async fn create_sample_work_with_event(
-        dev: &TestDevice,
-        title: &str,
-        variant: &str,
-        cover_hash: Option<String>,
-        text: &str,
-    ) -> String {
-        let cover_for_db = cover_hash.clone();
-        let t = title.to_string();
-        let v = variant.to_string();
-        let txt = text.to_string();
-        let dev_id = dev.db.device_id().to_string();
-        dev.db
-            .write(DbPriority::High, move |conn| {
-                let detail = create_work(
-                    conn,
-                    &dev_id,
-                    CreateWorkInput {
-                        title: t,
-                        variant: v,
-                        category: MediaCategory::Reading,
-                        subcategory: "Light Novel".into(),
-                        status: WorkStatus::Active,
-                        tracking_status: TrackingStatus::Ongoing,
-                        language: "Japanese".into(),
-                        description: "Original desc".into(),
-                        cover_blob_sha256: cover_for_db,
-                        character_count_target: 100_000,
-                        unit_count_target: 1,
-                        extra_data: BTreeMap::new(),
-                        tag_uids: Vec::new(),
-                    },
-                )?;
-                let sess_uid = Uuid::new_v4().to_string();
-                let now = Utc::now().timestamp_millis();
-                conn.execute(
-                    "INSERT INTO sessions (
-                        uid, work_id, work_uid, unit_id, unit_uid, source, source_external_id,
-                        category, started_at_ms, ended_at_ms, anchor_date, date_precision,
-                        active_reading_seconds, lookup_seconds, raw_seconds, media_duration_seconds,
-                        characters_read, pages_read, lines_count, lookups_count, cards_mined,
-                        notes, is_event_backed, updated_at, updated_by_device_id
-                     ) VALUES (
-                        ?1, ?2, ?3, NULL, NULL, 'manual', '', 'Reading',
-                        1700000000000, 1700000600000, '2026-01-10', 'day',
-                        600.0, 20.0, 620.0, 0.0, ?4, 0, 1, 0, 0, 'Synced note', 1, ?5, ?6
-                     )",
-                    params![
-                        sess_uid,
-                        detail.work.id,
-                        detail.work.uid,
-                        txt.chars().count() as i64,
-                        now,
-                        dev_id
-                    ],
-                )?;
-                let re_uid = Uuid::new_v4().to_string();
-                conn.execute(
-                    "INSERT INTO reading_events (
-                        uid, session_uid, work_id, unit_id, timestamp_ms, logical_date,
-                        raw_text, cleaned_char_count, pages_delta, revision, tokenized,
-                        source, normalized_hash
-                     ) VALUES (?1, ?2, ?3, NULL, 1700000005000, '2026-01-10', ?4, ?5, 0, 1, 0, 'manual', 'h1')",
-                    params![
-                        re_uid,
-                        sess_uid,
-                        detail.work.id,
-                        txt,
-                        txt.chars().count() as i64
-                    ],
-                )?;
-                Ok(detail.work.uid)
+    #[tokio::test]
+    async fn two_device_epub_and_manga_mokuro_sync_auto_downloads_novels_and_downloads_manga_on_demand()
+    {
+        let sync_dir = tempdir().unwrap();
+        let src_files_dir = tempdir().unwrap();
+        let dev_a = TestDevice::new(sync_dir.path()).await;
+        let dev_b = TestDevice::new(sync_dir.path()).await;
+
+        // Device A creates a Light Novel with an in-place .epub and a Manga with .cbz + .mokuro.
+        let epub_bytes = b"PK\x03\x04fake-epub-content-for-sync-test";
+        let epub_path = src_files_dir.path().join("honzuki_v1.epub");
+        std::fs::write(&epub_path, epub_bytes).unwrap();
+        let expected_epub_sha = sha256_hex(epub_bytes);
+
+        let cbz_bytes = b"PK\x03\x04fake-cbz-manga-archive-content";
+        let cbz_path = src_files_dir.path().join("yotsuba_v1.cbz");
+        std::fs::write(&cbz_path, cbz_bytes).unwrap();
+        let expected_cbz_sha = sha256_hex(cbz_bytes);
+
+        let mokuro_bytes = br#"{"version":"0.2.0","title":"Yotsuba","pages":[]}"#;
+        let mokuro_path = src_files_dir.path().join("yotsuba_v1.mokuro");
+        std::fs::write(&mokuro_path, mokuro_bytes).unwrap();
+        let expected_mokuro_sha = sha256_hex(mokuro_bytes);
+
+        let cover_png = make_png([20, 120, 220, 255]);
+        let cover_sha = dev_a.covers.store_bytes(&cover_png).unwrap();
+
+        let (novel_unit_uid, manga_unit_uid) = dev_a
+            .db
+            .write(DbPriority::High, {
+                let epub_path = epub_path.clone();
+                let cbz_path = cbz_path.clone();
+                let mokuro_path_str = mokuro_path.to_string_lossy().to_string();
+                let cover_sha = cover_sha.clone();
+                move |conn| {
+                    let novel = create_work(
+                        conn,
+                        "devA",
+                        make_work_input(
+                            "Honzuki",
+                            MediaCategory::Reading,
+                            "Light Novel",
+                            Some(cover_sha),
+                        ),
+                    )?;
+                    let novel_u = upsert_unit(
+                        conn,
+                        "devA",
+                        UpsertUnitInput {
+                            uid: None,
+                            work_uid: novel.work.uid.clone(),
+                            unit_kind: UnitKind::Volume,
+                            sort_index: 1,
+                            number_label: "Vol 1".into(),
+                            title: "Vol 1".into(),
+                            character_count: 80_000,
+                            page_count: 0,
+                            duration_seconds: 0,
+                            cover_blob_sha256: None,
+                            tracking_status: TrackingStatus::Ongoing,
+                        },
+                    )?;
+                    bind_unit_local_path_conn(conn, "devA", &novel_u.uid, &epub_path, None)?;
+
+                    let manga = create_work(
+                        conn,
+                        "devA",
+                        make_work_input("Yotsuba", MediaCategory::Reading, "Manga", None),
+                    )?;
+                    let manga_u = upsert_unit(
+                        conn,
+                        "devA",
+                        UpsertUnitInput {
+                            uid: None,
+                            work_uid: manga.work.uid.clone(),
+                            unit_kind: UnitKind::Volume,
+                            sort_index: 1,
+                            number_label: "Vol 1".into(),
+                            title: "Vol 1".into(),
+                            character_count: 0,
+                            page_count: 180,
+                            duration_seconds: 0,
+                            cover_blob_sha256: None,
+                            tracking_status: TrackingStatus::Ongoing,
+                        },
+                    )?;
+                    bind_unit_local_path_conn(conn, "devA", &manga_u.uid, &cbz_path, None)?;
+                    let prog = UnitReaderProgress {
+                        active_surface: Some("manga".into()),
+                        percent_complete: 10.0,
+                        manga: Some(MangaReaderProgress {
+                            current_page: 18,
+                            total_pages: 180,
+                            page_mode: None,
+                            reading_direction: None,
+                            zoom_mode: None,
+                            first_page_single: None,
+                            mokuro_visible: Some(true),
+                            mokuro_display_mode: None,
+                            mokuro_font_scale: None,
+                            reader_theme: None,
+                            mokuro_asset_uri: Some(mokuro_path_str),
+                        }),
+                        updated_at: 1000,
+                        ..Default::default()
+                    };
+                    save_unit_reader_progress_conn(
+                        conn,
+                        "devA",
+                        SaveUnitReaderProgressInput {
+                            unit_uid: manga_u.uid.clone(),
+                            progress: prog,
+                            mark_opened: true,
+                            auto_set_ongoing: false,
+                        },
+                    )?;
+                    Ok((novel_u.uid, manga_u.uid))
+                }
             })
             .await
-            .unwrap()
+            .unwrap();
+
+        // Device A syncs: uploads .epub, .cbz, .mokuro (3 media blobs) + cover!
+        let res_a = dev_a.ctrl.run_sync().await.unwrap();
+        assert_eq!(res_a.pushed_generation, Some(1));
+        assert_eq!(res_a.uploaded_media_blobs, 3);
+        assert!(sync_dir
+            .path()
+            .join("default")
+            .join("media")
+            .join(format!("{expected_epub_sha}.epub"))
+            .is_file());
+        assert!(sync_dir
+            .path()
+            .join("default")
+            .join("media")
+            .join(format!("{expected_cbz_sha}.cbz"))
+            .is_file());
+        assert!(sync_dir
+            .path()
+            .join("default")
+            .join("media")
+            .join(format!("{expected_mokuro_sha}.mokuro"))
+            .is_file());
+
+        // Device B (AutoNovelsOndemandManga) syncs:
+        // - Novel .epub is auto-downloaded & bound as managed://<sha>.epub!
+        // - Manga .cbz is NOT auto-downloaded; Bookshelf shows cloud_available = true + cloud_mokuro_sha256!
+        let res_b = dev_b.ctrl.run_sync().await.unwrap();
+        assert_eq!(res_b.downloaded_media_blobs, 1);
+        assert!(dev_b
+            .media_assets
+            .dir()
+            .join(format!("{expected_epub_sha}.epub"))
+            .is_file());
+        assert!(!dev_b
+            .media_assets
+            .dir()
+            .join(format!("{expected_cbz_sha}.cbz"))
+            .is_file());
+
+        let shelf_b = dev_b.db.read(list_reading_bookshelf).await.unwrap();
+        let novel_shelf = shelf_b.iter().find(|w| w.title == "Honzuki").unwrap();
+        assert!(novel_shelf.units[0].is_bound);
+        assert!(!novel_shelf.units[0].cloud_available);
+        assert_eq!(
+            novel_shelf.units[0].media_asset_uri.as_deref(),
+            Some(format!("managed://{expected_epub_sha}.epub").as_str())
+        );
+
+        let manga_shelf = shelf_b.iter().find(|w| w.title == "Yotsuba").unwrap();
+        assert!(!manga_shelf.units[0].is_bound);
+        assert!(manga_shelf.units[0].cloud_available);
+        assert_eq!(
+            manga_shelf.units[0].cloud_size_bytes,
+            Some(cbz_bytes.len() as u64)
+        );
+        assert_eq!(
+            manga_shelf.units[0].cloud_mokuro_sha256.as_deref(),
+            Some(expected_mokuro_sha.as_str())
+        );
+
+        // Device B triggers on-demand download for manga unit -> downloads BOTH .cbz AND .mokuro and binds them!
+        let dl = dev_b
+            .ctrl
+            .download_synced_unit_media(&manga_unit_uid)
+            .await
+            .unwrap();
+        assert_eq!(dl.unit_uid, manga_unit_uid);
+        assert_eq!(
+            dl.media_asset_uri,
+            format!("managed://{expected_cbz_sha}.cbz")
+        );
+        assert_eq!(
+            dl.mokuro_asset_uri.as_deref(),
+            Some(format!("managed://{expected_mokuro_sha}.mokuro").as_str())
+        );
+        assert_eq!(
+            dl.bytes_downloaded,
+            (cbz_bytes.len() + mokuro_bytes.len()) as u64
+        );
+        assert_eq!(
+            std::fs::read(
+                dev_b
+                    .media_assets
+                    .dir()
+                    .join(format!("{expected_cbz_sha}.cbz"))
+            )
+            .unwrap(),
+            cbz_bytes
+        );
+        assert_eq!(
+            std::fs::read(
+                dev_b
+                    .media_assets
+                    .dir()
+                    .join(format!("{expected_mokuro_sha}.mokuro"))
+            )
+            .unwrap(),
+            mokuro_bytes
+        );
+
+        let shelf_after = dev_b.db.read(list_reading_bookshelf).await.unwrap();
+        let manga_after = shelf_after.iter().find(|w| w.title == "Yotsuba").unwrap();
+        assert!(manga_after.units[0].is_bound);
+        assert!(!manga_after.units[0].cloud_available);
+
+        // Verify Device B's manga reader progress preserved page 18 and now has managed mokuro URI.
+        let manga_prog_raw: String = dev_b
+            .db
+            .read({
+                let uid = manga_unit_uid.clone();
+                move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT reader_progress_json FROM units WHERE uid = ?1",
+                        params![uid],
+                        |r| r.get(0),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        let manga_prog = parse_unit_progress(&manga_prog_raw);
+        assert_eq!(manga_prog.manga.as_ref().unwrap().current_page, 18);
+        assert_eq!(
+            manga_prog
+                .manga
+                .as_ref()
+                .unwrap()
+                .mokuro_asset_uri
+                .as_deref(),
+            Some(format!("managed://{expected_mokuro_sha}.mokuro").as_str())
+        );
+
+        // Verify novel unit UID was also preserved cleanly.
+        assert_eq!(novel_shelf.units[0].uid, novel_unit_uid);
     }
 
-    async fn update_work_fields(
-        dev: &TestDevice,
-        work_uid: &str,
-        desc: Option<&str>,
-        target_chars: Option<i64>,
-    ) {
-        let uid = work_uid.to_string();
-        let desc_owned = desc.map(str::to_string);
-        let dev_id = dev.db.device_id().to_string();
-        dev.db
-            .write(DbPriority::High, move |conn| {
-                let cur = get_work_detail(conn, &uid)?.work;
-                update_work(
-                    conn,
-                    &dev_id,
-                    UpdateWorkInput {
-                        uid: cur.uid,
-                        title: cur.title,
-                        variant: cur.variant,
-                        category: cur.category,
-                        subcategory: cur.subcategory,
-                        status: cur.status,
-                        tracking_status: cur.tracking_status,
-                        language: cur.language,
-                        description: desc_owned.unwrap_or(cur.description),
-                        cover_blob_sha256: cur.cover_blob_sha256,
-                        character_count_target: target_chars.unwrap_or(cur.character_count_target),
-                        unit_count_target: cur.unit_count_target,
-                        extra_data: cur.extra_data,
-                        tag_uids: None,
-                        expected_updated_at: None,
-                    },
+    #[tokio::test]
+    async fn sync_preferences_false_isolates_local_preferences_and_preserves_remote() {
+        let sync_dir = tempdir().unwrap();
+        let dev_a = TestDevice::new_with_policy(
+            sync_dir.path(),
+            SyncMediaPolicy::ProgressOnly,
+            true,
+        )
+        .await;
+        let dev_b = TestDevice::new_with_policy(
+            sync_dir.path(),
+            SyncMediaPolicy::ProgressOnly,
+            false,
+        )
+        .await;
+
+        // Device A sets day_rollover_hour = "6" and pushes.
+        dev_a
+            .db
+            .write(DbPriority::High, |conn| {
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
+                     VALUES ('day_rollover_hour', '6', 5000, 'devA')
+                     ON CONFLICT(key) DO UPDATE SET value = '6', updated_at = 5000, updated_by_device_id = 'devA'",
+                    [],
                 )?;
                 Ok(())
             })
             .await
             .unwrap();
-    }
+        dev_a.ctrl.run_sync().await.unwrap();
 
-    #[tokio::test]
-    async fn two_device_bidirectional_sync_clean_pull_skips_upload_and_converges() {
-        let sync_dir = tempdir().unwrap();
-        let dev_a = TestDevice::new(sync_dir.path()).await;
-        let dev_b = TestDevice::new(sync_dir.path()).await;
+        // Device B has day_rollover_hour = "2" locally with sync_preferences = false, and adds a work.
+        dev_b
+            .db
+            .write(DbPriority::High, |conn| {
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
+                     VALUES ('day_rollover_hour', '2', 9000, 'devB')
+                     ON CONFLICT(key) DO UPDATE SET value = '2', updated_at = 9000, updated_by_device_id = 'devB'",
+                    [],
+                )?;
+                create_work(
+                    conn,
+                    "devB",
+                    make_work_input("IsolatedPrefWork", MediaCategory::Reading, "Light Novel", None),
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        dev_b.ctrl.run_sync().await.unwrap();
 
-        let png = make_png([10, 120, 200, 255]);
-        let cover_hash = dev_a.covers.store_bytes(&png).unwrap();
-        let w_uid = create_sample_work_with_event(
-            &dev_a,
-            "Honzuki",
-            "",
-            Some(cover_hash.clone()),
-            "本が好きです。",
-        )
-        .await;
+        // Device B's local preference stayed "2"!
+        let pref_b: String = dev_b
+            .db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT value FROM settings WHERE key = 'day_rollover_hour'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(pref_b, "2");
 
-        let pub_a = dev_a.ctrl.run_sync().await.unwrap();
-        assert_eq!(pub_a.pushed_generation, Some(1));
-        assert!(pub_a.conflicts.is_empty());
-
-        // Device B pulls cleanly and MUST skip uploading duplicate snapshot/manifest.
-        let pull_b = dev_b.ctrl.run_sync().await.unwrap();
-        assert_eq!(pull_b.pushed_generation, None);
-        assert_eq!(pull_b.status.remote_generation, Some(1));
-        assert_eq!(pull_b.pulled_chunks, 1);
-        assert!(dev_b.covers.read_cover(&cover_hash).unwrap().is_some());
-
-        // Offline edits on disjoint fields converge cleanly.
-        update_work_fields(&dev_a, &w_uid, Some("Desc from A"), None).await;
-        update_work_fields(&dev_b, &w_uid, None, Some(250_000)).await;
-
-        let r_a = dev_a.ctrl.run_sync().await.unwrap();
-        assert_eq!(r_a.pushed_generation, Some(2));
-        let r_b = dev_b.ctrl.run_sync().await.unwrap();
-        assert_eq!(r_b.pushed_generation, Some(3));
-        let r_a2 = dev_a.ctrl.run_sync().await.unwrap();
-        assert_eq!(r_a2.pushed_generation, None);
-
+        // Device A syncs again: gets B's work AND remote preference remained "6" (not wiped by B!).
+        dev_a.ctrl.run_sync().await.unwrap();
+        let pref_a: String = dev_a
+            .db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT value FROM settings WHERE key = 'day_rollover_hour'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(pref_a, "6");
         let snap_a = dev_a
             .db
             .read(|c| get_library_snapshot(c, &LibrarySnapshotRequest::default()))
             .await
             .unwrap();
-        let snap_b = dev_b
-            .db
-            .read(|c| get_library_snapshot(c, &LibrarySnapshotRequest::default()))
-            .await
-            .unwrap();
-        assert_eq!(snap_a.works.len(), 1);
-        assert_eq!(snap_b.works.len(), 1);
-
-        let w_a_detail = dev_a
-            .db
-            .read({
-                let u = w_uid.clone();
-                move |c| get_work_detail(c, &u)
-            })
-            .await
-            .unwrap();
-        let w_b_detail = dev_b
-            .db
-            .read({
-                let u = w_uid.clone();
-                move |c| get_work_detail(c, &u)
-            })
-            .await
-            .unwrap();
-        assert_eq!(w_a_detail.work.description, "Desc from A");
-        assert_eq!(w_b_detail.work.description, "Desc from A");
-        assert_eq!(w_a_detail.work.character_count_target, 250_000);
-        assert_eq!(w_b_detail.work.character_count_target, 250_000);
+        assert!(snap_a.works.iter().any(|w| w.title == "IsolatedPrefWork"));
     }
 
     #[tokio::test]
-    async fn duplicate_work_identity_pauses_before_sqlite_and_merges_histories_or_renames() {
+    async fn destructive_replace_and_force_publish_create_emergency_zip_backups() {
         let sync_dir = tempdir().unwrap();
         let dev_a = TestDevice::new(sync_dir.path()).await;
         let dev_b = TestDevice::new(sync_dir.path()).await;
 
-        let wa = create_sample_work_with_event(&dev_a, "Yotsuba", "", None, "よつば第一巻").await;
-        dev_a.ctrl.run_sync().await.unwrap();
-
-        let wb = create_sample_work_with_event(&dev_b, "Yotsuba", "", None, "よつば第二章").await;
-
-        // Device B syncs -> pauses on DuplicateWorkIdentity without touching SQLite!
-        let sync_b = dev_b.ctrl.run_sync().await.unwrap();
-        assert_eq!(sync_b.status.state, SyncLifecycleState::Conflict);
-        assert_eq!(sync_b.conflicts.len(), 1);
-        assert_eq!(
-            sync_b.conflicts[0].kind,
-            super::super::merge::SyncConflictKind::DuplicateWorkIdentity
-        );
-        let b_works_before = dev_b
+        let work_a = dev_a
             .db
-            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM works", [], |r| r.get::<_, i64>(0))?))
-            .await
-            .unwrap();
-        assert_eq!(b_works_before, 1);
-
-        // Resolve via MergeHistories keeping wb canonical.
-        let resolved = dev_b
-            .ctrl
-            .resolve_conflict(SyncConflictResolveRequest {
-                conflict_id: sync_b.conflicts[0].id.clone(),
-                resolution: SyncConflictResolution::MergeHistories {
-                    canonical_work_uid: wb.clone(),
-                },
-            })
-            .await
-            .unwrap();
-        assert_eq!(resolved.status.state, SyncLifecycleState::Clean);
-        assert_eq!(resolved.pushed_generation, Some(2));
-
-        // Device A pulls generation 2 -> has 1 work (wb) with BOTH sessions and BOTH reading events!
-        let pull_a = dev_a.ctrl.run_sync().await.unwrap();
-        assert_eq!(pull_a.status.state, SyncLifecycleState::Clean);
-
-        let (a_work_uid, a_sessions, a_events) = dev_a
-            .db
-            .read(|c| {
-                let uid: String = c.query_row("SELECT uid FROM works", [], |r| r.get(0))?;
-                let sc: i64 = c.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-                let rc: i64 = c.query_row("SELECT COUNT(*) FROM reading_events", [], |r| r.get(0))?;
-                Ok((uid, sc, rc))
-            })
-            .await
-            .unwrap();
-        assert_ne!(a_work_uid, wa);
-        assert_eq!(a_work_uid, wb);
-        assert_eq!(a_sessions, 2);
-        assert_eq!(a_events, 2);
-
-        // Now verify RenameVariant path on a second offline collision:
-        create_sample_work_with_event(&dev_a, "Monogatari", "", None, "化物語上").await;
-        dev_a.ctrl.run_sync().await.unwrap();
-        let wb2 = create_sample_work_with_event(&dev_b, "Monogatari", "", None, "化物語下").await;
-        let c2 = dev_b.ctrl.run_sync().await.unwrap();
-        assert_eq!(c2.conflicts.len(), 1);
-        let r2 = dev_b
-            .ctrl
-            .resolve_conflict(SyncConflictResolveRequest {
-                conflict_id: c2.conflicts[0].id.clone(),
-                resolution: SyncConflictResolution::RenameVariant {
-                    target_work_uid: wb2,
-                    new_variant: "Audiobook".into(),
-                },
-            })
-            .await
-            .unwrap();
-        assert_eq!(r2.status.state, SyncLifecycleState::Clean);
-        let b_works_after = dev_b
-            .db
-            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM works", [], |r| r.get::<_, i64>(0))?))
-            .await
-            .unwrap();
-        assert_eq!(b_works_after, 3);
-    }
-
-    #[tokio::test]
-    async fn live_edit_rebase_and_crash_recovery_and_emergency_backup() {
-        let sync_dir = tempdir().unwrap();
-        let dev_a = TestDevice::new(sync_dir.path()).await;
-        let dev_b = TestDevice::new(sync_dir.path()).await;
-
-        let png = make_png([240, 20, 80, 255]);
-        let cover_hash = dev_a.covers.store_bytes(&png).unwrap();
-        let w_uid = create_sample_work_with_event(
-            &dev_a,
-            "Kino",
-            "",
-            Some(cover_hash.clone()),
-            "旅に出る。",
-        )
-        .await;
-        dev_a.ctrl.run_sync().await.unwrap();
-        dev_b.ctrl.run_sync().await.unwrap();
-
-        // Trigger a MediaField conflict on description
-        update_work_fields(&dev_a, &w_uid, Some("Conflict A"), None).await;
-        dev_a.ctrl.run_sync().await.unwrap();
-        update_work_fields(&dev_b, &w_uid, Some("Conflict B"), None).await;
-
-        let conf = dev_b.ctrl.run_sync().await.unwrap();
-        assert_eq!(conf.conflicts.len(), 1);
-
-        // Live edit on a NEW work while conflict dialog is open:
-        create_sample_work_with_event(&dev_b, "LiveCreatedWhilePaused", "", None, "途中追加").await;
-
-        let resolved = dev_b
-            .ctrl
-            .resolve_conflict(SyncConflictResolveRequest {
-                conflict_id: conf.conflicts[0].id.clone(),
-                resolution: SyncConflictResolution::KeepLocal,
-            })
-            .await
-            .unwrap();
-        assert_eq!(resolved.status.state, SyncLifecycleState::Clean);
-
-        // Verify live edit survived rebase!
-        let b_titles: Vec<String> = dev_b
-            .db
-            .read(|c| {
-                let mut stmt = c.prepare("SELECT title FROM works ORDER BY title ASC")?;
-                let rows = stmt.query_map([], |r| r.get(0))?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
-            })
-            .await
-            .unwrap();
-        assert!(b_titles.contains(&"LiveCreatedWhilePaused".to_string()));
-
-        // Verify replace_local_from_remote creates an emergency ZIP backup in backups/
-        let replaced = dev_b.ctrl.replace_local_from_remote().await.unwrap();
-        assert_eq!(replaced.status.state, SyncLifecycleState::Clean);
-        let backup_files: Vec<_> = std::fs::read_dir(dev_b.app_data_dir.join("backups"))
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        assert!(!backup_files.is_empty());
-
-        // Simulate crash recovery with __sync_apply_commit_marker + staged blob
-        let new_png = make_png([0, 255, 128, 255]);
-        let new_hash = sha256_hex(&new_png);
-        let staged_blob_path = dev_b.app_data_dir.join("sync").join("blobs").join(&new_hash);
-        atomic_write_file(&staged_blob_path, &new_png).unwrap();
-        let marker = serde_json::to_string(&SyncApplyCommitMarker {
-            operation_id: "crash-op-1".into(),
-            cover_hashes: vec![new_hash.clone()],
-        })
-        .unwrap();
-        let new_hash_for_db = new_hash.clone();
-        dev_b
-            .db
-            .write_internal(DbPriority::High, move |c| {
-                c.execute(
-                    "UPDATE works SET cover_blob_sha256 = ?1",
-                    params![new_hash_for_db],
-                )?;
-                c.execute(
-                    "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
-                     VALUES (?1, ?2, 1000, 'sync')",
-                    params![SETTINGS_SYNC_COMMIT_MARKER, marker],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        dev_b.ctrl.recover_on_startup().await.unwrap();
-        assert!(dev_b.covers.read_cover(&new_hash).unwrap().is_some());
-        let marker_still_there: i64 = dev_b
-            .db
-            .read(|c| {
-                Ok(c.query_row(
-                    "SELECT COUNT(*) FROM settings WHERE key = ?1",
-                    params![SETTINGS_SYNC_COMMIT_MARKER],
-                    |r| r.get(0),
-                )?)
-            })
-            .await
-            .unwrap();
-        assert_eq!(marker_still_there, 0);
-    }
-
-    #[tokio::test]
-    async fn merge_histories_remaps_words_and_strict_replace_prunes_orphans() {
-        use crate::db::library::upsert_unit;
-        use crate::db::models::{UnitKind, UpsertUnitInput};
-
-        let sync_dir = tempdir().unwrap();
-        let dev_a = TestDevice::new(sync_dir.path()).await;
-        let dev_b = TestDevice::new(sync_dir.path()).await;
-
-        let cover_a = dev_a.covers.store_bytes(&make_png([12, 34, 56, 255])).unwrap();
-        let uid_a = create_sample_work_with_event(&dev_a, "DupWork", "", Some(cover_a.clone()), "猫が走る").await;
-        dev_a.ctrl.run_sync().await.unwrap();
-
-        let uid_b = create_sample_work_with_event(&dev_b, "DupWork", "", None, "犬が眠る").await;
-        let uid_b_clone = uid_b.clone();
-        dev_b
-            .db
-            .write(DbPriority::High, move |conn| {
-                let (id_b, re_uid): (i64, String) = conn.query_row(
-                    "SELECT w.id, re.uid
-                     FROM works w
-                     JOIN reading_events re ON re.work_id = w.id
-                     WHERE w.uid = ?1
-                     LIMIT 1",
-                    params![uid_b_clone],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                conn.execute(
-                    "INSERT INTO words (headword, reading, pos, first_seen_ms, first_seen_event_uid, first_seen_work_id, last_seen_ms)
-                     VALUES ('狐', 'きつね', '名詞', 1700000005000, ?1, ?2, 1700000005000)",
-                    params![re_uid, id_b],
-                )?;
-                let word_id = conn.last_insert_rowid();
-                conn.execute(
-                    "INSERT INTO word_occurrences (word_id, reading_event_uid, occurrence_count)
-                     VALUES (?1, ?2, 1)",
-                    params![word_id, re_uid],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        let paused = dev_b.ctrl.run_sync().await.unwrap();
-        assert_eq!(paused.conflicts.len(), 1);
-        assert_eq!(
-            paused.conflicts[0].kind,
-            crate::sync::merge::SyncConflictKind::DuplicateWorkIdentity
-        );
-
-        let resolved = dev_b
-            .ctrl
-            .resolve_conflict(SyncConflictResolveRequest {
-                conflict_id: paused.conflicts[0].id.clone(),
-                resolution: SyncConflictResolution::MergeHistories {
-                    canonical_work_uid: uid_a.clone(),
-                },
-            })
-            .await
-            .unwrap();
-        assert_eq!(resolved.status.state, SyncLifecycleState::Clean);
-
-        let (remapped_work_uid, canonical_events_count): (String, i64) = dev_b
-            .db
-            .read({
-                let canonical = uid_a.clone();
-                move |conn| {
-                    let w_uid: String = conn.query_row(
-                        "SELECT w.uid
-                         FROM words wd
-                         JOIN works w ON w.id = wd.first_seen_work_id
-                         WHERE wd.headword = '狐'",
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    let cnt: i64 = conn.query_row(
-                        "SELECT COUNT(*)
-                         FROM reading_events re
-                         JOIN works w ON w.id = re.work_id
-                         WHERE w.uid = ?1",
-                        params![canonical],
-                        |r| r.get(0),
-                    )?;
-                    Ok((w_uid, cnt))
-                }
-            })
-            .await
-            .unwrap();
-        assert_eq!(remapped_work_uid, uid_a);
-        assert_eq!(canonical_events_count, 2);
-
-        // Now add an orphan local cover + local-only work/unit/event on dev_b, then strict-replace from remote.
-        let orphan_cover = dev_b.covers.store_bytes(&make_png([99, 88, 77, 255])).unwrap();
-        let orphan_uid = create_sample_work_with_event(&dev_b, "LocalOnlyOrphan", "", None, "孤立文").await;
-        dev_b
-            .db
-            .write(DbPriority::High, move |conn| {
-                let _ = upsert_unit(
-                    conn,
-                    "dev_b",
-                    UpsertUnitInput {
-                        uid: None,
-                        work_uid: orphan_uid,
-                        unit_kind: UnitKind::Volume,
-                        sort_index: 1,
-                        number_label: "1".into(),
-                        title: "Orphan Vol".into(),
-                        character_count: 1000,
-                        page_count: 0,
-                        duration_seconds: 0,
-                        cover_blob_sha256: None,
-                        tracking_status: TrackingStatus::NotStarted,
-                    },
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        let replaced = dev_b.ctrl.replace_local_from_remote().await.unwrap();
-        assert_eq!(replaced.status.state, SyncLifecycleState::Clean);
-
-        let (works_cnt, events_cnt): (i64, i64) = dev_b
-            .db
-            .read(|c| {
-                Ok((
-                    c.query_row("SELECT COUNT(*) FROM works", [], |r| r.get(0))?,
-                    c.query_row("SELECT COUNT(*) FROM reading_events", [], |r| r.get(0))?,
-                ))
-            })
-            .await
-            .unwrap();
-        assert_eq!(works_cnt, 1);
-        assert_eq!(events_cnt, 2);
-        assert!(dev_b.covers.read_cover(&cover_a).unwrap().is_some());
-        assert!(dev_b.covers.read_cover(&orphan_cover).unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn post_commit_crash_recovery_preserves_local_edits_and_pushes_on_next_sync() {
-        let sync_dir = tempdir().unwrap();
-        let dev_a = TestDevice::new(sync_dir.path()).await;
-        let shared_uid = create_sample_work_with_event(&dev_a, "CrashBook", "", None, "初期文").await;
-        dev_a.ctrl.run_sync().await.unwrap();
-
-        let dir_b = tempdir().unwrap();
-        let app_b = dir_b.path().to_path_buf();
-        {
-            let db_b = DbHandle::open(app_b.join("kyaru.db")).unwrap();
-            let covers_b = CoverStore::new(app_b.join("covers")).unwrap();
-            let tel_b = TelemetryRuntime::new(db_b.clone());
-            let ctrl_b = SyncController::new(app_b.clone(), db_b.clone(), covers_b, tel_b);
-            ctrl_b
-                .update_config(SyncConfigUpdate {
-                    enabled: true,
-                    transport_kind: SyncTransportKind::LocalFolder,
-                    profile_id: "default".into(),
-                    local_folder_path: sync_dir.path().to_string_lossy().to_string(),
-                    sync_covers: true,
-                    auto_sync_interval_minutes: 0,
-                    sync_media_servers: false,
-                    sync_jimaku: false,
-                })
-                .await
-                .unwrap();
-            ctrl_b.run_sync().await.unwrap();
-
-            let base_stored = ctrl_b.load_base_snapshot("default").unwrap();
-            let rem_manifest = {
-                let (cfg, _) = ctrl_b.load_config().await.unwrap();
-                let tr = ctrl_b.build_transport(&cfg).unwrap();
-                let (m, _, _) = ctrl_b.fetch_remote_state(&*tr, "default").await.unwrap();
-                m
-            };
-
-            let shared_uid_edit = shared_uid.clone();
-            db_b.write(DbPriority::High, move |conn| {
-                let d = get_work_detail(conn, &shared_uid_edit)?;
-                update_work(
-                    conn,
-                    "b",
-                    UpdateWorkInput {
-                        uid: d.work.uid,
-                        title: d.work.title,
-                        variant: d.work.variant,
-                        category: d.work.category,
-                        subcategory: d.work.subcategory,
-                        status: d.work.status,
-                        tracking_status: d.work.tracking_status,
-                        language: d.work.language,
-                        description: "Recovered Local Merged Edit".into(),
-                        cover_blob_sha256: d.work.cover_blob_sha256,
-                        character_count_target: d.work.character_count_target,
-                        unit_count_target: d.work.unit_count_target,
-                        extra_data: d.work.extra_data,
-                        tag_uids: None,
-                        expected_updated_at: Some(d.work.updated_at),
-                    },
-                )?;
+            .write(DbPriority::High, |conn| {
                 create_work(
                     conn,
-                    "b",
-                    CreateWorkInput {
-                        title: "SurvivedCrashWork".into(),
-                        variant: String::new(),
-                        category: MediaCategory::Reading,
-                        subcategory: "Novel".into(),
-                        status: WorkStatus::Active,
-                        tracking_status: TrackingStatus::Ongoing,
-                        language: "Japanese".into(),
-                        description: "Created locally before crash".into(),
-                        cover_blob_sha256: None,
-                        character_count_target: 10_000,
-                        unit_count_target: 0,
-                        extra_data: BTreeMap::new(),
-                        tag_uids: Vec::new(),
-                    },
-                )?;
-                Ok(())
+                    "devA",
+                    make_work_input("RemoteWork", MediaCategory::Reading, "Manga", None),
+                )
             })
             .await
             .unwrap();
 
-            let merged_snap = db_b
-                .read(|conn| {
-                    capture_aggregate_snapshot_conn(conn, BTreeMap::new())
-                        .map_err(|e| DbError::Validation(e.to_string()))
-                })
-                .await
-                .unwrap();
-
-            let pending = PendingSyncState {
-                operation_id: Uuid::new_v4().to_string(),
-                profile_id: "default".into(),
-                phase: PendingSyncPhase::ApplyingLocal,
-                local_baseline: base_stored.snapshot.clone(),
-                remote_snapshot: Some(base_stored.snapshot.clone()),
-                remote_manifest: rem_manifest,
-                remote_manifest_etag: None,
-                merged_snapshot: merged_snap,
-                conflicts: Vec::new(),
-                resolutions: BTreeMap::new(),
-                uid_remap: EntityUidRemap::default(),
-                original_conflicts: Vec::new(),
-                base_merged_snapshot: base_stored.snapshot,
-                base_uid_remap: EntityUidRemap::default(),
-            };
-            ctrl_b.save_pending_state(&pending).unwrap();
-
-            let marker = serde_json::to_string(&SyncApplyCommitMarker {
-                operation_id: pending.operation_id,
-                cover_hashes: Vec::new(),
+        // Force publish creates pre-sync-force-publish emergency ZIP backup.
+        let fp = dev_a.ctrl.force_publish_local().await.unwrap();
+        assert_eq!(fp.pushed_generation, Some(1));
+        let backups_a: Vec<_> = std::fs::read_dir(dev_a.app_data_dir.join("backups"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains("pre-sync-force-publish")
             })
-            .unwrap();
-            db_b.write_internal(DbPriority::High, move |conn| {
-                conn.execute(
-                    "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
-                     VALUES (?1, ?2, 1000, 'sync')",
-                    params![SETTINGS_SYNC_COMMIT_MARKER, marker],
-                )?;
-                conn.execute("DELETE FROM settings WHERE key = '__sync_dirty'", [])?;
-                Ok(())
+            .collect();
+        assert_eq!(backups_a.len(), 1);
+
+        // Replace local from remote creates pre-sync-replace-local emergency ZIP backup.
+        let rl = dev_b.ctrl.replace_local_from_remote().await.unwrap();
+        assert!(rl.local_changed);
+        let backups_b: Vec<_> = std::fs::read_dir(dev_b.app_data_dir.join("backups"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains("pre-sync-replace-local")
             })
-            .await
-            .unwrap();
-        }
+            .collect();
+        assert_eq!(backups_b.len(), 1);
 
-        // Reopen device B after crash: recovery must retain local edits & mark dirty so next sync pushes.
-        let db_b2 = DbHandle::open(app_b.join("kyaru.db")).unwrap();
-        let covers_b2 = CoverStore::new(app_b.join("covers")).unwrap();
-        let tel_b2 = TelemetryRuntime::new(db_b2.clone());
-        let ctrl_b2 = SyncController::new(app_b, db_b2.clone(), covers_b2, tel_b2);
-        ctrl_b2.recover_on_startup().await.unwrap();
-        assert!(db_b2.is_sync_dirty());
-
-        let pushed = ctrl_b2.run_sync().await.unwrap();
-        assert_eq!(pushed.pushed_generation, Some(2));
-        assert_eq!(pushed.status.state, SyncLifecycleState::Clean);
-
-        dev_a.ctrl.run_sync().await.unwrap();
-        let (a_desc, a_has_new): (String, bool) = dev_a
+        let detail_b = dev_b
             .db
-            .read(move |conn| {
-                let d = get_work_detail(conn, &shared_uid)?;
-                let has_new: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM works WHERE title = 'SurvivedCrashWork')",
-                    [],
-                    |r| r.get(0),
-                )?;
-                Ok((d.work.description, has_new))
+            .read({
+                let uid = work_a.work.uid.clone();
+                move |c| get_work_detail(c, &uid)
             })
             .await
             .unwrap();
-        assert_eq!(a_desc, "Recovered Local Merged Edit");
-        assert!(a_has_new);
+        assert_eq!(detail_b.work.title, "RemoteWork");
     }
 
     #[tokio::test]
-    async fn run_auto_sync_tick_respects_enablement_conflicts_and_interval() {
-        let sync_dir = tempdir().unwrap();
-        let dev = TestDevice::new(sync_dir.path()).await;
-        let mut last_attempt_ms = 0i64;
-        let now = 1_768_000_000_000i64;
-
-        // Interval = 0 disables auto-sync ticks
-        assert!(!dev
-            .ctrl
-            .run_auto_sync_tick(now, &mut last_attempt_ms)
-            .await
-            .unwrap());
-
-        dev.ctrl
-            .update_config(SyncConfigUpdate {
-                enabled: true,
-                transport_kind: SyncTransportKind::LocalFolder,
-                profile_id: "default".into(),
-                local_folder_path: sync_dir.path().to_string_lossy().to_string(),
-                sync_covers: true,
-                auto_sync_interval_minutes: 5,
-                sync_media_servers: false,
-                sync_jimaku: false,
-            })
-            .await
-            .unwrap();
-
-        create_sample_work_with_event(&dev, "AutoSyncBook", "", None, "自動同期").await;
-        assert!(dev
-            .ctrl
-            .run_auto_sync_tick(now, &mut last_attempt_ms)
-            .await
-            .unwrap());
-        assert_eq!(dev.ctrl.get_status().await.unwrap().remote_generation, Some(1));
-
-        // Edit within cooldown interval does not trigger early
-        create_sample_work_with_event(&dev, "AutoSyncBook2", "", None, "間隔内").await;
-        assert!(!dev
-            .ctrl
-            .run_auto_sync_tick(now + 10_000, &mut last_attempt_ms)
-            .await
-            .unwrap());
-        assert_eq!(dev.ctrl.get_status().await.unwrap().remote_generation, Some(1));
-
-        // Elapsed past 5 minutes triggers sync
-        assert!(dev
-            .ctrl
-            .run_auto_sync_tick(now + 5 * 60_000 + 1, &mut last_attempt_ms)
-            .await
-            .unwrap());
-        assert_eq!(dev.ctrl.get_status().await.unwrap().remote_generation, Some(2));
-    }
-
-    #[tokio::test]
-    async fn phase2_unit_sha_and_progress_sync_while_local_uri_stays_device_local() {
-        use crate::db::library::upsert_unit;
-        use crate::db::models::{UnitKind, UpsertUnitInput};
-
-        let sync_dir = tempdir().unwrap();
-        let dev_a = TestDevice::new(sync_dir.path()).await;
-        let dev_b = TestDevice::new(sync_dir.path()).await;
-
-        let work_uid = create_sample_work_with_event(&dev_a, "EpubNovel", "", None, "第一章").await;
-        let unit_uid = dev_a
-            .db
-            .write(DbPriority::High, move |conn| {
-                let u = upsert_unit(
-                    conn,
-                    "a",
-                    UpsertUnitInput {
-                        uid: None,
-                        work_uid,
-                        unit_kind: UnitKind::Volume,
-                        sort_index: 1,
-                        number_label: "1".into(),
-                        title: "Vol 1".into(),
-                        character_count: 50_000,
-                        page_count: 0,
-                        duration_seconds: 0,
-                        cover_blob_sha256: None,
-                        tracking_status: TrackingStatus::Ongoing,
-                    },
-                )?;
-                conn.execute(
-                    "UPDATE units
-                     SET media_asset_uri = '/Users/alice/Books/vol1.epub',
-                         media_asset_sha256 = 'sha-epub-001',
-                         reader_progress_json = '{\"cfi\":\"epubcfi(/6/4)\",\"pct\":0.42}'
-                     WHERE id = ?1",
-                    params![u.id],
-                )?;
-                Ok(u.uid)
-            })
-            .await
-            .unwrap();
-
-        dev_a.ctrl.run_sync().await.unwrap();
-        dev_b.ctrl.run_sync().await.unwrap();
-
-        let (a_uri, b_uri, b_sha, b_prog): (
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-        ) = {
-            let u1 = unit_uid.clone();
-            let a_uri: Option<String> = dev_a
-                .db
-                .read(move |c| {
-                    Ok(c.query_row(
-                        "SELECT media_asset_uri FROM units WHERE uid = ?1",
-                        params![u1],
-                        |r| r.get(0),
-                    )?)
-                })
-                .await
-                .unwrap();
-            let u2 = unit_uid.clone();
-            let (b_uri, b_sha, b_prog) = dev_b
-                .db
-                .read(move |c| {
-                    Ok(c.query_row(
-                        "SELECT media_asset_uri, media_asset_sha256, reader_progress_json
-                         FROM units WHERE uid = ?1",
-                        params![u2],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )?)
-                })
-                .await
-                .unwrap();
-            (a_uri, b_uri, b_sha, b_prog)
-        };
-        assert_eq!(a_uri.as_deref(), Some("/Users/alice/Books/vol1.epub"));
-        assert_eq!(b_uri, None);
-        assert_eq!(b_sha.as_deref(), Some("sha-epub-001"));
-        assert_eq!(b_prog, "{\"cfi\":\"epubcfi(/6/4)\",\"pct\":0.42}");
-
-        // Set device B's local path, advance progress on device A, sync A -> B, and confirm B keeps local path.
-        let u_b = unit_uid.clone();
-        dev_b
-            .db
-            .write(DbPriority::High, move |c| {
-                c.execute(
-                    "UPDATE units SET media_asset_uri = '/home/bob/library/vol1.epub' WHERE uid = ?1",
-                    params![u_b],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let u_a = unit_uid.clone();
-        dev_a
-            .db
-            .write(DbPriority::High, move |c| {
-                let now = Utc::now().timestamp_millis();
-                c.execute(
-                    "UPDATE units
-                     SET reader_progress_json = '{\"cfi\":\"epubcfi(/6/8)\",\"pct\":0.75}',
-                         updated_at = ?2,
-                         updated_by_device_id = 'a'
-                     WHERE uid = ?1",
-                    params![u_a, now],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        dev_a.ctrl.run_sync().await.unwrap();
-        dev_b.ctrl.run_sync().await.unwrap();
-
-        let (b_uri_after, b_prog_after): (Option<String>, String) = dev_b
-            .db
-            .read(move |c| {
-                Ok(c.query_row(
-                    "SELECT media_asset_uri, reader_progress_json FROM units WHERE uid = ?1",
-                    params![unit_uid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
-            })
-            .await
-            .unwrap();
-        assert_eq!(b_uri_after.as_deref(), Some("/home/bob/library/vol1.epub"));
-        assert_eq!(b_prog_after, "{\"cfi\":\"epubcfi(/6/8)\",\"pct\":0.75}");
-    }
-
-    #[tokio::test]
-    async fn load_config_handles_legacy_extra_fields_and_unknown_transport() {
-        let sync_dir = tempdir().unwrap();
-        let dev = TestDevice::new(sync_dir.path()).await;
-
-        let legacy_local = serde_json::json!({
-            "enabled": true,
-            "transportKind": "local_folder",
-            "profileId": "custom-prof",
-            "localFolderPath": "/tmp/legacy-sync",
-            "legacyExtraField": "ignored",
-            "legacyFlag": false,
-            "autoSyncIntervalMinutes": 30
-        })
-        .to_string();
-        dev.db
-            .write_internal(DbPriority::High, move |conn| {
-                conn.execute(
-                    "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
-                     VALUES (?1, ?2, 1000, 'test')
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![SETTINGS_SYNC_CONFIG, legacy_local],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        let (cfg, _) = dev.ctrl.load_config().await.unwrap();
-        assert!(cfg.enabled);
-        assert_eq!(cfg.transport_kind, SyncTransportKind::LocalFolder);
-        assert_eq!(cfg.profile_id, "custom-prof");
-        assert_eq!(cfg.local_folder_path, "/tmp/legacy-sync");
-        assert_eq!(cfg.auto_sync_interval_minutes, 30);
-
-        let legacy_removed = serde_json::json!({
-            "enabled": true,
-            "transportKind": "removed_legacy_transport",
-            "profileId": "default",
-            "localFolderPath": ""
-        })
-        .to_string();
-        dev.db
-            .write_internal(DbPriority::High, move |conn| {
-                conn.execute(
-                    "UPDATE settings SET value = ?2 WHERE key = ?1",
-                    params![SETTINGS_SYNC_CONFIG, legacy_removed],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        let (fallback, _) = dev.ctrl.load_config().await.unwrap();
-        assert!(!fallback.enabled);
-        assert_eq!(fallback.transport_kind, SyncTransportKind::Disabled);
-    }
-
-    #[tokio::test]
-    async fn two_device_sync_converges_over_google_drive_and_respects_sync_covers() {
-        let server = super::super::google_drive::test_support::FakeDriveServer::start().await;
-        let future_exp = Utc::now().timestamp_millis() + 3_600_000;
+    async fn google_drive_two_device_sync_works_end_to_end_via_provider_factory() {
+        let server = google_drive::test_support::FakeDriveServer::start().await;
+        server.set_reject_appdata_403(true).await;
 
         let dir_a = tempdir().unwrap();
-        let db_a = DbHandle::open(dir_a.path().join("kyaru.db")).unwrap();
-        let covers_a = CoverStore::new(dir_a.path().join("covers")).unwrap();
-        let tel_a = TelemetryRuntime::new(db_a.clone());
-        let ctrl_a = SyncController::new(dir_a.path().to_path_buf(), db_a.clone(), covers_a.clone(), tel_a)
-            .with_google_drive_endpoints(server.endpoints.clone());
-        server
-            .seed_auth_file(&ctrl_a.google_drive_auth_path(), future_exp)
-            .await;
-
         let dir_b = tempdir().unwrap();
-        let db_b = DbHandle::open(dir_b.path().join("kyaru.db")).unwrap();
-        let covers_b = CoverStore::new(dir_b.path().join("covers")).unwrap();
-        let tel_b = TelemetryRuntime::new(db_b.clone());
-        let ctrl_b = SyncController::new(dir_b.path().to_path_buf(), db_b.clone(), covers_b.clone(), tel_b)
-            .with_google_drive_endpoints(server.endpoints.clone());
+
+        let make_gdrive_dev = |root: PathBuf| {
+            let db = DbHandle::open(root.join("kyaru.db")).unwrap();
+            let covers = CoverStore::new(root.join("covers")).unwrap();
+            let media_assets = MediaAssetStore::new(root.join("media")).unwrap();
+            let telemetry = TelemetryRuntime::new(db.clone());
+            let ctrl = SyncController::new(root.clone(), db.clone(), covers, telemetry)
+                .with_media_assets(media_assets)
+                .with_google_drive_endpoints(server.endpoints.clone());
+            (db, ctrl)
+        };
+
+        let (db_a, ctrl_a) = make_gdrive_dev(dir_a.path().to_path_buf());
+        let (db_b, ctrl_b) = make_gdrive_dev(dir_b.path().to_path_buf());
+
+        let exp = Utc::now().timestamp_millis() + 3_600_000;
         server
-            .seed_auth_file(&ctrl_b.google_drive_auth_path(), future_exp)
+            .seed_auth_file(&dir_a.path().join("sync").join("google_drive_auth.json"), exp)
+            .await;
+        server
+            .seed_auth_file(&dir_b.path().join("sync").join("google_drive_auth.json"), exp)
             .await;
 
-        // Disconnected status returns Unconfigured when Drive auth file is absent.
-        let dir_unauth = tempdir().unwrap();
-        let db_u = DbHandle::open(dir_unauth.path().join("kyaru.db")).unwrap();
-        let covers_u = CoverStore::new(dir_unauth.path().join("covers")).unwrap();
-        let tel_u = TelemetryRuntime::new(db_u.clone());
-        let ctrl_u = SyncController::new(dir_unauth.path().to_path_buf(), db_u, covers_u, tel_u)
-            .with_google_drive_endpoints(server.endpoints.clone());
-        let st_u = ctrl_u
-            .update_config(SyncConfigUpdate {
+        for ctrl in [&ctrl_a, &ctrl_b] {
+            ctrl.update_config(SyncConfigUpdate {
                 enabled: true,
-                transport_kind: SyncTransportKind::GoogleDrive,
+                transport_kind: SyncProviderKind::GoogleDrive,
                 profile_id: "default".into(),
                 local_folder_path: String::new(),
                 sync_covers: true,
-                auto_sync_interval_minutes: 0,
+                sync_media_policy: SyncMediaPolicy::AutoNovelsOndemandManga,
+                sync_preferences: true,
                 sync_media_servers: false,
                 sync_jimaku: false,
-            })
-            .await
-            .unwrap();
-        assert_eq!(st_u.state, SyncLifecycleState::Unconfigured);
-        assert!(!st_u.google_drive.connected);
-
-        // Device A pushes work + cover with sync_covers = false (no cover blob uploaded).
-        ctrl_a
-            .update_config(SyncConfigUpdate {
-                enabled: true,
-                transport_kind: SyncTransportKind::GoogleDrive,
-                profile_id: "gdrive-prof".into(),
-                local_folder_path: String::new(),
-                sync_covers: false,
                 auto_sync_interval_minutes: 0,
-                sync_media_servers: false,
-                sync_jimaku: false,
             })
             .await
             .unwrap();
-        ctrl_b
-            .update_config(SyncConfigUpdate {
-                enabled: true,
-                transport_kind: SyncTransportKind::GoogleDrive,
-                profile_id: "gdrive-prof".into(),
-                local_folder_path: String::new(),
-                sync_covers: false,
-                auto_sync_interval_minutes: 0,
-                sync_media_servers: false,
-                sync_jimaku: false,
-            })
-            .await
-            .unwrap();
-
-        let cover_sha = covers_a.store_bytes(&make_png([42, 120, 200, 255])).unwrap();
-        let dev_a_wrap = TestDevice {
-            _dir: dir_a,
-            app_data_dir: ctrl_a.app_data_dir().to_path_buf(),
-            db: db_a.clone(),
-            covers: covers_a.clone(),
-            ctrl: ctrl_a.clone(),
-        };
-        create_sample_work_with_event(
-            &dev_a_wrap,
-            "DriveSyncedBook",
-            "",
-            Some(cover_sha.clone()),
-            "ドライブ同期テスト",
-        )
-        .await;
-
-        let run1 = ctrl_a.run_sync().await.unwrap();
-        assert_eq!(run1.pushed_generation, Some(1));
-        assert!(
-            server
-                .list_file_names()
-                .await
-                .iter()
-                .all(|n| !n.starts_with("kyaru-blob-")),
-            "cover blobs must not upload when sync_covers = false"
-        );
-
-        let pull1 = ctrl_b.run_sync().await.unwrap();
-        assert_eq!(pull1.pushed_generation, None);
-        assert_eq!(pull1.pulled_chunks, 1);
-        assert!(pull1.local_changed);
-        assert_eq!(pull1.pulled_works, 1);
-        assert_eq!(pull1.pulled_sessions, 1);
-        assert!(covers_b.list_all_covers().unwrap().is_empty());
-
-        let has_work_b: bool = db_b
-            .read(|c| {
-                Ok(c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM works WHERE title = 'DriveSyncedBook')",
-                    [],
-                    |r| r.get(0),
-                )?)
-            })
-            .await
-            .unwrap();
-        assert!(has_work_b);
-
-        // Enable sync_covers = true on both devices, trigger a change, and verify cover transfers.
-        ctrl_a
-            .update_config(SyncConfigUpdate {
-                enabled: true,
-                transport_kind: SyncTransportKind::GoogleDrive,
-                profile_id: "gdrive-prof".into(),
-                local_folder_path: String::new(),
-                sync_covers: true,
-                auto_sync_interval_minutes: 0,
-                sync_media_servers: false,
-                sync_jimaku: false,
-            })
-            .await
-            .unwrap();
-        ctrl_b
-            .update_config(SyncConfigUpdate {
-                enabled: true,
-                transport_kind: SyncTransportKind::GoogleDrive,
-                profile_id: "gdrive-prof".into(),
-                local_folder_path: String::new(),
-                sync_covers: true,
-                auto_sync_interval_minutes: 0,
-                sync_media_servers: false,
-                sync_jimaku: false,
-            })
-            .await
-            .unwrap();
-
-        create_sample_work_with_event(
-            &dev_a_wrap,
-            "DriveSyncedBook2",
-            "",
-            None,
-            "カバー同期確認",
-        )
-        .await;
-        let run2 = ctrl_a.run_sync().await.unwrap();
-        assert_eq!(run2.pushed_generation, Some(2));
-        assert!(server
-            .list_file_names()
-            .await
-            .iter()
-            .any(|n| n == &format!("kyaru-blob-{cover_sha}")));
-
-        ctrl_b.run_sync().await.unwrap();
-        let covers_after = covers_b.list_all_covers().unwrap();
-        assert!(covers_after.iter().any(|(sha, _, _)| sha == &cover_sha));
-    }
-
-    #[tokio::test]
-    async fn syncs_all_portable_preferences_across_two_devices() {
-        let sync_dir = tempdir().unwrap();
-        let dev_a = TestDevice::new(sync_dir.path()).await;
-        let dev_b = TestDevice::new(sync_dir.path()).await;
-
-        let portable_settings: &[(&str, &str)] = &[
-            ("epub_strip_publisher_tags", "false"),
-            ("epub_custom_strip_patterns", "[\"【限定版】\"]"),
-            (
-                "library_ui_prefs",
-                r#"{"viewMode":"list","gridZoom":125,"includeArchived":true,"groupByCategory":false,"sortConfig":null}"#,
-            ),
-            ("goal_custom_meta_v1", r#"{"g-1":{"notes":"JLPT N1"}}"#),
-            ("watch_mining.audio_pad_start_ms", "250"),
-            ("watch_mining.audio_pad_end_ms", "300"),
-            ("watch_mining.audio_format", "opus"),
-            ("watch_mining.screenshot_mode", "animated_avif"),
-            ("watch_mining.animated_avif_fps", "12"),
-            ("watch_mining.animated_avif_max_width", "640"),
-            ("watch_mining.animated_avif_max_duration_sec", "6"),
-            ("watch_mining.picture_field", "Picture"),
-            ("watch_mining.sentence_audio_field", "SentenceAudio"),
-            ("watch_mining.sentence_field", "Sentence"),
-            ("watch_mining.update_last_card_overwrite", "true"),
-            (
-                "ui_portable_prefs_v1",
-                r#"{"bookshelfPrefs":{"zoom":115},"themeMode":"dark"}"#,
-            ),
-        ];
-
-        dev_a
-            .db
-            .write(DbPriority::High, move |conn| {
-                for (k, v) in portable_settings {
-                    conn.execute(
-                        "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
-                         VALUES (?1, ?2, 5000, 'dev-a')
-                         ON CONFLICT(key) DO UPDATE SET
-                           value = excluded.value,
-                           updated_at = excluded.updated_at,
-                           updated_by_device_id = excluded.updated_by_device_id",
-                        params![k, v],
-                    )?;
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        let push = dev_a.ctrl.run_sync().await.unwrap();
-        assert_eq!(push.pushed_generation, Some(1));
-        assert!(!push.local_changed);
-
-        let pull = dev_b.ctrl.run_sync().await.unwrap();
-        assert!(pull.local_changed);
-        assert_eq!(pull.pulled_works, 0);
-        assert_eq!(pull.pulled_sessions, 0);
-
-        let b_map: HashMap<String, String> = dev_b
-            .db
-            .read(|conn| {
-                let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
-                let mut out = HashMap::new();
-                for r in rows {
-                    let (k, v) = r?;
-                    out.insert(k, v);
-                }
-                Ok(out)
-            })
-            .await
-            .unwrap();
-
-        for (k, expected) in portable_settings {
-            assert_eq!(
-                b_map.get(*k).map(String::as_str),
-                Some(*expected),
-                "portable setting '{k}' did not sync"
-            );
         }
-    }
 
-    #[tokio::test]
-    async fn media_servers_and_jimaku_are_opt_in_only_and_never_clobber_local_when_disabled() {
-        let sync_dir = tempdir().unwrap();
-        let dev_a = TestDevice::new(sync_dir.path()).await;
-        let dev_b = TestDevice::new(sync_dir.path()).await;
-
-        let a_media = r#"[{"uid":"srv-a","name":"Home Jellyfin","token":"secret-a"}]"#;
-        let a_jimaku = r#"{"apiKey":"jmk_secret_a"}"#;
-        let b_media = r#"[{"uid":"srv-b","name":"Local Plex","token":"secret-b"}]"#;
-        let b_jimaku = r#"{"apiKey":"jmk_secret_b"}"#;
-
-        dev_a
-            .db
-            .write(DbPriority::High, move |conn| {
-                conn.execute(
-                    "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
-                     VALUES ('media_servers_config_v1', ?1, 2000, 'dev-a'),
-                            ('jimaku_config_v1', ?2, 2000, 'dev-a')",
-                    params![a_media, a_jimaku],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        dev_b
-            .db
-            .write(DbPriority::High, move |conn| {
-                conn.execute(
-                    "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
-                     VALUES ('media_servers_config_v1', ?1, 1000, 'dev-b'),
-                            ('jimaku_config_v1', ?2, 1000, 'dev-b')",
-                    params![b_media, b_jimaku],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        // 1. Default (both opt-ins false): neither key is exported or overwritten on B.
-        dev_a.ctrl.run_sync().await.unwrap();
-        dev_b.ctrl.run_sync().await.unwrap();
-
-        let (b_media_after_off, b_jimaku_after_off): (String, String) = dev_b
-            .db
-            .read(|conn| {
-                let m: String = conn.query_row(
-                    "SELECT value FROM settings WHERE key = 'media_servers_config_v1'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let j: String = conn.query_row(
-                    "SELECT value FROM settings WHERE key = 'jimaku_config_v1'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                Ok((m, j))
-            })
-            .await
-            .unwrap();
-        assert_eq!(b_media_after_off, b_media);
-        assert_eq!(b_jimaku_after_off, b_jimaku);
-
-        // 2. Device A opts in and pushes, while Device B remains opted out:
-        //    B must NOT push (preserving remote opt-in credentials!), must report !local_changed,
-        //    and B's local credentials must stay untouched.
-        dev_a
-            .ctrl
-            .update_config(SyncConfigUpdate {
-                enabled: true,
-                transport_kind: SyncTransportKind::LocalFolder,
-                profile_id: "default".into(),
-                local_folder_path: sync_dir.path().to_string_lossy().to_string(),
-                sync_covers: true,
-                auto_sync_interval_minutes: 0,
-                sync_media_servers: true,
-                sync_jimaku: true,
-            })
-            .await
-            .unwrap();
-        let push_a_opt_in = dev_a.ctrl.run_sync().await.unwrap();
-        assert!(push_a_opt_in.pushed_generation.is_some());
-
-        let pull_b_off = dev_b.ctrl.run_sync().await.unwrap();
-        assert_eq!(pull_b_off.pushed_generation, None);
-        assert!(!pull_b_off.local_changed);
-
-        let (b_media_still_local, b_jimaku_still_local): (String, String) = dev_b
-            .db
-            .read(|conn| {
-                let m: String = conn.query_row(
-                    "SELECT value FROM settings WHERE key = 'media_servers_config_v1'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let j: String = conn.query_row(
-                    "SELECT value FROM settings WHERE key = 'jimaku_config_v1'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                Ok((m, j))
-            })
-            .await
-            .unwrap();
-        assert_eq!(b_media_still_local, b_media);
-        assert_eq!(b_jimaku_still_local, b_jimaku);
-
-        // 3. Opt in on B WITHOUT A re-publishing: B pulls A's preserved remote credentials cleanly!
-        dev_b
-            .ctrl
-            .update_config(SyncConfigUpdate {
-                enabled: true,
-                transport_kind: SyncTransportKind::LocalFolder,
-                profile_id: "default".into(),
-                local_folder_path: sync_dir.path().to_string_lossy().to_string(),
-                sync_covers: true,
-                auto_sync_interval_minutes: 0,
-                sync_media_servers: true,
-                sync_jimaku: true,
-            })
-            .await
-            .unwrap();
-        let pull_opt_in = dev_b.ctrl.run_sync().await.unwrap();
-        assert!(pull_opt_in.local_changed);
-
-        let (b_media_synced, b_jimaku_synced): (String, String) = dev_b
-            .db
-            .read(|conn| {
-                let m: String = conn.query_row(
-                    "SELECT value FROM settings WHERE key = 'media_servers_config_v1'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let j: String = conn.query_row(
-                    "SELECT value FROM settings WHERE key = 'jimaku_config_v1'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                Ok((m, j))
-            })
-            .await
-            .unwrap();
-        assert_eq!(b_media_synced, a_media);
-        assert_eq!(b_jimaku_synced, a_jimaku);
-
-        // 4. Subsequent write_internal edit to Jimaku on clean opted-in Device A marks dirty via mark_dirty_if_opt_in and syncs to B.
-        assert!(!dev_a.db.is_sync_dirty());
-        let a_jimaku_v2 = r#"{"apiKey":"jmk_secret_a_v2"}"#;
-        dev_a
-            .db
-            .write_internal(DbPriority::High, move |conn| {
-                conn.execute(
-                    "UPDATE settings SET value = ?1, updated_at = 9500 WHERE key = 'jimaku_config_v1'",
-                    params![a_jimaku_v2],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        dev_a.ctrl.mark_dirty_if_opt_in(false, true).await;
-        assert!(dev_a.db.is_sync_dirty());
-
-        let push_a_v2 = dev_a.ctrl.run_sync().await.unwrap();
-        assert!(push_a_v2.pushed_generation.is_some());
-        let pull_b_v2 = dev_b.ctrl.run_sync().await.unwrap();
-        assert!(pull_b_v2.local_changed);
-        let b_jimaku_v2: String = dev_b
-            .db
-            .read(|conn| {
-                Ok(conn.query_row(
-                    "SELECT value FROM settings WHERE key = 'jimaku_config_v1'",
-                    [],
-                    |r| r.get(0),
-                )?)
-            })
-            .await
-            .unwrap();
-        assert_eq!(b_jimaku_v2, a_jimaku_v2);
-    }
-
-    #[tokio::test]
-    async fn run_sync_rebuilds_rollups_synchronously_and_reports_pulled_counts() {
-        let sync_dir = tempdir().unwrap();
-        let dev_a = TestDevice::new(sync_dir.path()).await;
-        let dev_b = TestDevice::new(sync_dir.path()).await;
-
-        // Log a historical day session (strictly < today) on Device A so daily_rollups must materialize it.
-        let work_uid = create_sample_work_with_event(
-            &dev_a,
-            "HistoricalRollupBook",
-            "",
-            None,
-            "昨日の読書記録",
-        )
-        .await;
-        dev_a
-            .db
-            .write(DbPriority::High, move |conn| {
-                let work_id: i64 = conn.query_row(
-                    "SELECT id FROM works WHERE uid = ?1",
-                    params![work_uid],
-                    |r| r.get(0),
-                )?;
-                conn.execute(
-                    "INSERT INTO sessions (
-                        uid, work_id, work_uid, source, source_external_id, category,
-                        started_at_ms, ended_at_ms, anchor_date, date_precision,
-                        active_reading_seconds, lookup_seconds, raw_seconds, media_duration_seconds,
-                        characters_read, pages_read, lines_count, lookups_count, cards_mined,
-                        notes, is_event_backed, updated_at, updated_by_device_id
-                     ) VALUES (
-                        'hist-sess-1', ?1, ?2, 'manual', '', 'Reading',
-                        NULL, NULL, '2025-01-15', 'day',
-                        1800.0, 0.0, 1800.0, 0.0,
-                        12000, 0, 0, 0, 0,
-                        '', 0, 5000, 'dev-a'
-                     )",
-                    params![work_id, work_uid],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        let push = dev_a.ctrl.run_sync().await.unwrap();
-        assert_eq!(push.pushed_generation, Some(1));
-        assert!(!push.local_changed);
-        assert_eq!(push.pulled_works, 0);
-        assert_eq!(push.pulled_sessions, 0);
-
-        let pull = dev_b.ctrl.run_sync().await.unwrap();
-        assert!(pull.local_changed);
-        assert_eq!(pull.pulled_works, 1);
-        assert_eq!(pull.pulled_sessions, 2);
-
-        // Immediately upon run_sync returning (no sleep!), daily_rollups for 2025-01-15 must already be populated.
-        let rollup_chars: i64 = dev_b
-            .db
-            .read(|conn| {
-                Ok(conn.query_row(
-                    "SELECT reading_prose_chars FROM daily_rollups WHERE logical_date = '2025-01-15'",
-                    [],
-                    |r| r.get(0),
-                )?)
-            })
-            .await
-            .unwrap();
-        assert_eq!(rollup_chars, 12000);
-    }
-
-    #[tokio::test]
-    async fn google_drive_oauth_completion_auto_enables_google_drive_sync() {
-        let server = crate::sync::google_drive::test_support::FakeDriveServer::start().await;
-        let dir = tempdir().unwrap();
-        let db = DbHandle::open(dir.path().join("kyaru.db")).unwrap();
-        let covers = CoverStore::new(dir.path().join("covers")).unwrap();
-        let tel = TelemetryRuntime::new(db.clone());
-        let ctrl = SyncController::new(dir.path().to_path_buf(), db, covers, tel)
-            .with_google_drive_endpoints(server.endpoints.clone());
-
-        ctrl.update_google_drive_oauth_config(GoogleDriveOAuthConfigUpdate {
-            client_id: "123456789012-android.apps.googleusercontent.com".into(),
-            client_secret: Some("secret".into()),
+        // Device A and Device B independently create the same work title -> auto-merged without conflicts!
+        db_a.write(DbPriority::High, |conn| {
+            create_work(
+                conn,
+                "devA",
+                make_work_input("Steins;Gate", MediaCategory::Playing, "Visual Novel", None),
+            )?;
+            Ok(())
         })
         .await
         .unwrap();
+        let res_a = ctrl_a.run_sync().await.unwrap();
+        assert_eq!(res_a.pushed_generation, Some(1));
 
-        let before = ctrl.get_status().await.unwrap();
-        assert!(!before.config.enabled);
-        assert_eq!(before.config.transport_kind, SyncTransportKind::Disabled);
-        assert_eq!(
-            before.google_drive.oauth_project_id.as_deref(),
-            Some("123456789012")
-        );
+        db_b.write(DbPriority::High, |conn| {
+            create_work(
+                conn,
+                "devB",
+                make_work_input("Steins;Gate", MediaCategory::Playing, "Visual Novel", None),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let res_b = ctrl_b.run_sync().await.unwrap();
+        assert_eq!(res_b.auto_merged_duplicates, 1);
+        assert_eq!(res_b.pushed_generation, Some(2));
 
-        let started = ctrl.start_google_drive_auth(false).await.unwrap();
-        let parsed = url::Url::parse(&started.auth_url).unwrap();
-        let state = parsed
-            .query_pairs()
-            .find(|(k, _)| k == "state")
-            .unwrap()
-            .1
-            .to_string();
-
-        let cb_client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let resp = cb_client
-            .get(format!("{}?code=auth-ok&state={state}", started.redirect_uri))
-            .send()
+        let snap_b = db_b
+            .read(|c| get_library_snapshot(c, &LibrarySnapshotRequest::default()))
             .await
             .unwrap();
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-
-        let after = ctrl.get_status().await.unwrap();
-        assert!(after.google_drive.connected);
-        assert!(after.config.enabled);
-        assert_eq!(after.config.transport_kind, SyncTransportKind::GoogleDrive);
-        assert_ne!(after.state, SyncLifecycleState::Unconfigured);
+        assert_eq!(snap_b.works.len(), 1);
     }
 }

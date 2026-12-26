@@ -1,10 +1,19 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   ArrowLeft,
   BookOpen,
+  CloudDownload,
   FolderSync,
   Images,
   Link2,
+  Loader2,
   Minus,
   MoreHorizontal,
   Play,
@@ -20,6 +29,7 @@ import type {
   AppServices,
   BookshelfUnit,
   BookshelfWork,
+  SyncTransferProgress,
   WorkSummary,
 } from "../services/types";
 
@@ -133,10 +143,39 @@ function effectiveWorkPercent(work: BookshelfWork): number {
   return Math.max(0, Math.min(100, sum / work.units.length));
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatCloudLabel(sizeBytes: number | null | undefined): string {
+  if (typeof sizeBytes === "number" && Number.isFinite(sizeBytes) && sizeBytes > 0) {
+    return `Cloud · ${formatBytes(sizeBytes)}`;
+  }
+  return "Cloud";
+}
+
+function formatDownloadProgress(progress: SyncTransferProgress): string {
+  if (progress.totalBytes > 0 && progress.bytesTransferred > 0) {
+    if (progress.totalBytes >= 1024 * 1024 && progress.bytesTransferred >= 1024 * 1024) {
+      const doneMb = (progress.bytesTransferred / (1024 * 1024)).toFixed(1);
+      const totalMb = (progress.totalBytes / (1024 * 1024)).toFixed(1);
+      return `Downloading · ${doneMb} / ${totalMb} MB`;
+    }
+    return `Downloading · ${formatBytes(progress.bytesTransferred)} / ${formatBytes(progress.totalBytes)}`;
+  }
+  return "Downloading…";
+}
+
 function formatUnitProgressLabel(unit: BookshelfUnit): string {
   if (unit.isFinished) return "Finished";
   const pct = effectiveUnitPercent(unit);
-  if (!unit.isBound && pct <= 0) return "No file";
+  if (!unit.isBound && !unit.cloudAvailable && pct <= 0) return "No file";
   const rounded = Math.round(pct);
   if (rounded > 0) return `${rounded}%`;
   if (pct > 0) return "1%";
@@ -238,6 +277,29 @@ export function BookshelfView({
   const [relinkBusy, setRelinkBusy] = useState(false);
   const [relinkNotice, setRelinkNotice] = useState<string | null>(null);
 
+  const [downloadsByUnit, setDownloadsByUnit] = useState<
+    Record<string, SyncTransferProgress>
+  >({});
+  const mountedRef = useRef(true);
+  const activeDownloadUidsRef = useRef<Set<string>>(new Set());
+  const activeUnsubsRef = useRef<Set<() => void>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const unsubs = activeUnsubsRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const unsub of unsubs) {
+        try {
+          unsub();
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      unsubs.clear();
+    };
+  }, []);
+
   const updatePrefs = useCallback(
     (patch: Partial<BookshelfPrefs>) => {
       setPrefs((prev) => {
@@ -281,6 +343,72 @@ export function BookshelfView({
       setLoading(false);
     }
   }, [services]);
+
+  const handleDownloadAndRead = useCallback(
+    async (workUid: string, unit: BookshelfUnit) => {
+      if (activeDownloadUidsRef.current.has(unit.uid)) return;
+      activeDownloadUidsRef.current.add(unit.uid);
+      setError(null);
+      setDownloadsByUnit((prev) => ({
+        ...prev,
+        [unit.uid]: {
+          unitUid: unit.uid,
+          sha256: unit.mediaAssetSha256 ?? "",
+          bytesTransferred: 0,
+          totalBytes: unit.cloudSizeBytes ?? 0,
+        },
+      }));
+
+      let unsubscribe: (() => void) | null = null;
+      try {
+        if (typeof services.subscribeMediaDownloadProgress === "function") {
+          unsubscribe = await services.subscribeMediaDownloadProgress((prog) => {
+            if (!mountedRef.current) return;
+            if (
+              prog.unitUid === unit.uid ||
+              (!prog.unitUid &&
+                unit.mediaAssetSha256 &&
+                prog.sha256 === unit.mediaAssetSha256)
+            ) {
+              setDownloadsByUnit((prev) => ({
+                ...prev,
+                [unit.uid]: prog,
+              }));
+            }
+          });
+          if (unsubscribe) {
+            activeUnsubsRef.current.add(unsubscribe);
+          }
+        }
+
+        await services.downloadSyncedUnitMedia(unit.uid);
+        if (!mountedRef.current) return;
+        await loadBookshelf();
+        if (!mountedRef.current) return;
+        onShelfMutated?.();
+        onOpenReader(workUid, unit.uid);
+      } catch (err) {
+        if (mountedRef.current) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (unsubscribe) {
+          unsubscribe();
+          activeUnsubsRef.current.delete(unsubscribe);
+        }
+        activeDownloadUidsRef.current.delete(unit.uid);
+        if (mountedRef.current) {
+          setDownloadsByUnit((prev) => {
+            if (!(unit.uid in prev)) return prev;
+            const next = { ...prev };
+            delete next[unit.uid];
+            return next;
+          });
+        }
+      }
+    },
+    [services, loadBookshelf, onShelfMutated, onOpenReader],
+  );
 
   useEffect(() => {
     void loadBookshelf();
@@ -498,11 +626,20 @@ export function BookshelfView({
                   selectedSeries.units[0] ??
                   null;
                 const heroBound = Boolean(heroUnit?.isBound);
+                const heroCloudAvailable = Boolean(
+                  heroUnit && !heroBound && heroUnit.cloudAvailable,
+                );
+                const heroDownload = heroUnit
+                  ? downloadsByUnit[heroUnit.uid] ?? null
+                  : null;
                 return (
                   <button
                     type="button"
+                    disabled={Boolean(heroDownload)}
                     onClick={() => {
-                      if (heroUnit && !heroBound) {
+                      if (heroUnit && heroCloudAvailable) {
+                        void handleDownloadAndRead(selectedSeries.uid, heroUnit);
+                      } else if (heroUnit && !heroBound) {
                         setBindTarget({
                           work: {
                             uid: selectedSeries.uid,
@@ -517,9 +654,19 @@ export function BookshelfView({
                         );
                       }
                     }}
-                    className="inline-flex h-10 items-center gap-2 rounded-full bg-[var(--m3-primary)] px-5 text-xs font-semibold text-[var(--m3-on-primary)] shadow-md transition hover:opacity-90 cursor-pointer"
+                    className="inline-flex h-10 items-center gap-2 rounded-full bg-[var(--m3-primary)] px-5 text-xs font-semibold tabular-nums text-[var(--m3-on-primary)] shadow-md transition hover:opacity-90 disabled:opacity-60 cursor-pointer"
                   >
-                    {heroUnit && !heroBound ? (
+                    {heroDownload ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>{formatDownloadProgress(heroDownload)}</span>
+                      </>
+                    ) : heroCloudAvailable ? (
+                      <>
+                        <CloudDownload className="h-3.5 w-3.5" />
+                        <span>Download &amp; Read ({selectedSeries.resumeUnitLabel})</span>
+                      </>
+                    ) : heroUnit && !heroBound ? (
                       <>
                         <Link2 className="h-3.5 w-3.5" />
                         <span>Bind file ({selectedSeries.resumeUnitLabel})</span>
@@ -571,6 +718,8 @@ export function BookshelfView({
                 ? 100
                 : Math.max(0, Math.min(100, Math.round(effectiveUnitPercent(unit))));
               const progressText = formatUnitProgressLabel(unit);
+              const unitCloudAvailable = !unit.isBound && Boolean(unit.cloudAvailable);
+              const unitDownload = downloadsByUnit[unit.uid] ?? null;
               return (
                 <div
                   key={unit.uid}
@@ -584,15 +733,28 @@ export function BookshelfView({
                       <span className="truncate text-sm font-medium text-[var(--m3-on-surface)]">
                         {unit.title || formatUnitHeading(unit)}
                       </span>
-                      <span
-                        className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                          unit.isBound
-                            ? "bg-[var(--m3-primary-container)]/80 text-[var(--m3-on-primary-container)]"
-                            : "bg-[var(--m3-surface-highest)] text-[var(--m3-on-surface-variant)]"
-                        }`}
-                      >
-                        {unit.assetBadge ?? "Unbound"}
-                      </span>
+                      {unit.isBound ? (
+                        <span className="rounded-full bg-[var(--m3-primary-container)]/80 px-2.5 py-0.5 text-xs font-medium text-[var(--m3-on-primary-container)]">
+                          {unit.assetBadge ?? "Bound"}
+                        </span>
+                      ) : unitCloudAvailable ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-medium tabular-nums text-[var(--m3-primary)]">
+                          {unitDownload ? (
+                            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                          ) : (
+                            <CloudDownload className="h-3.5 w-3.5 shrink-0" />
+                          )}
+                          <span>
+                            {unitDownload
+                              ? formatDownloadProgress(unitDownload)
+                              : formatCloudLabel(unit.cloudSizeBytes)}
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-[var(--m3-surface-highest)] px-2.5 py-0.5 text-xs font-medium text-[var(--m3-on-surface-variant)]">
+                          {unit.assetBadge ?? "Unbound"}
+                        </span>
+                      )}
                     </div>
                     <div className="flex items-center gap-2.5 text-xs text-[var(--m3-on-surface-variant)]">
                       <div className="h-1.5 w-28 overflow-hidden rounded-full bg-[var(--m3-surface-highest)]">
@@ -622,19 +784,39 @@ export function BookshelfView({
                       <Link2 className="h-3.5 w-3.5" />
                       <span>Bind File</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={!unit.isBound}
-                      onClick={() => onOpenReader(selectedSeries.uid, unit.uid)}
-                      className={`inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold transition ${
-                        unit.isBound
-                          ? "bg-[var(--m3-primary)] text-[var(--m3-on-primary)] hover:opacity-90 cursor-pointer"
-                          : "bg-[var(--m3-surface-highest)] text-[var(--m3-on-surface-variant)] opacity-50 cursor-not-allowed"
-                      }`}
-                    >
-                      <Play className="h-3.5 w-3.5" />
-                      <span>Read</span>
-                    </button>
+                    {unitCloudAvailable ? (
+                      <button
+                        type="button"
+                        disabled={Boolean(unitDownload)}
+                        onClick={() => void handleDownloadAndRead(selectedSeries.uid, unit)}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-4 text-xs font-semibold tabular-nums text-[var(--m3-on-primary)] transition hover:opacity-90 disabled:opacity-60 cursor-pointer"
+                      >
+                        {unitDownload ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <CloudDownload className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {unitDownload
+                            ? formatDownloadProgress(unitDownload)
+                            : "Download & Read"}
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!unit.isBound}
+                        onClick={() => onOpenReader(selectedSeries.uid, unit.uid)}
+                        className={`inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold transition ${
+                          unit.isBound
+                            ? "bg-[var(--m3-primary)] text-[var(--m3-on-primary)] hover:opacity-90 cursor-pointer"
+                            : "bg-[var(--m3-surface-highest)] text-[var(--m3-on-surface-variant)] opacity-50 cursor-not-allowed"
+                        }`}
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        <span>Read</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -914,18 +1096,42 @@ export function BookshelfView({
             {filteredBooks.map((book) => {
               const isSingle = book.units.length <= 1;
               const singleUnit = isSingle ? book.units[0] ?? null : null;
+              const singleCloudAvailable = Boolean(
+                isSingle && singleUnit && !singleUnit.isBound && singleUnit.cloudAvailable,
+              );
+              const singleDownload = singleUnit
+                ? downloadsByUnit[singleUnit.uid] ?? null
+                : null;
               const isSyncedUnbound =
                 book.units.length > 0 &&
-                book.units.every((u) => !u.isBound && u.assetBadge === "Bind file");
+                book.units.every(
+                  (u) => !u.isBound && !u.cloudAvailable && u.assetBadge === "Bind file",
+                );
               const singleNeedsBind = Boolean(
-                isSingle && singleUnit && !singleUnit.isBound,
+                isSingle && singleUnit && !singleUnit.isBound && !singleUnit.cloudAvailable,
               );
-              const effectivePct = isSingle && singleUnit
-                ? effectiveUnitPercent(singleUnit)
-                : effectiveWorkPercent(book);
-              const barPct = book.isFinished
-                ? 100
-                : Math.max(0, Math.min(100, Math.round(effectivePct)));
+              const effectivePct =
+                isSingle && singleUnit
+                  ? effectiveUnitPercent(singleUnit)
+                  : effectiveWorkPercent(book);
+              const downloadBarPct =
+                singleDownload && singleDownload.totalBytes > 0
+                  ? Math.max(
+                      0,
+                      Math.min(
+                        100,
+                        Math.round(
+                          (singleDownload.bytesTransferred / singleDownload.totalBytes) * 100,
+                        ),
+                      ),
+                    )
+                  : null;
+              const barPct =
+                downloadBarPct !== null
+                  ? downloadBarPct
+                  : book.isFinished
+                    ? 100
+                    : Math.max(0, Math.min(100, Math.round(effectivePct)));
               const topBadge = book.isFinished
                 ? "Finished"
                 : isSingle
@@ -935,16 +1141,37 @@ export function BookshelfView({
                   : isMangaWork(book)
                     ? `${book.units.length} vols`
                     : `${book.units.length} books`;
-              const hoverLabel = isSingle
-                ? singleNeedsBind
-                  ? "Bind file"
-                  : book.isFinished
-                    ? "Read again"
-                    : effectivePct > 0
-                      ? `Read · ${Math.max(1, Math.round(effectivePct))}%`
-                      : "Read"
-                : "Open Bookshelf";
+              const hoverLabel = singleDownload
+                ? formatDownloadProgress(singleDownload)
+                : isSingle
+                  ? singleCloudAvailable
+                    ? "Download & Read"
+                    : singleNeedsBind
+                      ? "Bind file"
+                      : book.isFinished
+                        ? "Read again"
+                        : effectivePct > 0
+                          ? `Read · ${Math.max(1, Math.round(effectivePct))}%`
+                          : "Read"
+                  : "Open Bookshelf";
               const progressSummary = formatBookshelfSummary(book);
+
+              const handleCardPrimaryAction = () => {
+                if (isSingle && singleUnit) {
+                  if (singleUnit.isBound) {
+                    onOpenReader(book.uid, singleUnit.uid);
+                  } else if (singleUnit.cloudAvailable) {
+                    void handleDownloadAndRead(book.uid, singleUnit);
+                  } else {
+                    setBindTarget({
+                      work: { uid: book.uid, title: book.title },
+                      unit: singleUnit,
+                    });
+                  }
+                } else {
+                  setSelectedSeriesUid(book.uid);
+                }
+              };
 
               return (
                 <div
@@ -954,21 +1181,9 @@ export function BookshelfView({
                   <div className="relative aspect-[2/3] w-full overflow-hidden rounded-[22px] bg-[var(--m3-surface)] shadow-md">
                     <button
                       type="button"
-                      onClick={() => {
-                        if (isSingle && singleUnit) {
-                          if (singleUnit.isBound) {
-                            onOpenReader(book.uid, singleUnit.uid);
-                          } else {
-                            setBindTarget({
-                              work: { uid: book.uid, title: book.title },
-                              unit: singleUnit,
-                            });
-                          }
-                        } else {
-                          setSelectedSeriesUid(book.uid);
-                        }
-                      }}
-                      className="block h-full w-full cursor-pointer text-left"
+                      disabled={Boolean(singleDownload)}
+                      onClick={handleCardPrimaryAction}
+                      className="block h-full w-full cursor-pointer text-left disabled:cursor-wait"
                     >
                       <CoverImage
                         services={services}
@@ -990,9 +1205,19 @@ export function BookshelfView({
                           {topBadge}
                         </span>
                       )}
-                      <div className="pointer-events-none absolute inset-x-3 bottom-5 flex translate-y-1.5 items-center justify-center opacity-0 transition-all duration-200 group-hover:translate-y-0 group-hover:opacity-100">
-                        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-3.5 py-1.5 text-xs font-semibold text-[var(--m3-on-primary)] shadow-lg">
-                          {singleNeedsBind ? (
+                      <div
+                        className={`pointer-events-none absolute inset-x-3 bottom-5 flex items-center justify-center transition-all duration-200 ${
+                          singleDownload
+                            ? "translate-y-0 opacity-100"
+                            : "translate-y-1.5 opacity-0 group-hover:translate-y-0 group-hover:opacity-100"
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--m3-primary)] px-3.5 py-1.5 text-xs font-semibold tabular-nums text-[var(--m3-on-primary)] shadow-lg">
+                          {singleDownload ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : singleCloudAvailable ? (
+                            <CloudDownload className="h-3.5 w-3.5" />
+                          ) : singleNeedsBind ? (
                             <Link2 className="h-3.5 w-3.5" />
                           ) : (
                             <Play className="h-3.5 w-3.5" />
@@ -1041,21 +1266,9 @@ export function BookshelfView({
 
                   <button
                     type="button"
-                    onClick={() => {
-                      if (isSingle && singleUnit) {
-                        if (singleUnit.isBound) {
-                          onOpenReader(book.uid, singleUnit.uid);
-                        } else {
-                          setBindTarget({
-                            work: { uid: book.uid, title: book.title },
-                            unit: singleUnit,
-                          });
-                        }
-                      } else {
-                        setSelectedSeriesUid(book.uid);
-                      }
-                    }}
-                    className="min-w-0 space-y-1 px-0.5 pt-2.5 text-left cursor-pointer"
+                    disabled={Boolean(singleDownload)}
+                    onClick={handleCardPrimaryAction}
+                    className="min-w-0 space-y-1 px-0.5 pt-2.5 text-left cursor-pointer disabled:cursor-wait"
                   >
                     <h3 className="line-clamp-2 text-sm font-semibold leading-snug text-[var(--m3-on-surface)]">
                       {book.title}
@@ -1064,9 +1277,21 @@ export function BookshelfView({
                       <span className="rounded-full bg-[var(--m3-surface-high)] px-2 py-0.5 font-medium text-[var(--m3-on-surface-variant)]">
                         {book.subcategory}
                       </span>
-                      <span className="m3-display-num text-[var(--m3-on-surface-variant)]">
-                        {progressSummary}
-                      </span>
+                      {singleDownload ? (
+                        <span className="inline-flex items-center gap-1 font-medium tabular-nums text-[var(--m3-primary)]">
+                          <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                          <span>{formatDownloadProgress(singleDownload)}</span>
+                        </span>
+                      ) : singleCloudAvailable ? (
+                        <span className="inline-flex items-center gap-1 font-medium tabular-nums text-[var(--m3-primary)]">
+                          <CloudDownload className="h-3 w-3 shrink-0" />
+                          <span>{formatCloudLabel(singleUnit?.cloudSizeBytes)}</span>
+                        </span>
+                      ) : (
+                        <span className="m3-display-num text-[var(--m3-on-surface-variant)]">
+                          {progressSummary}
+                        </span>
+                      )}
                     </div>
                   </button>
                 </div>

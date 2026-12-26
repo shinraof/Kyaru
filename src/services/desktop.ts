@@ -14,6 +14,7 @@ import type {
   DashboardRangeResponse,
   DashboardSnapshot,
   DesktopFileDropHandler,
+  DownloadSyncedMediaResult,
   EpubBookManifest,
   EpubChapterContent,
   EpubImportPreview,
@@ -42,6 +43,7 @@ import type {
   SaveUnitReaderProgressInput,
   ScannedVideoFolderResult,
   SessionSummary,
+  SyncTransferProgress,
   Tag,
   TelemetryConfig,
   TelemetryConfigResponse,
@@ -427,17 +429,6 @@ export function createDesktopServices(): AppServices {
       clearDesktopCoverCache();
       return res;
     },
-    getSyncConflicts() {
-      return invoke("get_sync_conflicts_cmd");
-    },
-    async resolveSyncConflict(req) {
-      const res = await invoke<Awaited<ReturnType<AppServices["resolveSyncConflict"]>>>(
-        "resolve_sync_conflict_cmd",
-        { req },
-      );
-      clearDesktopCoverCache();
-      return res;
-    },
     async replaceLocalFromRemote() {
       const res = await invoke<Awaited<ReturnType<AppServices["replaceLocalFromRemote"]>>>(
         "replace_local_from_remote_cmd",
@@ -459,6 +450,19 @@ export function createDesktopServices(): AppServices {
     },
     disconnectGoogleDrive() {
       return invoke("disconnect_google_drive_cmd");
+    },
+    downloadSyncedUnitMedia(unitUid: string): Promise<DownloadSyncedMediaResult> {
+      return invoke<DownloadSyncedMediaResult>("download_synced_unit_media_cmd", {
+        unitUid,
+      });
+    },
+    async subscribeMediaDownloadProgress(cb) {
+      return listen<SyncTransferProgress>(
+        "kyaru://media-download-progress",
+        (event) => {
+          cb(event.payload);
+        },
+      );
     },
     inspectUnitMediaAsset(unitUid: string): Promise<MediaAssetInfo> {
       return invoke<MediaAssetInfo>("inspect_unit_media_asset_cmd", { unitUid });

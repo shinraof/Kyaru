@@ -167,9 +167,6 @@ export function createAutoWebServices(options?: {
     testSyncConnection: (config) =>
       resolveBackend().then((s) => s.testSyncConnection(config)),
     runSync: () => resolveBackend().then((s) => s.runSync()),
-    getSyncConflicts: () => resolveBackend().then((s) => s.getSyncConflicts()),
-    resolveSyncConflict: (req) =>
-      resolveBackend().then((s) => s.resolveSyncConflict(req)),
     replaceLocalFromRemote: () =>
       resolveBackend().then((s) => s.replaceLocalFromRemote()),
     forcePublishLocal: () => resolveBackend().then((s) => s.forcePublishLocal()),
@@ -181,6 +178,16 @@ export function createAutoWebServices(options?: {
       resolveBackend().then((s) => s.cancelGoogleDriveAuth()),
     disconnectGoogleDrive: () =>
       resolveBackend().then((s) => s.disconnectGoogleDrive()),
+    downloadSyncedUnitMedia: (unitUid) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.downloadSyncedUnitMedia(unitUid);
+      }),
+    subscribeMediaDownloadProgress: (cb) =>
+      resolveBackend().then((s) => {
+        rememberAutoBackend(s);
+        return s.subscribeMediaDownloadProgress(cb);
+      }),
     inspectUnitMediaAsset: (unitUid) =>
       resolveBackend().then((s) => {
         rememberAutoBackend(s);

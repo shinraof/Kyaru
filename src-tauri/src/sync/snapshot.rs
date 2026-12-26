@@ -46,16 +46,30 @@ pub const WHITELISTED_SYNC_SETTINGS: [&str; 23] = [
 
 pub const OPT_IN_MEDIA_SERVERS_SETTING_KEY: &str = "media_servers_config_v1";
 pub const OPT_IN_JIMAKU_SETTING_KEY: &str = "jimaku_config_v1";
+pub const SETTINGS_SYNC_MEDIA_CATALOG: &str = "sync_media_catalog_v1";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncSettingsOptions {
+    pub sync_preferences: bool,
     pub sync_media_servers: bool,
     pub sync_jimaku: bool,
 }
 
+impl Default for SyncSettingsOptions {
+    fn default() -> Self {
+        Self {
+            sync_preferences: true,
+            sync_media_servers: false,
+            sync_jimaku: false,
+        }
+    }
+}
+
 pub fn allowed_sync_setting_keys(opts: SyncSettingsOptions) -> Vec<&'static str> {
     let mut keys = Vec::with_capacity(WHITELISTED_SYNC_SETTINGS.len() + 2);
-    keys.extend_from_slice(&WHITELISTED_SYNC_SETTINGS);
+    if opts.sync_preferences {
+        keys.extend_from_slice(&WHITELISTED_SYNC_SETTINGS);
+    }
     if opts.sync_media_servers {
         keys.push(OPT_IN_MEDIA_SERVERS_SETTING_KEY);
     }
@@ -63,6 +77,45 @@ pub fn allowed_sync_setting_keys(opts: SyncSettingsOptions) -> Vec<&'static str>
         keys.push(OPT_IN_JIMAKU_SETTING_KEY);
     }
     keys
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMediaBlobKind {
+    Epub,
+    MangaArchive,
+    MokuroSidecar,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaBlobMeta {
+    pub sha256: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub kind: SyncMediaBlobKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedUnitMediaEntry {
+    pub media_asset_sha256: String,
+    pub media_asset_ext: String,
+    pub media_asset_size_bytes: u64,
+    pub kind: SyncMediaBlobKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mokuro_asset_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mokuro_asset_size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedMediaCatalog {
+    #[serde(default)]
+    pub by_unit_uid: BTreeMap<String, SyncedUnitMediaEntry>,
+    #[serde(default)]
+    pub blobs: BTreeMap<String, MediaBlobMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -94,6 +147,14 @@ pub struct UnitSnapshot {
     pub tracking_status: TrackingStatus,
     pub media_asset_uri: Option<String>,
     pub media_asset_sha256: Option<String>,
+    #[serde(default)]
+    pub media_asset_ext: Option<String>,
+    #[serde(default)]
+    pub media_asset_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub mokuro_asset_sha256: Option<String>,
+    #[serde(default)]
+    pub mokuro_asset_size_bytes: Option<u64>,
     pub reader_progress_json: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -239,6 +300,8 @@ pub struct AggregateSnapshot {
     pub settings: BTreeMap<String, SettingSnapshot>,
     pub sync_tombstones: BTreeMap<String, TombstoneSnapshot>,
     pub cover_blobs: BTreeSet<String>,
+    #[serde(default)]
+    pub media_blobs: BTreeMap<String, MediaBlobMeta>,
     pub event_chunk_index: BTreeMap<String, EventChunkMeta>,
 }
 
@@ -253,8 +316,193 @@ impl Default for AggregateSnapshot {
             settings: BTreeMap::new(),
             sync_tombstones: BTreeMap::new(),
             cover_blobs: BTreeSet::new(),
+            media_blobs: BTreeMap::new(),
             event_chunk_index: BTreeMap::new(),
         }
+    }
+}
+
+pub fn build_synced_media_catalog(snapshot: &AggregateSnapshot) -> SyncedMediaCatalog {
+    let mut catalog = SyncedMediaCatalog {
+        by_unit_uid: BTreeMap::new(),
+        blobs: snapshot.media_blobs.clone(),
+    };
+    for work in snapshot.works.values() {
+        for unit in work.units.values() {
+            let Some(ref sha) = unit.media_asset_sha256 else {
+                continue;
+            };
+            let Some(blob) = snapshot.media_blobs.get(sha) else {
+                continue;
+            };
+            let mokuro_sha = unit
+                .mokuro_asset_sha256
+                .as_ref()
+                .filter(|m| snapshot.media_blobs.contains_key(*m))
+                .cloned();
+            let mokuro_size = mokuro_sha.as_ref().and_then(|m| {
+                unit.mokuro_asset_size_bytes
+                    .or_else(|| snapshot.media_blobs.get(m).map(|b| b.size_bytes))
+            });
+            catalog.by_unit_uid.insert(
+                unit.uid.clone(),
+                SyncedUnitMediaEntry {
+                    media_asset_sha256: sha.clone(),
+                    media_asset_ext: unit
+                        .media_asset_ext
+                        .clone()
+                        .unwrap_or_else(|| blob.ext.clone()),
+                    media_asset_size_bytes: unit
+                        .media_asset_size_bytes
+                        .unwrap_or(blob.size_bytes),
+                    kind: blob.kind,
+                    mokuro_asset_sha256: mokuro_sha,
+                    mokuro_asset_size_bytes: mokuro_size,
+                },
+            );
+        }
+    }
+    catalog
+}
+
+pub fn load_synced_media_catalog_conn(conn: &Connection) -> SyncedMediaCatalog {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![SETTINGS_SYNC_MEDIA_CATALOG],
+            |r| r.get(0),
+        )
+        .ok();
+    raw.and_then(|s| serde_json::from_str::<SyncedMediaCatalog>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_synced_media_catalog_conn(
+    conn: &Connection,
+    catalog: &SyncedMediaCatalog,
+) -> Result<(), SyncError> {
+    let json = serde_json::to_string(catalog)
+        .map_err(|e| SyncError::Validation(format!("Serialize media catalog failed: {e}")))?;
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "INSERT INTO settings (key, value, updated_at, updated_by_device_id)
+         VALUES (?1, ?2, ?3, 'sync')
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at,
+           updated_by_device_id = excluded.updated_by_device_id",
+        params![SETTINGS_SYNC_MEDIA_CATALOG, json, now],
+    )
+    .map_err(crate::db::DbError::Sqlite)?;
+    Ok(())
+}
+
+/// Strips non-portable device-local paths (`mokuroAssetUri`, `subtitleAssetUri`) from
+/// `reader_progress_json` before exporting into a cross-device sync snapshot.
+pub fn sanitize_reader_progress_for_sync(raw_json: &str) -> String {
+    if !raw_json.contains("mokuroAssetUri") && !raw_json.contains("subtitleAssetUri") {
+        return raw_json.to_string();
+    }
+    let mut progress = crate::media_assets::parse_unit_progress(raw_json);
+    let mut changed = false;
+    if let Some(ref mut manga) = progress.manga {
+        if let Some(ref uri) = manga.mokuro_asset_uri {
+            if !is_portable_stream_uri(uri) {
+                manga.mokuro_asset_uri = None;
+                changed = true;
+            }
+        }
+    }
+    if let Some(ref mut playback) = progress.playback {
+        if let Some(ref uri) = playback.subtitle_asset_uri {
+            if !is_portable_stream_uri(uri) {
+                playback.subtitle_asset_uri = None;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        serde_json::to_string(&progress).unwrap_or_else(|_| raw_json.to_string())
+    } else {
+        raw_json.to_string()
+    }
+}
+
+/// Preserves existing local `mokuroAssetUri` / `subtitleAssetUri` bindings when materializing
+/// synced `reader_progress_json` onto a unit that already has local sidecar bindings.
+fn preserve_local_sidecar_uris(existing_json: Option<&str>, incoming_json: &str) -> String {
+    let Some(existing) = existing_json else {
+        return incoming_json.to_string();
+    };
+    if !existing.contains("mokuroAssetUri") && !existing.contains("subtitleAssetUri") {
+        return incoming_json.to_string();
+    }
+    let existing_prog = crate::media_assets::parse_unit_progress(existing);
+    let existing_mokuro = existing_prog
+        .manga
+        .as_ref()
+        .and_then(|m| m.mokuro_asset_uri.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let existing_sub = existing_prog
+        .playback
+        .as_ref()
+        .and_then(|p| p.subtitle_asset_uri.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if existing_mokuro.is_none() && existing_sub.is_none() {
+        return incoming_json.to_string();
+    }
+
+    let mut incoming_prog = crate::media_assets::parse_unit_progress(incoming_json);
+    let mut changed = false;
+    if let Some(mokuro_uri) = existing_mokuro {
+        if let Some(ref mut manga) = incoming_prog.manga {
+            if manga
+                .mokuro_asset_uri
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|s| s.is_empty())
+            {
+                manga.mokuro_asset_uri = Some(mokuro_uri);
+                changed = true;
+            }
+        } else {
+            incoming_prog.manga = Some(crate::media_assets::MangaReaderProgress {
+                current_page: 0,
+                total_pages: 0,
+                page_mode: None,
+                reading_direction: None,
+                zoom_mode: None,
+                first_page_single: None,
+                mokuro_visible: None,
+                mokuro_display_mode: None,
+                mokuro_font_scale: None,
+                reader_theme: None,
+                mokuro_asset_uri: Some(mokuro_uri),
+            });
+            changed = true;
+        }
+    }
+    if let Some(sub_uri) = existing_sub {
+        if let Some(ref mut playback) = incoming_prog.playback {
+            if playback
+                .subtitle_asset_uri
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|s| s.is_empty())
+            {
+                playback.subtitle_asset_uri = Some(sub_uri);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        serde_json::to_string(&incoming_prog).unwrap_or_else(|_| incoming_json.to_string())
+    } else {
+        incoming_json.to_string()
     }
 }
 
@@ -630,7 +878,11 @@ pub fn capture_aggregate_snapshot_conn_with_options(
                             .map_err(SyncError::Validation)?,
                         media_asset_uri: media_asset_uri.filter(|u| is_portable_stream_uri(u)),
                         media_asset_sha256,
-                        reader_progress_json,
+                        media_asset_ext: None,
+                        media_asset_size_bytes: None,
+                        mokuro_asset_sha256: None,
+                        mokuro_asset_size_bytes: None,
+                        reader_progress_json: sanitize_reader_progress_for_sync(&reader_progress_json),
                         created_at,
                         updated_at,
                         updated_by_device_id,
@@ -900,6 +1152,7 @@ pub fn capture_aggregate_snapshot_conn_with_options(
         settings,
         sync_tombstones,
         cover_blobs,
+        media_blobs: BTreeMap::new(),
         event_chunk_index: existing_chunk_index,
     })
 }
@@ -1540,6 +1793,15 @@ pub fn materialize_snapshot_to_db_conn_with_options(
         )
         .map_err(crate::db::DbError::Sqlite)?;
         for unit in work.units.values() {
+            let existing_prog: Option<String> = tx
+                .query_row(
+                    "SELECT reader_progress_json FROM units WHERE uid = ?1",
+                    params![unit.uid],
+                    |r| r.get(0),
+                )
+                .ok();
+            let merged_progress_json =
+                preserve_local_sidecar_uris(existing_prog.as_deref(), &unit.reader_progress_json);
             tx.execute(
                 "INSERT INTO units (
                     uid, work_id, work_uid, unit_kind, sort_index, number_label, title,
@@ -1583,7 +1845,7 @@ pub fn materialize_snapshot_to_db_conn_with_options(
                     unit.tracking_status.as_str(),
                     unit.media_asset_uri,
                     unit.media_asset_sha256,
-                    unit.reader_progress_json,
+                    merged_progress_json,
                     unit.created_at,
                     unit.updated_at,
                     unit.updated_by_device_id
